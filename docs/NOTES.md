@@ -109,3 +109,40 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 - **What leaves the reader is a projection.** Only the fields the rules use, as plain JSON: no env values, no annotations, four labels. Error reasons are a code or a status (`ECONNREFUSED`, `HTTP 403`), never the raw message, which can hold the API server's address or a piece of the kubeconfig. Details do carry pod, namespace and image names and kubelet messages: if a namespace is ever named after a student, hard limit 4 is the Clerk's and Reporter's to enforce.
 - **The read-only guard** (`test/tools/k8s.test.ts`) reads the source of `src/tools/k8s.ts` and fails on any word that starts with create, patch, replace, delete, exec, connect, attach, portforward or evict, on any Secret read, and on any client call that is not `list…`. It is strict enough to reject `Map.delete` and `String.replace` in that file, comments included.
 - Not built: the GPU-share (HAMi) check from the plan's agent table. It is not in task 3's text.
+
+## Task 4: Site Prober (18 Dec 2026)
+
+### What was built
+
+- `src/checks/sites.ts`: `probeSites(urls, context, options)` returns `{ findings, measurements }` and never rejects. `context` is `{ now, thresholds, history? }`; `options` injects `fetch`, `tlsProbe`, `clock` and `retryDelayMs`. The defaults are the global `fetch`, `nodeTlsProbe()`, `performance.now()` and 1 s.
+- Also exported: `classifyResponse(status, headers, body)`, `nodeTlsProbe({ ca? })`, `p95`, `siteSubject`, `TlsProbeError`, `SITES_SCOPE`.
+- One new threshold in `src/config.ts`: `siteSlowP95Ms`, default 3000. The timeout is `siteTimeoutSeconds` (10) and the TLS line is `certExpiryDays` (14), both already there.
+- Findings carry `cluster: "sites"`.
+
+| Kind | Severity | Subject | Fires when |
+|---|---|---|---|
+| `site-down` | critical | `site/<host><path>` | no answer within the timeout, on both attempts |
+| `tunnel-down` | critical | `site/<host><path>` | HTTP 530, or a Cloudflare page with error 1033 under any 5xx |
+| `no-backend` | critical | `site/<host><path>` | HTTP 503 with `no available server` in the body (Traefik, no ready pod) |
+| `site-error` | critical | `site/<host><path>` | any other 5xx. For a Cloudflare 520 to 526 the detail says what Cloudflare saw at the origin |
+| `slow` | warning | `site/<host><path>` | the site answers, and the p95 of its latest good probes is over `siteSlowP95Ms` |
+| `tls-expiring` | warning, critical once expired | `tls/<host>` | under `certExpiryDays` left on the certificate |
+
+### Decisions the later tasks rely on
+
+- **One GET per URL per tick, and one more when it fails.** A retry follows no answer or a 5xx, after 1 s. The second attempt is the one reported. Nothing but GET is sent, redirects are followed, and the status is the last response's. The tracker pod is fragile, so the prober does not sample a URL many times in one tick.
+- **`ok` is "answered with a status under 500".** A 4xx counts as up, because an auth wall or a missing page is still a server answering. `ok` is false exactly when one of the four critical site findings fires, so uptime % and the issues agree.
+- **The measurement record** is `{ url, timestamp, status, latencyMs, tlsDaysLeft, ok }`. `timestamp` is the tick's time. `status` and `latencyMs` are `null` when there was no answer. `latencyMs` runs to the end of the body. `tlsDaysLeft` is whole days rounded down, negative once expired, and `null` for an http URL or an unread certificate.
+- **`slow` needs a history, and nothing saves one yet.** The prober keeps no state. The p95 is over the URL's latest 20 good measurements, this tick's included, and the earlier ones come from `context.history`. With fewer than 5 samples it does not fire. **Task 7 has to save each tick's measurements and pass the recent ones back** (the same records the Reporter needs for uptime %), or `slow` never fires.
+- **A p95 of fewer than 20 samples is the largest one.** That is what nearest rank means. With 5 to 19 samples a single slow answer makes the p95, and it stays in the window for up to 10 hours of 30-minute ticks. From 20 samples on, one slow answer is left out and two are needed. The Verifier's second look does not undo this, because it reads the same history. If that is too noisy, raise `SLOW_MIN_SAMPLES` to 20.
+- **TLS is read with `node:tls`, with verification on.** `nodeTlsProbe` does a handshake, reads `getPeerX509Certificate().validToDate` and closes. It does not set `rejectUnauthorized: false`. The cost: an already expired certificate cannot be read, the handshake fails with `CERT_HAS_EXPIRED`, and the finding then says "has expired" without a date and `tlsDaysLeft` is `null`. Any other probe failure gives no finding: if the site is down, the GET says so.
+- **Behind Cloudflare the certificate is the edge certificate**, the one a visitor gets. The origin's certificate is the Cluster Scout's `cert-expiring`.
+- **One certificate read per host and port**, however many URLs share it, and one `tls-expiring` finding, filed under `tls/<host>` and not under a URL.
+- **A code in the body counts only when the answer is from Cloudflare**: a `server: cloudflare` or `cf-ray` header, or the word in the body. An application's own `Error 1045` page is a plain `site-error`. HTTP 530 is `tunnel-down` whatever the body says.
+- **Details carry a code, never an error's message** (`ECONNREFUSED`, `ENOTFOUND`, `timeout after 10 s`), as in the Cluster Scout.
+- **`tunnel-down` exists twice**: here (scope `sites`, the site's view) and in the Cluster Scout (scope `<cluster>`, the pod's view). The fingerprints differ, so a dead tunnel can open two issues. Grouping them is the Verifier's or the triage model's job.
+
+### Not checked
+
+- **No probe has been made against the real sites.** The session had no network. The Cloudflare 1033 and 52x bodies in the tests are cut-down pages written from the task's description (HTTP 530 with `Error code: 1033`), not captures. Run the prober once against the three URLs and compare.
+- The real `fetch` and `nodeTlsProbe` are tested against servers on the local machine only (HTTP, and TLS with a throwaway self-signed certificate that the test makes with `openssl`; those three tests are skipped where `openssl` is missing).

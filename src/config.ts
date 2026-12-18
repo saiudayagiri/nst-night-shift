@@ -33,6 +33,8 @@ const thresholdsSchema = z.strictObject({
   certExpiryDays: z.int().positive().default(14),
   /** Timeout for one site probe. */
   siteTimeoutSeconds: z.number().positive().default(10),
+  /** A site is slow when the 95th percentile of its recent probe latencies is over this, in milliseconds. */
+  siteSlowP95Ms: z.number().positive().default(3000),
   /** Days an open PR may wait for a first review. */
   prUnreviewedDays: z.number().positive().default(3),
   /** Maximum age of the tracker's last refresh tick. */

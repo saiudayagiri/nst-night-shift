@@ -17,6 +17,7 @@ const defaultThresholds = {
   pvcUsagePercent: 80,
   certExpiryDays: 14,
   siteTimeoutSeconds: 10,
+  siteSlowP95Ms: 3000,
   prUnreviewedDays: 3,
   trackerRefreshMaxAgeHours: 2,
 };
