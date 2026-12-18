@@ -7,8 +7,8 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Tasks 1 to 5 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner (proved on a two-step spike with a fake model), the Cluster Scout, the Site Prober and the Clerk.
-The repo and tracker checks, the crew and the morning report come next.
+Tasks 1 to 6 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner (proved on a two-step spike with a fake model), the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper and the Data Checker.
+The crew and the morning report come next.
 
 ## Development
 
@@ -52,18 +52,27 @@ import { defineHarness, runAgent } from "@future-agi/omega-sdk";
 
 ## Configure
 
-The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo, the repo the issues go to (`issuesRepo`, default `saiudayagiri/nst-night-shift`) and optional thresholds.
+The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo, the repo the issues go to (`issuesRepo`, default `saiudayagiri/nst-night-shift`), the tracker to read (`tracker.url` and `tracker.periods`, default `https://os.nstsdc.org` and `all`, `week`, `month`) and optional thresholds.
 Start from [config/example.yaml](config/example.yaml). `loadConfig()` in [src/config.ts](src/config.ts) validates it and reports every problem it finds.
 
 Secrets never go in the config or the repo: kubeconfigs are mounted from Kubernetes Secrets and tokens come from the environment.
 
 ## Issues (the Clerk)
 
-[src/agents/clerk.ts](src/agents/clerk.ts) keeps one open issue labelled `night-shift` per problem in `issuesRepo`. Each issue says what is wrong, where, since when and which `kubectl` or `curl` command shows it, and ends with a hidden `<!-- fp:<fingerprint> -->` line that the Clerk finds it by. The issue is rewritten when the finding changes, gets a comment only when the severity or the wording changes, and is closed after the problem has been absent for 3 ticks.
+[src/agents/clerk.ts](src/agents/clerk.ts) keeps one open issue labelled `night-shift` per problem in `issuesRepo`. Each issue says what is wrong, where, since when and which `kubectl`, `curl` or `gh` command shows it, and ends with a hidden `<!-- fp:<fingerprint> -->` line that the Clerk finds it by. The issue is rewritten when the finding changes, gets a comment only when the severity or the wording changes, and is closed after the problem has been absent for 3 ticks.
 
 The token comes from `GITHUB_TOKEN` (fine-grained, that one repo, issues read and write). Without it the Clerk does a dry run: it logs the issues it would open and sends nothing.
 
 [src/tools/github.ts](src/tools/github.ts) can list, create and update issues, add a comment and make sure a label exists, and nothing else; a test fails if another endpoint is added. A tick that runs twice writes nothing the second time, and no tick makes more than 20 writes.
+
+## Repo and tracker checks
+
+[src/checks/repo.ts](src/checks/repo.ts) reads the tracker repo and reports pull requests that have been open for more than 3 days with no review, workflows whose latest run on `main` failed, and open Dependabot alerts. A finding about a pull request names its number, its title and the author's GitHub login, and nothing else about a person.
+It reads through [src/tools/github-read.ts](src/tools/github-read.ts), a second client with four routes that are all GET. It shares the rate-limit handling with the issue client ([src/tools/github-transport.ts](src/tools/github-transport.ts)) and none of its routes, and a test fails if either client gains a route or the reader gains a method.
+The token is `GITHUB_READ_TOKEN`, or `GITHUB_TOKEN` when that is unset. Dependabot alerts need a token with that right on the tracker repo; without it they are skipped with a note.
+
+[src/checks/tracker.ts](src/checks/tracker.ts) reads the tracker itself: `GET /api/health`, then `GET /api/refresh?period=<period>` for each configured period, which returns the cache's age and count and starts nothing. It reports `tracker-down`, `tracker-stale` (a period's cache is older than `trackerStaleHours`, or missing) and `tracker-count-drop` (a period's count fell by more than `trackerCountDropPercent` since the previous tick).
+It never sends anything but GET, and never to any other path. `test/checks/tracker.test.ts` fails if it does.
 
 ## Run log
 

@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
+import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import type { Finding, Severity } from "../findings.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
@@ -290,6 +292,15 @@ const WHAT_IS_WRONG = new Map<string, string>([
   ["no-backend", "The ingress has no ready pod to send this site's requests to."],
   ["slow", "The site answers slowly."],
   ["tls-expiring", "The site's TLS certificate is close to its expiry date, or past it."],
+  ["pr-unreviewed", "A pull request on the tracker repo has waited longer than it should and nobody has reviewed it."],
+  ["ci-failing", "The latest run of a workflow on the tracker repo's main branch failed."],
+  ["dependabot-alerts", "The tracker repo has open Dependabot alerts: it depends on a package with a known vulnerability."],
+  ["tracker-down", "The tracker's server does not pass its own health check."],
+  [
+    "tracker-stale",
+    "The tracker has not rebuilt the leaderboard cache of one period for too long, so that leaderboard shows old data. The hourly refresh should keep every period fresh.",
+  ],
+  ["tracker-count-drop", "The leaderboard cache of one period holds clearly fewer entries than it did one tick earlier."],
 ]);
 
 const TITLES = new Map<string, string>([
@@ -308,6 +319,12 @@ const TITLES = new Map<string, string>([
   ["no-backend", "No backend"],
   ["slow", "Site slow"],
   ["tls-expiring", "TLS certificate expiring"],
+  ["pr-unreviewed", "PR waiting for a review"],
+  ["ci-failing", "CI failing"],
+  ["dependabot-alerts", "Dependabot alerts"],
+  ["tracker-down", "Tracker down"],
+  ["tracker-stale", "Tracker data stale"],
+  ["tracker-count-drop", "Tracker count dropped"],
 ]);
 
 const RESOURCE_NAMES = new Map<string, string>([
@@ -322,6 +339,7 @@ const RESOURCE_NAMES = new Map<string, string>([
 ]);
 
 const WORKLOADS = new Set(["deployment", "replicaset", "daemonset", "job", "pod"]);
+const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 
@@ -377,12 +395,52 @@ type Target =
   | { readonly type: "node"; readonly name: string }
   | { readonly type: "cluster" }
   | { readonly type: "namespaced"; readonly resource: string; readonly namespace: string; readonly name: string }
+  | { readonly type: "pull"; readonly repo: string; readonly number: string }
+  | { readonly type: "ci"; readonly repo: string; readonly branch: string }
+  | { readonly type: "dependabot"; readonly repo: string }
+  | { readonly type: "tracker"; readonly origin: string; readonly period: string | undefined }
   | { readonly type: "other" };
+
+/** The Repo Keeper writes `pr/<owner>/<repo>/<number>`, `ci/<owner>/<repo>/<branch>` and `dependabot/<owner>/<repo>`. */
+function repoTarget(head: string, rest: readonly string[]): Target {
+  const [owner, name, ...tail] = rest;
+  if (owner === undefined || name === undefined || !REPO_NAME.test(`${owner}/${name}`)) {
+    return { type: "other" };
+  }
+  const repo = `${owner}/${name}`;
+  const [number = ""] = tail;
+  if (head === "pr" && tail.length === 1 && /^\d+$/.test(number)) {
+    return { type: "pull", repo, number };
+  }
+  if (head === "ci" && tail.length > 0) {
+    return { type: "ci", repo, branch: tail.join("/") };
+  }
+  return head === "dependabot" && tail.length === 0 ? { type: "dependabot", repo } : { type: "other" };
+}
+
+/**
+ * The Data Checker writes `tracker/<host>` and `tracker/<host>/<period>`. A subject has no scheme:
+ * it is taken from the configured site URL on that host, and is https when there is none.
+ */
+function trackerTarget(head: string, rest: readonly string[], urls: readonly string[]): Target {
+  const [host, period, ...more] = rest;
+  if (head !== "tracker" || host === undefined || host === "" || more.length > 0) {
+    return { type: "other" };
+  }
+  const site = urls.find((candidate) => URL.canParse(candidate) && new URL(candidate).host === host);
+  return { type: "tracker", origin: site === undefined ? `https://${host}` : new URL(site).origin, period };
+}
 
 /** What a subject points at. The checks write `node/<name>`, `<resource>/<namespace>/<name>`, `site/<host><path>`, `tls/<host>`. */
 function targetOf(finding: Finding, urls: readonly string[]): Target {
   const [head = "", ...rest] = finding.subject.split("/");
   const [first, second] = rest;
+  if (finding.cluster === REPO_SCOPE) {
+    return repoTarget(head, rest);
+  }
+  if (finding.cluster === TRACKER_SCOPE) {
+    return trackerTarget(head, rest, urls);
+  }
   if (finding.cluster === SITES_SCOPE) {
     if (head === "site" && first !== undefined) {
       const url = urls.find((candidate) => siteSubject(candidate) === finding.subject);
@@ -418,6 +476,16 @@ function whereOf(finding: Finding, target: Target): string {
       const resource = RESOURCE_NAMES.get(target.resource) ?? target.resource;
       return `${resource} ${code(target.name)} in namespace ${code(target.namespace)}, ${cluster}`;
     }
+    case "pull":
+      return `pull request ${code(`#${target.number}`)} of ${code(target.repo)}`;
+    case "ci":
+      return `branch ${code(target.branch)} of ${code(target.repo)}`;
+    case "dependabot":
+      return `the Dependabot alerts of ${code(target.repo)}`;
+    case "tracker":
+      return target.period === undefined
+        ? `the tracker at ${code(target.origin)}`
+        : `the ${code(target.period)} leaderboard cache of the tracker at ${code(target.origin)}`;
     default:
       return `${code(finding.subject)} (${code(finding.cluster)})`;
   }
@@ -458,6 +526,23 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
       }
       return commands;
     }
+    case "pull":
+      return [
+        `gh pr view ${sh(target.number)} --repo ${sh(target.repo)}`,
+        `gh api --method GET ${sh(`repos/${target.repo}/pulls/${target.number}/reviews`)} --jq length`,
+      ];
+    case "ci":
+      return [`gh run list --repo ${sh(target.repo)} --branch ${sh(target.branch)} --limit 10`];
+    case "dependabot":
+      return [
+        `gh api --method GET ${sh(`repos/${target.repo}/dependabot/alerts?state=open&per_page=100`)} ` +
+          `--jq ${sh(".[] | [.security_advisory.severity, .dependency.package.name, .html_url] | @tsv")}`,
+      ];
+    case "tracker":
+      // Plain curl sends a GET. The refresh path is only ever read: another method would start a rebuild.
+      return target.period === undefined
+        ? [`curl -sS -i ${sh(`${target.origin}${TRACKER_ROUTES.health}`)}`]
+        : [`curl -sS ${sh(`${target.origin}${TRACKER_ROUTES.refresh}?period=${target.period}`)}`];
     default:
       return [];
   }
@@ -485,6 +570,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
   const target = targetOf(finding, urls);
   const commands = handCheck(finding, urls);
   const usesKubectl = commands.some((command) => command.startsWith("kubectl"));
+  const readsCache = target.type === "tracker" && target.period !== undefined;
 
   const check =
     commands.length === 0
@@ -493,6 +579,12 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
           fenced("sh", commands.join("\n")),
           ...(usesKubectl
             ? ["", `${code(`--context ${finding.cluster}`)} is Night Shift's name for the cluster. Use your own context name if it differs.`]
+            : []),
+          ...(readsCache
+            ? [
+                "",
+                "The command is a GET: it reads the cache's age and count and starts nothing. A POST to the same path starts a full rebuild, which has taken the pod down before.",
+              ]
             : []),
         ];
 

@@ -25,6 +25,7 @@ import { fakeGitHub, type FakeGitHub, type FakeIssue } from "../helpers/fake-git
 import { readRunLog, type LogEntry } from "../workflow/helpers.ts";
 
 const REPO = "saiudayagiri/nst-night-shift";
+const TRACKER_REPO = "nst-sdc/Open-Source-Tracker-NST";
 const URLS = ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "http://memory.airis.org.in/health"];
 const T0 = Date.parse("2026-12-19T20:00:00.000Z");
 const TICK_MS = 30 * 60_000;
@@ -840,14 +841,73 @@ describe("renderIssue", () => {
   });
 
   it("says so when it knows no command for a kind of finding", () => {
-    const repo = finding(1, { cluster: "repo", kind: "ci-failing", subject: "main", detail: "CI is red" });
+    const gpu = finding(1, { cluster: "gpu", kind: "gpu-idle", subject: "hami", detail: "a share is held and idle" });
 
-    const { title, body } = renderIssue(repo, { since: at(1) });
+    const { title, body } = renderIssue(gpu, { since: at(1) });
 
-    expect(title).toBe("ci-failing: main (repo)");
-    expect(body).toContain("**What is wrong:** The `ci-failing` check found a problem.");
-    expect(body).toContain("**Where:** `main` (`repo`)");
+    expect(title).toBe("gpu-idle: hami (gpu)");
+    expect(body).toContain("**What is wrong:** The `gpu-idle` check found a problem.");
+    expect(body).toContain("**Where:** `hami` (`gpu`)");
     expect(body).toContain("No command is known for this kind of finding yet.");
+  });
+
+  it("shows a pull request of the tracker repo with gh commands, and links nothing to it", () => {
+    const pull = finding(1, {
+      cluster: "repo",
+      kind: "pr-unreviewed",
+      severity: "warning",
+      subject: `pr/${TRACKER_REPO}/12`,
+      detail: '#12 "Fix the leaderboard sort" by student-login: open for 5 days with no review (limit 3 days)',
+    });
+
+    const { title, body } = renderIssue(pull, { since: at(1), urls: URLS });
+
+    expect(title).toBe(`PR waiting for a review: pr/${TRACKER_REPO}/12 (repo)`);
+    expect(body).toContain("**What is wrong:** A pull request on the tracker repo has waited longer than it should and nobody has reviewed it.");
+    expect(body).toContain(`**Where:** pull request \`#12\` of \`${TRACKER_REPO}\``);
+    expect(body).toContain(
+      ["```sh", `gh pr view 12 --repo ${TRACKER_REPO}`, `gh api --method GET repos/${TRACKER_REPO}/pulls/12/reviews --jq length`, "```"].join("\n"),
+    );
+    expect(body).not.toContain("--context");
+    // A reference GitHub would turn into a link puts a line on the pull request's own page. None may be written.
+    const outsideCode = visible(body).replaceAll(/```[\s\S]*?```/g, "").replaceAll(/`[^`\n]*`/g, "");
+    expect(outsideCode).not.toMatch(/#\d|github\.com|@\w/);
+  });
+
+  it("shows a stale tracker period with a curl that only reads, and says so", () => {
+    const stale = finding(1, {
+      cluster: "tracker",
+      kind: "tracker-stale",
+      severity: "warning",
+      subject: "tracker/os.nstsdc.org/all",
+      detail: "the cache for period all was last rebuilt 49 h 13 min ago, at 2026-12-16T10:46:32.592Z (limit 2 h); it holds 3024 entries",
+    });
+
+    const { title, body } = renderIssue(stale, { since: at(1), urls: URLS });
+
+    expect(title).toBe("Tracker data stale: tracker/os.nstsdc.org/all (tracker)");
+    expect(body).toContain("**Where:** the `all` leaderboard cache of the tracker at `https://os.nstsdc.org`");
+    expect(body).toContain(["```sh", "curl -sS 'https://os.nstsdc.org/api/refresh?period=all'", "```"].join("\n"));
+    expect(body).toContain("The command is a GET: it reads the cache's age and count and starts nothing.");
+  });
+
+  it("has its own words and title for every kind the repo and tracker checks emit", () => {
+    const kinds: [string, string, string][] = [
+      ["repo", "pr-unreviewed", `pr/${TRACKER_REPO}/12`],
+      ["repo", "ci-failing", `ci/${TRACKER_REPO}/main`],
+      ["repo", "dependabot-alerts", `dependabot/${TRACKER_REPO}`],
+      ["tracker", "tracker-down", "tracker/os.nstsdc.org"],
+      ["tracker", "tracker-stale", "tracker/os.nstsdc.org/week"],
+      ["tracker", "tracker-count-drop", "tracker/os.nstsdc.org/week"],
+    ];
+    for (const [cluster, kind, subject] of kinds) {
+      const { title, body } = renderIssue(finding(1, { cluster, kind, subject }), { since: at(1), urls: URLS });
+
+      expect(title, kind).not.toContain(kind);
+      expect(body, kind).not.toContain("check found a problem");
+      expect(body, kind).not.toContain("No command is known");
+      expect(body.includes("The command is a GET"), kind).toBe(kind === "tracker-stale" || kind === "tracker-count-drop");
+    }
   });
 
   it("keeps a hostile detail from passing for a marker, breaking the code block or naming a person", () => {
@@ -943,8 +1003,83 @@ describe("handCheck", () => {
     ],
     ["a subject it does not know", { subject: "something" }, []],
     ["a sites subject it does not know", { cluster: "sites", subject: "dns/os.nstsdc.org" }, []],
+    [
+      "a pull request that waits for a review",
+      { cluster: "repo", kind: "pr-unreviewed", subject: `pr/${TRACKER_REPO}/12` },
+      [`gh pr view 12 --repo ${TRACKER_REPO}`, `gh api --method GET repos/${TRACKER_REPO}/pulls/12/reviews --jq length`],
+    ],
+    [
+      "failing CI on main",
+      { cluster: "repo", kind: "ci-failing", subject: `ci/${TRACKER_REPO}/main` },
+      [`gh run list --repo ${TRACKER_REPO} --branch main --limit 10`],
+    ],
+    [
+      "failing CI on a branch with a slash in its name",
+      { cluster: "repo", kind: "ci-failing", subject: `ci/${TRACKER_REPO}/release/v2` },
+      [`gh run list --repo ${TRACKER_REPO} --branch release/v2 --limit 10`],
+    ],
+    [
+      "Dependabot alerts",
+      { cluster: "repo", kind: "dependabot-alerts", subject: `dependabot/${TRACKER_REPO}` },
+      [
+        `gh api --method GET 'repos/${TRACKER_REPO}/dependabot/alerts?state=open&per_page=100' ` +
+          "--jq '.[] | [.security_advisory.severity, .dependency.package.name, .html_url] | @tsv'",
+      ],
+    ],
+    ["a pull request subject without a number", { cluster: "repo", kind: "pr-unreviewed", subject: `pr/${TRACKER_REPO}/twelve` }, []],
+    ["a repo subject without a repo", { cluster: "repo", kind: "ci-failing", subject: "ci/main" }, []],
+    ["a repo subject it does not know", { cluster: "repo", kind: "ci-failing", subject: `wiki/${TRACKER_REPO}` }, []],
+    ["a repo subject with more than a repo", { cluster: "repo", subject: `dependabot/${TRACKER_REPO}/3` }, []],
+    [
+      "a tracker that is down",
+      { cluster: "tracker", kind: "tracker-down", subject: "tracker/os.nstsdc.org" },
+      ["curl -sS -i https://os.nstsdc.org/api/health"],
+    ],
+    [
+      "a stale tracker period",
+      { cluster: "tracker", kind: "tracker-stale", subject: "tracker/os.nstsdc.org/month" },
+      ["curl -sS 'https://os.nstsdc.org/api/refresh?period=month'"],
+    ],
+    [
+      "a tracker count that dropped",
+      { cluster: "tracker", kind: "tracker-count-drop", subject: "tracker/os.nstsdc.org/all" },
+      ["curl -sS 'https://os.nstsdc.org/api/refresh?period=all'"],
+    ],
+    [
+      "a tracker on a host that a configured URL serves over http",
+      { cluster: "tracker", kind: "tracker-down", subject: "tracker/memory.airis.org.in" },
+      ["curl -sS -i http://memory.airis.org.in/api/health"],
+    ],
+    [
+      "a tracker on a host that is in no configured URL",
+      { cluster: "tracker", kind: "tracker-stale", subject: "tracker/tracker.local:3000/week" },
+      ["curl -sS 'https://tracker.local:3000/api/refresh?period=week'"],
+    ],
+    ["a tracker subject it does not know", { cluster: "tracker", subject: "tracker/os.nstsdc.org/all/extra" }, []],
+    ["a tracker subject without a host", { cluster: "tracker", subject: "tracker" }, []],
+    ["another subject in the tracker scope", { cluster: "tracker", subject: "roster/os.nstsdc.org" }, []],
   ])("gives the command for %s", (_name, parts, commands) => {
     expect(handCheck(finding(1, parts), URLS)).toEqual(commands);
+  });
+
+  it("offers only reads for the repo and the tracker: gh view, list and GET, and curl without a method or a body", () => {
+    const findings = [
+      finding(1, { cluster: "repo", subject: `pr/${TRACKER_REPO}/12` }),
+      finding(1, { cluster: "repo", subject: `ci/${TRACKER_REPO}/main` }),
+      finding(1, { cluster: "repo", subject: `dependabot/${TRACKER_REPO}` }),
+      finding(1, { cluster: "repo", subject: "ci/a/b/x; gh pr merge 1" }),
+      finding(1, { cluster: "tracker", subject: "tracker/os.nstsdc.org" }),
+      finding(1, { cluster: "tracker", subject: "tracker/os.nstsdc.org/all" }),
+      finding(1, { cluster: "tracker", subject: "tracker/os.nstsdc.org/all -X POST" }),
+    ];
+    const commands = findings.flatMap((each) => handCheck(each, URLS));
+
+    expect(commands).toHaveLength(8);
+    expect(commands.filter((command) => !/^(?:gh (?:pr view|run list|api --method GET) |curl -sS (?:-i )?'?https:\/\/)/.test(command))).toEqual([]);
+    // Outside of quotes, where the shell would read it, no command carries a method, a body or a second command.
+    const unquoted = commands.map((command) => command.replaceAll(/'[^']*'/g, "''"));
+    expect(unquoted.filter((command) => /(?:^|\s)(?:-X|--request|-d|--data\S*|-F|-f|--field|--raw-field|--input)\b|[;&|]/.test(command))).toEqual([]);
+    expect(commands.filter((command) => command.includes("api/admin"))).toEqual([]);
   });
 
   it("quotes a name that the shell would read as more than a word", () => {

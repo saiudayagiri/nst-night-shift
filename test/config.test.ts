@@ -19,14 +19,27 @@ const defaultThresholds = {
   siteTimeoutSeconds: 10,
   siteSlowP95Ms: 3000,
   prUnreviewedDays: 3,
-  trackerRefreshMaxAgeHours: 2,
+  trackerStaleHours: 2,
+  trackerCountDropPercent: 5,
 };
 
 const issuesRepo = "saiudayagiri/nst-night-shift";
+const defaultTracker = { url: "https://os.nstsdc.org", periods: ["all", "week", "month"] };
 
 describe("parseConfig", () => {
-  it("fills in the default thresholds and the default issues repo", () => {
-    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
+  it("fills in the default thresholds, the default issues repo and the default tracker", () => {
+    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
+  });
+
+  it("takes the tracker's URL and periods from the config, and defaults the one that is missing", () => {
+    expect(parseConfig({ ...valid, tracker: { url: "http://tracker.tracker.svc:3000/" } }).tracker).toEqual({
+      url: "http://tracker.tracker.svc:3000/",
+      periods: ["all", "week", "month"],
+    });
+    expect(parseConfig({ ...valid, tracker: { periods: ["week", "2026-12"] } }).tracker).toEqual({
+      url: "https://os.nstsdc.org",
+      periods: ["week", "2026-12"],
+    });
   });
 
   it("takes the issues repo from the config", () => {
@@ -59,6 +72,14 @@ describe("parseConfig", () => {
     ["a repo without an owner", { ...valid, repo: "Open-Source-Tracker-NST" }, /owner\/name/],
     ["an issues repo that is a URL", { ...valid, issuesRepo: "https://github.com/a/b" }, /owner\/name[\s\S]*issuesRepo/],
     ["an unknown key", { ...valid, kubeconfigs: [] }, /kubeconfigs/],
+    ["a tracker URL with a path", { ...valid, tracker: { url: "https://os.nstsdc.org/api/refresh" } }, /origin without a path/],
+    ["a tracker URL with a query", { ...valid, tracker: { url: "https://os.nstsdc.org/?period=all" } }, /origin without a path/],
+    ["a tracker URL that is not http(s)", { ...valid, tracker: { url: "ftp://os.nstsdc.org" } }, /http\(s\) URL/],
+    ["an empty list of tracker periods", { ...valid, tracker: { periods: [] } }, /at least one period/],
+    ["duplicate tracker periods", { ...valid, tracker: { periods: ["all", "all"] } }, /periods must be unique/],
+    ["a tracker period that is more than a name", { ...valid, tracker: { periods: ["all&x=1"] } }, /letters, digits, dashes/],
+    ["an unknown tracker key", { ...valid, tracker: { method: "GET" } }, /method/],
+    ["the old name of the tracker threshold", { ...valid, thresholds: { trackerRefreshMaxAgeHours: 2 } }, /trackerRefreshMaxAgeHours/],
     ["a threshold out of range", { ...valid, thresholds: { pvcUsagePercent: 150 } }, /pvcUsagePercent/],
     ["a threshold of the wrong type", { ...valid, thresholds: { certExpiryDays: "14" } }, /certExpiryDays/],
   ])("rejects %s", (_name, input, message) => {
@@ -98,6 +119,7 @@ describe("loadConfig", () => {
       urls: ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"],
       repo: "nst-sdc/Open-Source-Tracker-NST",
       issuesRepo,
+      tracker: defaultTracker,
       thresholds: defaultThresholds,
     });
   });
@@ -105,7 +127,7 @@ describe("loadConfig", () => {
   it("loads JSON", async () => {
     const path = await fixture("night-shift.json", JSON.stringify(valid));
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
   });
 
   it("loads .yml the same as .yaml", async () => {
@@ -119,7 +141,7 @@ describe("loadConfig", () => {
       ].join("\n"),
     );
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
   });
 
   it("rejects an unknown file extension without reading the file", async () => {

@@ -192,3 +192,54 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 - **Hard limit 4:** the detail is cut to one line of 1500 characters, e-mail addresses are removed, and it sits in a code block, so an `@name` in a kubelet message notifies nobody. A namespace or pod named after a student still goes through: the Clerk cannot tell a name from a word.
 - **Dry run.** With no client (`githubIssuesFromEnv` gave undefined) nothing is read or written and no state is kept. Every Finding is logged as `clerk.dry_run` with the title and body of the issue it would open, on every tick, because without a read every Finding looks new.
 - **Omega:** `runClerk` is safe to run again at any point, so it can be a plain step or a tool step. The tool-journal question from task 2's notes was not tried and no longer decides anything for the Clerk.
+
+## Task 6: Repo Keeper and Data Checker (18 Dec 2026)
+
+### What was built
+
+- `src/tools/github-transport.ts`: `githubTransport(routes, options)`, which is the `send` and the rate-limit handling that used to live inside `github.ts`, unchanged, now taking a route table. Also `GitHubError`, `GitHubRateLimitError` and `parseAnswer`. `github.ts` re-exports what it exported before.
+- `src/tools/github-read.ts`: `RepoReader`, `githubReader({ repo, token, fetch? })`, `githubReaderFromEnv(repo)`, the route table `GITHUB_READ_ROUTES` and `getOnly(fetch)`.
+- `src/checks/repo.ts`: `checkRepo(reader, context)` returns `{ findings, notes, complete }` and never rejects. Scope `repo`.
+- `src/checks/tracker.ts`: `checkTracker(config.tracker, context, { fetch? })` returns `{ findings, measurements, notes, complete }` and never rejects. Scope `tracker`.
+- `src/config.ts`: new `tracker: { url, periods }` (default `https://os.nstsdc.org` and `all`, `week`, `month`). `trackerRefreshMaxAgeHours` is now `trackerStaleHours` (default 2), and `trackerCountDropPercent` (default 5) is new. The old name is rejected as an unknown key.
+- `src/agents/clerk.ts`: words, titles and hand-check commands for the six new kinds.
+
+| Kind | Severity | Subject | Fires when |
+|---|---|---|---|
+| `pr-unreviewed` | warning | `pr/<owner>/<repo>/<number>` | an open pull request, not a draft, is more than `prUnreviewedDays` old and nobody has reviewed it |
+| `ci-failing` | warning | `ci/<owner>/<repo>/<branch>` | the latest completed run of at least one workflow on `main` ended in `failure`, `timed_out` or `startup_failure` |
+| `dependabot-alerts` | warning | `dependabot/<owner>/<repo>` | there is an open alert. The detail counts them by severity |
+| `tracker-down` | critical | `tracker/<host>` | `GET /api/health` is not HTTP 200 with `{"ok":true}`, or does not answer in `siteTimeoutSeconds` |
+| `tracker-stale` | warning, critical with no cache | `tracker/<host>/<period>` | `cachedAt` is older than `trackerStaleHours`, or null |
+| `tracker-count-drop` | warning | `tracker/<host>/<period>` | `count` fell by more than `trackerCountDropPercent` since the previous tick's measurement |
+
+### The two GitHub clients
+
+- **Two route tables over one transport.** The issue client still has its six routes and the reader has four: `GET …/pulls`, `GET …/pulls/{number}/reviews`, `GET …/actions/runs` and `GET …/dependabot/alerts`. Neither can call a route of the other: `send` only takes a name from its own table.
+- **The reader is read-only twice over.** Its table holds GET routes only, and its fetch is wrapped in `getOnly`, which turns down any other method before the request is made. `test/tools/github-read.test.ts` checks the table, reads the source for any other method, verb or path, and shows that a write route added to a table would still be stopped (`ERR_NOT_A_GET`).
+- **The guard on `github.ts` changed with the move.** It now also reads `github-transport.ts`: the one fetch call is there, and the forbidden words and paths are checked in both files. `send(` must appear in `github.ts` exactly once per route.
+- **Rate limit.** Each client keeps its own reading of `x-ratelimit-remaining`. With one token both see the same quota in their own answers. At 50 or fewer left the reader stops too, and `checkRepo` notes what it could not read.
+- **Tokens.** `githubReaderFromEnv` takes `GITHUB_READ_TOKEN`, else `GITHUB_TOKEN`. The tracker repo belongs to `nst-sdc` and the issues repo does not, and a fine-grained token has one owner, so reading Dependabot alerts will need a second token. With no token at all `checkRepo(undefined, …)` reads nothing and says so.
+- **No request has been made against the real GitHub.** The four endpoints, their parameters (`status=completed`, `exclude_pull_requests=true`) and the 403 or 404 for alerts a token may not read are from GitHub's REST docs as remembered.
+
+### Decisions the later tasks rely on
+
+- **`complete: false` means the scope must not look healthy.** When it is false, task 7 passes the scope (`REPO_SCOPE`, `TRACKER_SCOPE`) in the Clerk's `uncheckedScopes`, so open issues are not counted as absent. It is false when a read failed, when there is no token, and when the tracker is down (the periods are then not asked). Dependabot alerts the token may not read are a skip: a note, and `complete` stays true, or the repo's issues would never close.
+- **`notes` are not findings.** They say what was skipped or unread, as codes (`pull requests not checked: HTTP 502`). No issue is filed for them. Task 7 should log them and task 8 can show them. There is no `repo-read-failed` or `tracker-read-failed` kind: a token that stopped working shows only in the notes.
+- **What counts as a review:** one that was submitted (not `PENDING`), by someone other than the author, and not by an app (`user.type` is `Bot`). An author's replies on their own pull request arrive as reviews, and an automatic review is not the look a person owes. Drafts are left out. The age is counted from `created_at`, also for a pull request that was a draft for a while.
+- **One reviews request per waiting pull request**, the oldest 50 per tick (`MAX_REVIEW_LOOKUPS`). More than that is a note. A pull request that was looked at once stays inside the 50, because only older ones leave.
+- **CI goes by workflow.** One request for the 100 latest completed runs on `main`. For each workflow the newest one decides. Runs for pull requests and runs of a commit in another repository are left out: a pull request from a student's own `main` has the same branch name. `cancelled` and `skipped` are not failures. All failing workflows make one Finding for the branch.
+- **Tracker: four GETs per tick, one after another, no retry.** The Verifier's second look is the retry. When the health check fails nothing else is asked.
+- **Only `cachedAt` and `count` are read from the tracker's answer.** `fresh` and `cooldownMs` are ignored. Nothing else of an answer can reach a Finding, a note or a measurement.
+- **`tracker-count-drop` needs a history, and nothing saves one yet.** The measurement is `{ period, timestamp, cachedAt, count }`. Task 7 has to save each tick's `measurements` and pass the recent ones back as `context.history`, as for the Site Prober. The rule compares with the newest measurement of the period from before `context.now`, so the Verifier's second look in the same tick does not compare a count with itself.
+- **A count drop is seen for one tick.** The next tick compares with the lower count and finds nothing, so the Clerk closes the issue after 3 ticks although the entries are still missing. If the issue should stay open, the rule has to compare with a longer window.
+- **A period with no cache gets `tracker-stale` (critical) and no `tracker-count-drop`**, although its count went to zero: it is one problem.
+- **The subject carries the repo or the host**, so the Clerk can write a command without knowing the config. For a tracker period it is `tracker/<host>/<period>`, not the bare period. Each period still has its own fingerprint and its own issue. `tracker.url` must be an origin without a path.
+- **A dead tunnel now opens up to three issues**: `tunnel-down` or `site-down` from the Site Prober, `tunnel-down` from the Cluster Scout and `tracker-down` from here. Grouping them is the Verifier's or the triage model's job.
+- **Nothing in an issue links to the tracker repo.** The pull request number, the run's URL and the repo name are in code, where GitHub makes no link. A link would put a "mentioned" line on the pull request's own page, which is a write on a repo where filing waits for a maintainer's OK. The Reporter must keep to this.
+- **Hand-check commands:** `gh pr view`, `gh run list` and `gh api --method GET` for the repo, plain `curl` for the tracker. An issue for a tracker period says that the command is a GET and that a POST to the same path starts a rebuild. The `gh` flags were checked against `gh` 2.104.0 (`--help`), not run.
+
+### Not checked
+
+- **No read has been made against the real tracker or the real GitHub.** The session had no network: a live run of `checkTracker` got `ENOTFOUND` and reported `tracker-down`. The tracker's answers in the tests are the ones written down in the task (18 Dec: `all` and `month` rebuilt 16 Dec 10:46 UTC, `week` rebuilt 18 Dec). Run it once with the network and compare.
+- The plan's "summary count equals the roster count" check is not built. The task as given replaced it with the cache checks above, and no GET that returns a roster count is known.

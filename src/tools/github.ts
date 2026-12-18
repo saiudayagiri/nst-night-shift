@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { GitHubError, githubTransport, parseAnswer, type GitHubTransportOptions, type RateLimit } from "./github-transport.ts";
 
 /**
  * GitHub issues over REST, for the Clerk. One repository, issues and comments and labels only.
@@ -7,12 +8,14 @@ import { z } from "zod";
  * else: there is no way to hand it a method or a path. The guard in `test/tools/github.test.ts`
  * reads this file and fails when a route is added or a request is made any other way.
  *
- * The client also looks after the rate limit. It reads `x-ratelimit-remaining` from every answer,
- * stops calling while the quota is under a floor, waits out a short `retry-after`, and leaves at
- * least a second between two writes.
+ * `send` itself, with the rate-limit handling, lives in `github-transport.ts`: it reads
+ * `x-ratelimit-remaining` from every answer, stops calling while the quota is under a floor, waits
+ * out a short `retry-after`, and leaves at least a second between two writes. The read-only client
+ * for the tracker repo (`github-read.ts`) uses the same transport with its own route table.
  */
 
-export const GITHUB_API = "https://api.github.com";
+export { GITHUB_API, GitHubError, GitHubRateLimitError } from "./github-transport.ts";
+export type { GitHubFetch, GitHubRequest, GitHubResponse, RateLimit } from "./github-transport.ts";
 
 /** The whole surface: four issue calls, and two label calls that together are "ensure label". */
 export const GITHUB_ROUTES = {
@@ -26,9 +29,7 @@ export const GITHUB_ROUTES = {
 
 export type GitHubRoute = keyof typeof GITHUB_ROUTES;
 
-const API_VERSION = "2022-11-28";
 const USER_AGENT = "nst-night-shift (clerk)";
-const REPO = /^[\w.-]+\/[\w.-]+$/;
 const PER_PAGE = 100;
 
 // --- what the Clerk sees ---
@@ -81,13 +82,6 @@ export interface CommentRef {
   readonly url: string;
 }
 
-export interface RateLimit {
-  /** Requests left in the current window, from `x-ratelimit-remaining`. */
-  readonly remaining: number;
-  /** When the window ends, in epoch milliseconds, from `x-ratelimit-reset`. */
-  readonly resetAt: number;
-}
-
 /** The only GitHub calls Night Shift makes to write. Tests run the real client over a fake `fetch`. */
 export interface GitHubIssues {
   /** `owner/name`. */
@@ -103,78 +97,7 @@ export interface GitHubIssues {
   rateLimit(): RateLimit | undefined;
 }
 
-// --- errors ---
-
-/**
- * A call that failed. `reason` is short and safe to publish (`HTTP 422`, `ECONNREFUSED`,
- * `timeout after 15 s`). It never carries the request, its headers or the raw error text.
- */
-export class GitHubError extends Error {
-  readonly route: GitHubRoute;
-  readonly reason: string;
-  /** The HTTP status, when GitHub answered. */
-  readonly status: number | undefined;
-
-  constructor(route: GitHubRoute, reason: string, status?: number) {
-    super(`github ${route}: ${reason}`);
-    this.name = "GitHubError";
-    this.route = route;
-    this.reason = reason;
-    this.status = status;
-  }
-}
-
-/** The quota is used up, or GitHub asked for a pause longer than the client waits. Try again after `resetAt`. */
-export class GitHubRateLimitError extends GitHubError {
-  /** Epoch milliseconds. Undefined when GitHub did not say. */
-  readonly resetAt: number | undefined;
-
-  constructor(route: GitHubRoute, reason: string, resetAt: number | undefined, status?: number) {
-    super(route, reason, status);
-    this.name = "GitHubRateLimitError";
-    this.resetAt = resetAt;
-  }
-}
-
-// --- what is injected ---
-
-export interface GitHubRequest {
-  readonly method: "GET" | "POST" | "PATCH";
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body?: string;
-  readonly signal: AbortSignal;
-}
-
-/** The part of a fetch `Response` the client reads. */
-export interface GitHubResponse {
-  readonly status: number;
-  readonly headers: { get(name: string): string | null };
-  json(): Promise<unknown>;
-}
-
-/** The global `fetch` fits. Tests pass a fake. */
-export type GitHubFetch = (url: string, init: GitHubRequest) => Promise<GitHubResponse>;
-
-export interface GitHubClientOptions {
-  /** `owner/name`. Every request goes to this repository. */
-  readonly repo: string;
-  readonly token: string;
-  /** Default: the global `fetch`. */
-  readonly fetch?: GitHubFetch;
-  /** Default: `https://api.github.com`. The token is sent here and nowhere else. */
-  readonly baseUrl?: string;
-  /** Default: a real timer. */
-  readonly sleep?: (ms: number) => Promise<void>;
-  /** Epoch milliseconds. Default: `Date.now`. */
-  readonly now?: () => number;
-  /** Default: 15 s for one request. */
-  readonly timeoutMs?: number;
-  /** While the quota is at or under this, no request is sent until the window resets. Default: 50. */
-  readonly minRemaining?: number;
-  /** The gap kept between two writes. Default: 1 s, which is what GitHub asks of integrations. */
-  readonly writeDelayMs?: number;
-  /** A `retry-after` up to this long is waited out, once. A longer one is an error. Default: 60 s. */
-  readonly maxRetryAfterMs?: number;
+export interface GitHubClientOptions extends GitHubTransportOptions {
   /** A list longer than this many pages of 100 is an error, never a short answer. Default: 10. */
   readonly maxPages?: number;
 }
@@ -214,181 +137,19 @@ function toIssue(raw: RawIssue): Issue {
   };
 }
 
-// --- small helpers ---
-
-function realSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-/** A system error code when there is one (`ECONNREFUSED`, also when wrapped as a `cause`), else the error's name. */
-function errorCode(error: unknown): string {
-  let current = error;
-  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && code !== "") {
-      return code;
-    }
-    current = current.cause;
+function issueParam(route: GitHubRoute, number: number): string {
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new GitHubError(route, "invalid issue number");
   }
-  return error instanceof Error ? error.name : "error";
-}
-
-function headerNumber(headers: GitHubResponse["headers"], name: string): number | undefined {
-  const text = headers.get(name);
-  if (text === null || text.trim() === "") {
-    return undefined;
-  }
-  const value = Number(text);
-  return Number.isFinite(value) ? value : undefined;
-}
-
-interface Answer {
-  readonly status: number;
-  readonly data: unknown;
-}
-
-interface Call {
-  /** Fills `{number}` or `{name}` in the route's path. */
-  readonly param?: string;
-  readonly query?: Readonly<Record<string, string>>;
-  readonly body?: Readonly<Record<string, unknown>>;
-  /** Statuses that are an answer and not an error. Default: any 2xx. */
-  readonly accept?: readonly number[];
+  return String(number);
 }
 
 // --- the client ---
 
 /** The REST client. Tests pass `fetch`; everything else has a default. */
 export function githubIssues(options: GitHubClientOptions): GitHubIssues {
-  const { repo, token } = options;
-  if (!REPO.test(repo)) {
-    throw new TypeError(`github: expected owner/name, got ${JSON.stringify(repo)}`);
-  }
-  if (token === "") {
-    throw new TypeError("github: the token is empty");
-  }
-  const [owner = "", name = ""] = repo.split("/");
-  const baseUrl = (options.baseUrl ?? GITHUB_API).replace(/\/+$/, "");
-  const doFetch: GitHubFetch = options.fetch ?? globalThis.fetch;
-  const sleep = options.sleep ?? realSleep;
-  const now = options.now ?? Date.now;
-  const timeoutMs = options.timeoutMs ?? 15_000;
-  const minRemaining = options.minRemaining ?? 50;
-  const writeDelayMs = options.writeDelayMs ?? 1000;
-  const maxRetryAfterMs = options.maxRetryAfterMs ?? 60_000;
-  const maxPages = options.maxPages ?? 10;
-
-  const headers = {
-    accept: "application/vnd.github+json",
-    authorization: `Bearer ${token}`,
-    "user-agent": USER_AGENT,
-    "x-github-api-version": API_VERSION,
-  };
-
-  let limit: RateLimit | undefined;
-  let lastWriteAt: number | undefined;
-
-  function urlOf(route: GitHubRoute, call: Call): string {
-    const path = GITHUB_ROUTES[route].path
-      .replace("{owner}", encodeURIComponent(owner))
-      .replace("{repo}", encodeURIComponent(name))
-      .replace(/\{(?:number|name)\}/, encodeURIComponent(call.param ?? ""));
-    const query = new URLSearchParams(call.query).toString();
-    return `${baseUrl}${path}${query === "" ? "" : `?${query}`}`;
-  }
-
-  function noteLimit(response: GitHubResponse): void {
-    const remaining = headerNumber(response.headers, "x-ratelimit-remaining");
-    const reset = headerNumber(response.headers, "x-ratelimit-reset");
-    if (remaining !== undefined && reset !== undefined) {
-      limit = { remaining, resetAt: reset * 1000 };
-    }
-  }
-
-  /** One HTTP request. A failure to get an answer is a `GitHubError` with a code, never the raw text. */
-  async function request(route: GitHubRoute, call: Call): Promise<{ response: GitHubResponse; data: unknown }> {
-    const { method, write } = GITHUB_ROUTES[route];
-    if (write) {
-      const wait = lastWriteAt === undefined ? 0 : lastWriteAt + writeDelayMs - now();
-      if (wait > 0) {
-        await sleep(wait);
-      }
-      lastWriteAt = now();
-    }
-    const body = call.body === undefined ? {} : { body: JSON.stringify(call.body) };
-    const contentType = call.body === undefined ? {} : { "content-type": "application/json" };
-    let response: GitHubResponse;
-    try {
-      response = await doFetch(urlOf(route, call), {
-        method,
-        headers: { ...headers, ...contentType },
-        ...body,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      const code = errorCode(error);
-      const timedOut = code === "TimeoutError" || code === "AbortError";
-      throw new GitHubError(route, timedOut ? `timeout after ${String(timeoutMs / 1000)} s` : code);
-    }
-    noteLimit(response);
-    let data: unknown;
-    try {
-      data = response.status === 204 ? undefined : await response.json();
-    } catch {
-      // An error page that is not JSON still has a status, and that is what gets reported.
-      data = undefined;
-    }
-    return { response, data };
-  }
-
-  /**
-   * The one way out. Refuses to call while the quota is under the floor, and waits out one short
-   * `retry-after`. GitHub turned that request down without acting on it, so sending it again is safe.
-   * Nothing else is sent twice: a write whose answer was lost may have happened.
-   */
-  async function send(route: GitHubRoute, call: Call = {}): Promise<Answer> {
-    for (let attempt = 0; ; attempt += 1) {
-      if (limit !== undefined && limit.remaining <= minRemaining && now() < limit.resetAt) {
-        throw new GitHubRateLimitError(route, `rate limit: ${String(limit.remaining)} requests left`, limit.resetAt);
-      }
-      const { response, data } = await request(route, call);
-      const { status } = response;
-      const retryAfter = headerNumber(response.headers, "retry-after");
-      const limited =
-        status === 429 || (status === 403 && (retryAfter !== undefined || (limit?.remaining ?? 1) === 0));
-      if (limited) {
-        const waitMs = retryAfter === undefined ? undefined : retryAfter * 1000;
-        if (attempt === 0 && waitMs !== undefined && waitMs <= maxRetryAfterMs) {
-          await sleep(waitMs);
-          continue;
-        }
-        const resetAt = waitMs === undefined ? limit?.resetAt : now() + waitMs;
-        throw new GitHubRateLimitError(route, `rate limited (HTTP ${String(status)})`, resetAt, status);
-      }
-      const accepted = call.accept === undefined ? status >= 200 && status < 300 : call.accept.includes(status);
-      if (!accepted) {
-        throw new GitHubError(route, `HTTP ${String(status)}`, status);
-      }
-      return { status, data };
-    }
-  }
-
-  function parse<T>(route: GitHubRoute, schema: z.ZodType<T>, data: unknown): T {
-    const result = schema.safeParse(data);
-    if (!result.success) {
-      throw new GitHubError(route, "unexpected answer");
-    }
-    return result.data;
-  }
-
-  function issueParam(route: GitHubRoute, number: number): string {
-    if (!Number.isSafeInteger(number) || number <= 0) {
-      throw new GitHubError(route, "invalid issue number");
-    }
-    return String(number);
-  }
+  const { maxPages = 10, ...transportOptions } = options;
+  const { repo, send, rateLimit } = githubTransport(GITHUB_ROUTES, { ...transportOptions, userAgent: USER_AGENT });
 
   return {
     repo,
@@ -411,7 +172,7 @@ export function githubIssues(options: GitHubClientOptions): GitHubIssues {
             page: String(page),
           },
         });
-        const raw = parse("listIssues", z.array(issueSchema), data);
+        const raw = parseAnswer("listIssues", z.array(issueSchema), data);
         issues = [...issues, ...raw.filter((issue) => issue.pull_request === undefined).map(toIssue)];
         if (raw.length < PER_PAGE) {
           return issues;
@@ -423,7 +184,7 @@ export function githubIssues(options: GitHubClientOptions): GitHubIssues {
       const { data } = await send("createIssue", {
         body: { title: issue.title, body: issue.body, labels: [...issue.labels] },
       });
-      return toIssue(parse("createIssue", issueSchema, data));
+      return toIssue(parseAnswer("createIssue", issueSchema, data));
     },
 
     async updateIssue(number, patch) {
@@ -439,12 +200,12 @@ export function githubIssues(options: GitHubClientOptions): GitHubIssues {
         body.labels = [...patch.labels];
       }
       const { data } = await send("updateIssue", { param: issueParam("updateIssue", number), body });
-      return toIssue(parse("updateIssue", issueSchema, data));
+      return toIssue(parseAnswer("updateIssue", issueSchema, data));
     },
 
     async createComment(number, body) {
       const { data } = await send("createComment", { param: issueParam("createComment", number), body: { body } });
-      const comment = parse("createComment", commentSchema, data);
+      const comment = parseAnswer("createComment", commentSchema, data);
       return { id: comment.id, url: comment.html_url };
     },
 
@@ -461,7 +222,7 @@ export function githubIssues(options: GitHubClientOptions): GitHubIssues {
       return { created: made.status === 201 };
     },
 
-    rateLimit: () => limit,
+    rateLimit,
   };
 }
 

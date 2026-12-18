@@ -21,6 +21,12 @@ repo: nst-sdc/Open-Source-Tracker-NST
 # The token comes from the GITHUB_TOKEN env variable. Without it the Clerk only logs what it would do.
 issuesRepo: saiudayagiri/nst-night-shift
 
+# Optional. The tracker whose leaderboard cache is checked, and the periods to check. These are the defaults.
+# Night Shift only reads it: GET /api/health and GET /api/refresh?period=<period>, never anything else.
+tracker:
+  url: https://os.nstsdc.org
+  periods: [all, week, month]
+
 # Optional. The values below are the defaults.
 thresholds:
   podRestartsPerHour: 5
@@ -30,4 +36,5 @@ thresholds:
   siteTimeoutSeconds: 10
   siteSlowP95Ms: 3000
   prUnreviewedDays: 3
-  trackerRefreshMaxAgeHours: 2
+  trackerStaleHours: 2
+  trackerCountDropPercent: 5

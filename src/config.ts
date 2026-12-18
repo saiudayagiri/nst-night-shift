@@ -39,8 +39,25 @@ const thresholdsSchema = z.strictObject({
   siteSlowP95Ms: z.number().positive().default(3000),
   /** Days an open PR may wait for a first review. */
   prUnreviewedDays: z.number().positive().default(3),
-  /** Maximum age of the tracker's last refresh tick. */
-  trackerRefreshMaxAgeHours: z.number().positive().default(2),
+  /** Hours since a tracker period's cache was last rebuilt before it is stale. The tracker refreshes hourly. */
+  trackerStaleHours: z.number().positive().default(2),
+  /** A tracker period's count may fall by this many percent from one tick to the next. */
+  trackerCountDropPercent: z.number().positive().max(100).default(5),
+});
+
+/** The tracker whose leaderboard cache is watched. Night Shift only ever reads it. */
+const trackerSchema = z.strictObject({
+  /** Where the tracker is served, without a path: its API is under `/api` there. */
+  url: z
+    .url({ protocol: /^https?$/, error: "expected an http(s) URL" })
+    .refine((url) => /^https?:\/\/[^/?#]+\/?$/.test(url), { error: "expected an origin without a path, such as https://os.nstsdc.org" })
+    .default("https://os.nstsdc.org"),
+  /** The leaderboard periods whose cache is checked, as the tracker names them. */
+  periods: z
+    .array(z.string().regex(/^[\w-]+$/, "use letters, digits, dashes and underscores"))
+    .min(1, "list at least one period")
+    .refine((periods) => !hasDuplicates(periods), { error: "periods must be unique" })
+    .default(["all", "week", "month"]),
 });
 
 const configSchema = z.strictObject({
@@ -61,12 +78,14 @@ const configSchema = z.strictObject({
    * repo, not the tracker: filing there waits for a maintainer's OK (docs/PLAN.md, hard limit 2).
    */
   issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
+  tracker: trackerSchema.prefault({}),
   thresholds: thresholdsSchema.prefault({}),
 });
 
 export type Config = z.infer<typeof configSchema>;
 export type ClusterConfig = Config["clusters"][number];
 export type Thresholds = Config["thresholds"];
+export type TrackerConfig = Config["tracker"];
 
 const parsers = new Map<string, (text: string) => unknown>([
   [".json", (text) => JSON.parse(text) as unknown],

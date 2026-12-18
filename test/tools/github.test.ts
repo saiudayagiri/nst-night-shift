@@ -15,6 +15,8 @@ import {
 import { fakeGitHub, type FakeGitHub } from "../helpers/fake-github.ts";
 
 const source = readFileSync(new URL("../../src/tools/github.ts", import.meta.url), "utf8");
+/** Where `send` and the one fetch call live. The read-only client for the tracker repo shares it. */
+const transportSource = readFileSync(new URL("../../src/tools/github-transport.ts", import.meta.url), "utf8");
 
 const REPO = "saiudayagiri/nst-night-shift";
 const TOKEN = "ghp_test_token_never_real";
@@ -507,25 +509,33 @@ describe("endpoint guard on src/tools/github.ts", () => {
 
   it("never mentions a method or a verb outside issues, comments and labels", () => {
     expect(source.match(forbiddenWord) ?? []).toEqual([]);
+    expect(transportSource.match(forbiddenWord) ?? []).toEqual([]);
   });
 
   it("names no path into repo contents, pulls, branches, releases or settings", () => {
     expect(source.match(forbiddenPath) ?? []).toEqual([]);
+    expect(transportSource.match(forbiddenPath) ?? []).toEqual([]);
   });
 
   it("spells out no path outside the route table", () => {
     const paths = [...source.matchAll(pathLiteral)].map((match) => match[1]);
 
     expect(paths.toSorted()).toEqual(Object.values(GITHUB_ROUTES).map((route) => route.path).toSorted());
+    // The transport knows no path of its own: it only fills in the ones a route table gives it.
+    expect([...transportSource.matchAll(pathLiteral)]).toEqual([]);
   });
 
   it("sends from one place only, and only by route name", () => {
-    expect(source.match(fetchCall)).toEqual(["doFetch("]);
+    // The client has no fetch call of its own. The transport has one, and no method but the route's.
+    expect(source.match(fetchCall)).toBeNull();
+    expect(transportSource.match(fetchCall)).toEqual(["doFetch("]);
+    expect(transportSource).not.toMatch(/method:\s*["'`]/);
+    expect(source).toContain("githubTransport(GITHUB_ROUTES, ");
 
     const routes = [...source.matchAll(sendCall)].map((match) => match[1]);
     expect(routes.toSorted()).toEqual(Object.keys(GITHUB_ROUTES).toSorted());
-    // `send(` appears once per route and once where it is defined, so no call passes anything but a literal name.
-    expect(source.match(/\bsend\(/g)).toHaveLength(routes.length + 1);
+    // `send(` appears once per route and nowhere else, so no call passes anything but a literal name.
+    expect(source.match(/\bsend\(/g)).toHaveLength(routes.length);
   });
 
   it("makes only those requests, to the one repository, whatever is called", async () => {
