@@ -7,8 +7,44 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Tasks 1 to 6 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner (proved on a two-step spike with a fake model), the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper and the Data Checker.
-The crew and the morning report come next.
+Tasks 1 to 7 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner, the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper, the Data Checker, and the crew that runs them as one tick every 30 minutes.
+The morning report and the deployment come next.
+
+## Run
+
+```sh
+# One tick, reading everything and writing nothing to GitHub. The run log shows the issues it would open.
+DATA_DIR=/tmp/night-shift node src/main.ts --once --dry-run --config config/example.yaml
+
+# The loop: a tick now, then one at every slot start, until it is stopped.
+node src/main.ts --config config/night-shift.yaml
+```
+
+| Variable | What for |
+|---|---|
+| `DATA_DIR` | run logs, checkpoints, history, the lock. Default `./data` |
+| `NIGHT_SHIFT_CONFIG` | the config file when `--config` is not given. Default `config/night-shift.yaml` |
+| `MODEL_BASE_URL`, `MODEL_NAME` | the triage model, any Chat Completions server (Ollama: `http://ollama.team-memory:11434/v1`, `qwen2.5:7b`). Without them there is no triage |
+| `MODEL_API_KEY`, `MODEL_TIMEOUT_SECONDS` | optional: a bearer token, and how long one answer may take (120) |
+| `GITHUB_TOKEN` | the issues repo. Without it, or with `--dry-run` or `DRY_RUN=1`, the Clerk writes nothing |
+| `GITHUB_READ_TOKEN` | the tracker repo, read only. Falls back to `GITHUB_TOKEN` |
+
+## One tick (the crew)
+
+[src/crew.ts](src/crew.ts) runs one tick as an Omega workflow through the crash-safe runner:
+
+```
+shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] → verifier → triage → clerk
+```
+
+- Code gathers the facts and decides what is filed. Every step but `triage` is plain code.
+- The Verifier ([src/agents/verifier.ts](src/agents/verifier.ts)) runs the check behind each candidate finding once more and drops what does not show twice. Nothing else drops a finding.
+- The pull requests of the tracker repo that wait for a review become one digest issue, not one issue each.
+- `triage` is the Shift Lead's model. It gets the verified findings as JSON and may move a severity by one step and write one line of likely cause that links findings ([src/prompts/shift-lead.md](src/prompts/shift-lead.md)). [src/agents/triage.ts](src/agents/triage.ts) checks its answer with zod: an answer that adds, drops or renames a finding is thrown away whole. When the model is down, slow or wrong, the tick files the findings untriaged and logs why. No tick fails for the model.
+- Each tick's site and tracker measurements and the pods' restart counts are kept under `$DATA_DIR/history` for 7 days and handed to the next ticks, so `slow`, `tracker-count-drop` and the restart rule can fire ([src/history.ts](src/history.ts)).
+- A scope that could not be read in full is passed to the Clerk as unchecked, so its open issues are not closed.
+
+[src/main.ts](src/main.ts) is the loop. It holds a file lock in `$DATA_DIR`, keeps the id and time of the tick in flight in `$DATA_DIR/ticks/current.json`, and continues that tick from its checkpoint when the process starts again. The schedule (`tickMinutes`, `timeZone`, `quietHours`) is in the config; the morning report is due at the first tick at or after `quietHours.end` (07:00 IST).
 
 ## Development
 
@@ -82,7 +118,9 @@ It never sends anything but GET, and never to any other path. `test/checks/track
 
 [src/workflow/runner.ts](src/workflow/runner.ts) runs an Omega workflow so that a killed process can continue it. It saves every checkpoint to `$DATA_DIR/checkpoints/<runId>.json` (write to a tmp file, then rename) and, when that file exists on start, resumes from it. The run log then shows `resumed from checkpoint <id> at step <name>`.
 
-`test/workflow/crash.test.ts` proves it: it starts the spike in a child process, kills it with `SIGKILL` during step 2, starts it again, and checks that step 1 did not run again and that the run finished. To try it by hand:
+After each tick the checkpoint files of all but the last 10 earlier ticks are deleted. A checkpoint file that cannot be read is moved to `checkpoints/bad/` and the tick starts again from its first step.
+
+`test/workflow/crash.test.ts` proves it twice. On the two-step spike: it starts the spike in a child process, kills it with `SIGKILL` during step 2, starts it again, and checks that step 1 did not run again and that the run finished. And on the real tick over fakes: it kills `src/main.ts --once` during the Verifier step, starts it again, and checks that the tick continues at the Verifier with the same id and that every problem has exactly one issue. To try the spike by hand:
 
 ```sh
 export DATA_DIR=/tmp/night-shift RUN_ID=demo SPIKE_HOLD_FILE=/tmp/night-shift-hold

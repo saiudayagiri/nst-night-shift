@@ -1,0 +1,254 @@
+import { z } from "zod";
+import { REPO_SCOPE } from "../checks/repo.ts";
+import { makeFinding, SEVERITIES, severitySteps, worse, type Finding, type Severity } from "../findings.ts";
+
+/**
+ * Triage: what happens to the verified Findings of a tick before the Clerk files them.
+ *
+ * Two parts. Grouping is plain code: the `pr-unreviewed` Findings of one repo become one digest
+ * Finding. The rest is the Shift Lead's model, which reads the Findings as JSON and may do two
+ * things only: move a severity by one step, and write one line about a likely cause that links
+ * Findings. Its answer is checked here before anything is done with it. An answer that adds or
+ * leaves out a Finding, changes a fingerprint or moves a severity by two steps is thrown away
+ * whole, and the tick goes on with the Findings as the checks made them.
+ */
+
+export const PR_UNREVIEWED = "pr-unreviewed";
+export const PR_REVIEW_DIGEST = "pr-review-digest";
+
+/** A digest lists this many pull requests in full and only the numbers of the rest. */
+export const MAX_DIGEST_LINES = 10;
+/** More Findings than this are not sent to the model: the prompt would outgrow a small model's window. */
+export const MAX_TRIAGE_FINDINGS = 40;
+export const MAX_CAUSE_CHARS = 200;
+
+const MAX_PROMPT_DETAIL_CHARS = 400;
+const PULL_SUBJECT = /^pr\/([\w.-]+\/[\w.-]+)\/(\d+)$/;
+const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+
+function plural(count: number, noun: string): string {
+  return `${String(count)} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function oneLine(text: string): string {
+  return text.replaceAll(/\s+/g, " ").trim();
+}
+
+// --- grouping, by code ---
+
+interface WaitingPull {
+  readonly number: string;
+  readonly finding: Finding;
+}
+
+function digestFinding(repo: string, pulls: readonly WaitingPull[]): Finding {
+  const listed = pulls.slice(0, MAX_DIGEST_LINES);
+  const rest = pulls.slice(MAX_DIGEST_LINES);
+  const lines = [
+    `${plural(pulls.length, "pull request")} of ${repo} ${pulls.length === 1 ? "waits" : "wait"} for a first review:`,
+    ...listed.map(({ finding }) => oneLine(finding.detail)),
+    ...(rest.length > 0 ? [`and ${String(rest.length)} more: ${rest.map(({ number }) => `#${number}`).join(", ")}`] : []),
+  ];
+  return makeFinding({
+    cluster: REPO_SCOPE,
+    kind: PR_REVIEW_DIGEST,
+    severity: pulls.map(({ finding }) => finding.severity).reduce(worse),
+    // The repo and nothing else: the fingerprint stays the same while pull requests come and go.
+    subject: repo,
+    detail: lines.join("\n"),
+    firstSeen: pulls.map(({ finding }) => finding.firstSeen).reduce((a, b) => (Date.parse(b) < Date.parse(a) ? b : a)),
+  });
+}
+
+/**
+ * Replaces the `pr-unreviewed` Findings of each repo by one `pr-review-digest` Finding whose
+ * subject is the repo and whose detail lists the pull requests, one per line. One issue then
+ * follows the whole queue, where one issue per pull request would open and close all week.
+ * The digest stands where the repo's first pull request stood. Every other Finding passes as it is.
+ */
+export function groupPullReviews(findings: readonly Finding[]): Finding[] {
+  const byRepo = new Map<string, WaitingPull[]>();
+  for (const finding of findings) {
+    const match = finding.kind === PR_UNREVIEWED ? PULL_SUBJECT.exec(finding.subject) : null;
+    const [, repo, number] = match ?? [];
+    if (repo !== undefined && number !== undefined) {
+      byRepo.set(repo, [...(byRepo.get(repo) ?? []), { number, finding }]);
+    }
+  }
+
+  const grouped: Finding[] = [];
+  const done = new Set<string>();
+  for (const finding of findings) {
+    const repo = finding.kind === PR_UNREVIEWED ? PULL_SUBJECT.exec(finding.subject)?.[1] : undefined;
+    const pulls = repo === undefined ? undefined : byRepo.get(repo);
+    if (repo === undefined || pulls === undefined) {
+      grouped.push(finding);
+    } else if (!done.has(repo)) {
+      done.add(repo);
+      grouped.push(digestFinding(repo, pulls));
+    }
+  }
+  return grouped;
+}
+
+// --- what the model is shown ---
+
+/**
+ * The user message for the Shift Lead's model: the Findings as JSON and nothing else. The
+ * instructions are the agent's prompt, `src/prompts/shift-lead.md`.
+ */
+export function triagePrompt(findings: readonly Finding[]): string {
+  return JSON.stringify({
+    findings: findings.map(({ fingerprint, cluster, kind, severity, subject, detail }) => {
+      const line = oneLine(detail);
+      return {
+        fingerprint,
+        scope: cluster,
+        kind,
+        severity,
+        subject,
+        detail: line.length > MAX_PROMPT_DETAIL_CHARS ? `${line.slice(0, MAX_PROMPT_DETAIL_CHARS)}…` : line,
+      };
+    }),
+  });
+}
+
+// --- what the model may answer ---
+
+const answerSchema = z.object({
+  findings: z.array(
+    z.object({
+      fingerprint: z.string(),
+      severity: z.enum(SEVERITIES),
+      likelyCause: z.string().nullish(),
+      related: z.array(z.string()).nullish(),
+    }),
+  ),
+});
+
+export interface TriageChange {
+  readonly fingerprint: string;
+  readonly from: Severity;
+  readonly to: Severity;
+}
+
+export type TriageOutcome =
+  | {
+      readonly ok: true;
+      /** The Findings that went in, in the same order, with the model's severity and likely cause. */
+      readonly findings: Finding[];
+      readonly severityChanges: TriageChange[];
+      /** How many Findings carry a likely cause. */
+      readonly causes: number;
+    }
+  | {
+      readonly ok: false;
+      /** Why the answer was thrown away, for the run log. It never quotes the answer. */
+      readonly reason: string;
+    };
+
+/** The JSON object in the answer. A small model likes to wrap it in a code fence or a sentence. */
+function jsonIn(answer: string): unknown {
+  const start = answer.indexOf("{");
+  const end = answer.lastIndexOf("}");
+  if (start === -1 || end <= start) {
+    throw new SyntaxError("no JSON object");
+  }
+  return JSON.parse(answer.slice(start, end + 1));
+}
+
+/** The model's line, made fit to print: one line, no e-mail address (docs/PLAN.md, hard limit 4), not too long. */
+function causeOf(text: string | null | undefined): string | undefined {
+  const line = oneLine(text ?? "").replaceAll(EMAIL, "[e-mail removed]");
+  if (line === "") {
+    return undefined;
+  }
+  return line.length > MAX_CAUSE_CHARS ? `${line.slice(0, MAX_CAUSE_CHARS)}…` : line;
+}
+
+/**
+ * Checks the model's answer against the Findings it was given and applies it.
+ *
+ * The answer must name every fingerprint once and no other: the model can neither invent a
+ * Finding nor drop one, and a fingerprint it changed shows up as both. A severity may differ from
+ * the check's by one step. `related` may only name other Findings of this tick. Anything else
+ * makes the whole answer invalid: half an answer from a model that broke one rule is not trusted
+ * with the rest.
+ *
+ * Only `severity`, `likelyCause` and `related` are taken from the answer. Kind, subject, detail
+ * and fingerprint stay what the checks wrote. A link is made to hold both ways.
+ */
+export function applyTriage(answer: string, findings: readonly Finding[]): TriageOutcome {
+  let raw: unknown;
+  try {
+    raw = jsonIn(answer);
+  } catch {
+    return { ok: false, reason: "the answer is not JSON" };
+  }
+  const parsed = answerSchema.safeParse(raw);
+  if (!parsed.success) {
+    const where = parsed.error.issues[0]?.path.join(".") ?? "";
+    return { ok: false, reason: `the answer does not have the agreed shape${where === "" ? "" : ` (at ${where})`}` };
+  }
+
+  const known = new Map(findings.map((finding) => [finding.fingerprint, finding]));
+  const answers = new Map<string, (typeof parsed.data.findings)[number]>();
+  for (const entry of parsed.data.findings) {
+    if (!known.has(entry.fingerprint)) {
+      return { ok: false, reason: "the answer adds a finding, or changes a fingerprint" };
+    }
+    if (answers.has(entry.fingerprint)) {
+      return { ok: false, reason: "the answer lists a finding twice" };
+    }
+    answers.set(entry.fingerprint, entry);
+  }
+  if (answers.size !== known.size) {
+    return { ok: false, reason: `the answer leaves out ${plural(known.size - answers.size, "finding")}` };
+  }
+
+  const links = new Map<string, Set<string>>(findings.map((finding) => [finding.fingerprint, new Set<string>()]));
+  for (const [fingerprint, entry] of answers) {
+    const before = known.get(fingerprint);
+    if (before !== undefined && Math.abs(severitySteps(before.severity, entry.severity)) > 1) {
+      return { ok: false, reason: `the answer moves a severity by two steps (${before.severity} to ${entry.severity})` };
+    }
+    for (const other of entry.related ?? []) {
+      if (!known.has(other)) {
+        return { ok: false, reason: "the answer links to a finding that is not there" };
+      }
+      if (other !== fingerprint) {
+        links.get(fingerprint)?.add(other);
+        links.get(other)?.add(fingerprint);
+      }
+    }
+  }
+
+  const severityChanges: TriageChange[] = [];
+  const triaged = findings.map((finding): Finding => {
+    const entry = answers.get(finding.fingerprint);
+    const severity = entry?.severity ?? finding.severity;
+    if (severity !== finding.severity) {
+      severityChanges.push({ fingerprint: finding.fingerprint, from: finding.severity, to: severity });
+    }
+    const likelyCause = causeOf(entry?.likelyCause);
+    const related = [...(links.get(finding.fingerprint) ?? [])].sort();
+    const { fingerprint, cluster, kind, subject, detail, firstSeen } = finding;
+    return {
+      fingerprint,
+      cluster,
+      kind,
+      severity,
+      subject,
+      detail,
+      firstSeen,
+      ...(likelyCause === undefined ? {} : { likelyCause }),
+      ...(related.length === 0 ? {} : { related }),
+    };
+  });
+  return {
+    ok: true,
+    findings: triaged,
+    severityChanges,
+    causes: triaged.filter((finding) => finding.likelyCause !== undefined).length,
+  };
+}

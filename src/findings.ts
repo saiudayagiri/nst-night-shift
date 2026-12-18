@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
-export type Severity = "info" | "warning" | "critical";
+/** From the least to the most serious. One step is the distance between two neighbours. */
+export const SEVERITIES = ["info", "warning", "critical"] as const;
+
+export type Severity = (typeof SEVERITIES)[number];
 
 /** One problem found by a check. Every check (cluster, sites, repo, tracker) emits this shape. */
 export interface Finding {
@@ -20,6 +24,38 @@ export interface Finding {
   readonly detail: string;
   /** ISO time. A check sets it to the time of its tick; whoever keeps state across ticks keeps the earliest. */
   readonly firstSeen: string;
+  /**
+   * One line from the triage model: its guess at the cause. No check sets it and it is not a fact:
+   * the Clerk shows it apart from `detail` and never decides anything by it.
+   */
+  readonly likelyCause?: string | undefined;
+  /** Fingerprints of the other findings of the tick that the triage model put down to the same cause. */
+  readonly related?: readonly string[] | undefined;
+}
+
+export const FINGERPRINT = /^[0-9a-f]{16}$/;
+
+/** A Finding that came back from JSON: a checkpoint, a file, a step's input. */
+export const findingSchema = z.object({
+  fingerprint: z.string().regex(FINGERPRINT),
+  cluster: z.string().min(1),
+  kind: z.string().min(1),
+  severity: z.enum(SEVERITIES),
+  subject: z.string().min(1),
+  detail: z.string(),
+  firstSeen: z.string(),
+  likelyCause: z.string().optional(),
+  related: z.array(z.string().regex(FINGERPRINT)).readonly().optional(),
+});
+
+/** How many steps `to` is above `from`: 1 from warning to critical, -2 from critical to info. */
+export function severitySteps(from: Severity, to: Severity): number {
+  return SEVERITIES.indexOf(to) - SEVERITIES.indexOf(from);
+}
+
+/** The more serious of the two. */
+export function worse(a: Severity, b: Severity): Severity {
+  return severitySteps(a, b) > 0 ? b : a;
 }
 
 /**

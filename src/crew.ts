@@ -1,0 +1,696 @@
+import { readFileSync } from "node:fs";
+import {
+  OmegaRuntime,
+  ProviderRegistry,
+  ToolRegistry,
+  agentStep,
+  chatCompletionsModel,
+  defineWorkflow,
+  inputStep,
+  outputStep,
+  tool,
+  toolStep,
+  workflowEdge,
+  type AgentSpec,
+  type AgentWorkflow,
+  type AgentWorkflowRunOutput,
+  type JsonObject,
+  type JsonValue,
+  type ModelProvider,
+  type ToolDefinition,
+} from "@future-agi/omega-core";
+import { z } from "zod";
+import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
+import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
+import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
+import { restartCounts, scoutCluster } from "./checks/cluster.ts";
+import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
+import { probeSites, siteSubject, SITES_SCOPE, type SiteProbeOptions } from "./checks/sites.ts";
+import { checkTracker, TRACKER_SCOPE, type TrackerFetch } from "./checks/tracker.ts";
+import type { ClusterConfig, Config } from "./config.ts";
+import { findingSchema, type Finding } from "./findings.ts";
+import { fileHistory, type History } from "./history.ts";
+import { createRunLog, defaultDataDir, type RunLog } from "./log.ts";
+import { inQuietHours } from "./schedule.ts";
+import type { TickRef } from "./ticks.ts";
+import { githubIssuesFromEnv, type GitHubIssues } from "./tools/github.ts";
+import { githubReaderFromEnv, type RepoReader } from "./tools/github-read.ts";
+import { clusterReaderFromKubeconfig, type ClusterReader, type RawPod } from "./tools/k8s.ts";
+import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/runner.ts";
+
+/**
+ * The crew: one tick of Night Shift as an Omega workflow, run through the crash-safe runner.
+ *
+ * ```
+ * shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] → verifier → triage → clerk
+ * ```
+ *
+ * Code gathers the facts and code decides what is filed. Every step but `triage` is a tool step,
+ * which is plain code that Omega runs and checkpoints. `triage` is the one agent step: the Shift
+ * Lead's model reads the verified Findings as JSON and may move a severity by one step and name a
+ * likely cause. It is skipped when there is nothing to triage, and when it fails or answers
+ * nonsense the tick goes on with the Findings as the checks made them. No tick fails for the model.
+ *
+ * | Step | Who | What |
+ * |---|---|---|
+ * | `shift-lead` | Shift Lead, code | opens the tick: the checklist from the config, old history pruned |
+ * | the four checks | code | read the clusters, the sites, the repo and the tracker, at once |
+ * | `verifier` | Verifier, code | runs the check behind each candidate again and drops what does not show twice |
+ * | `triage` | Shift Lead, model | severity by one step, one line of likely cause |
+ * | `clerk` | Clerk, code | opens, updates and closes the issues |
+ *
+ * The Reporter is a member of the crew with a prompt and no step yet: the morning report is task 8.
+ *
+ * What a step returns goes into the checkpoint, so it is JSON and holds no token. A killed process
+ * continues at the step that was in flight. Every step can run twice: the checks and the Verifier
+ * only read, and the Clerk is idempotent for one tick id.
+ */
+
+/** The provider id the crew's agents name as their model. The same in every process, as a checkpoint needs it. */
+export const MODEL_ID = "night-shift";
+
+export const STEPS = {
+  shiftLead: "shift-lead",
+  clusterScout: "cluster-scout",
+  siteProber: "site-prober",
+  repoKeeper: "repo-keeper",
+  dataChecker: "data-checker",
+  verifier: "verifier",
+  triage: "triage",
+  clerk: "clerk",
+} as const;
+
+export const WORKFLOW_ID = "night-shift-tick";
+
+const INPUT = "input";
+const FINAL = "final";
+const DEFAULT_MODEL_TIMEOUT_SECONDS = 120;
+
+// --- the agents ---
+
+function prompt(name: string): string {
+  return readFileSync(new URL(`./prompts/${name}.md`, import.meta.url), "utf8").trim();
+}
+
+function crewAgent(id: string, name: string): AgentSpec {
+  // `tools: []`: the model is offered no tools. It reads JSON and writes JSON. Temperature 0 keeps
+  // its answer for the same Findings the same, so an issue is not rewritten for a change of words.
+  return { id, name, instructions: prompt(id), model: MODEL_ID, tools: [], temperature: 0 };
+}
+
+/** Triages the verified Findings. Its prompt is `src/prompts/shift-lead.md`. */
+export const shiftLeadAgent = crewAgent("shift-lead", "Shift Lead");
+/** Writes the morning report (task 8). Its prompt is `src/prompts/reporter.md`. */
+export const reporterAgent = crewAgent("reporter", "Reporter");
+/** The crew's agents that have a model. The Verifier and the Clerk are code and have none. */
+export const crewAgents: readonly AgentSpec[] = [shiftLeadAgent, reporterAgent];
+
+// --- the model ---
+
+function setting(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed === undefined || trimmed === "" ? undefined : trimmed;
+}
+
+/** `MODEL_TIMEOUT_SECONDS`, or 120: how long one answer of the model may take. */
+export function modelTimeoutMs(env: Readonly<Record<string, string | undefined>> = process.env): number {
+  const seconds = Number(setting(env.MODEL_TIMEOUT_SECONDS));
+  return (Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_MODEL_TIMEOUT_SECONDS) * 1000;
+}
+
+/**
+ * The Shift Lead's model: any server that speaks Chat Completions at `MODEL_BASE_URL` (Ollama's
+ * `/v1` does), asked for the model `MODEL_NAME`, with `MODEL_API_KEY` as the bearer token when it
+ * is set. Undefined when the URL or the name is missing: the crew then runs without triage.
+ */
+export function modelFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): ModelProvider | undefined {
+  const baseUrl = setting(env.MODEL_BASE_URL);
+  const model = setting(env.MODEL_NAME);
+  if (baseUrl === undefined || model === undefined) {
+    return undefined;
+  }
+  const apiKey = setting(env.MODEL_API_KEY);
+  return chatCompletionsModel({
+    id: MODEL_ID,
+    baseUrl,
+    model,
+    timeoutMs: modelTimeoutMs(env),
+    // One more try and no long wait: a model that is down must cost the tick seconds, not minutes.
+    retry: { maxRetries: 1 },
+    ...(apiKey === undefined ? {} : { apiKey }),
+  });
+}
+
+// --- what the steps hand on ---
+
+const tickSchema = z.object({ id: z.string(), now: z.iso.datetime() });
+
+const checkOutputSchema = z.object({
+  findings: z.array(findingSchema),
+  /** What was skipped or unread, as codes. Logged, never filed. */
+  notes: z.array(z.string()),
+  /** Scopes this check could not read in full. */
+  unchecked: z.array(z.string()),
+});
+type CheckOutput = z.infer<typeof checkOutputSchema>;
+
+const droppedSchema = z.object({
+  fingerprint: z.string(),
+  scope: z.string(),
+  kind: z.string(),
+  subject: z.string(),
+  reason: z.enum(["not-reproduced", "unconfirmed"]),
+});
+
+const verifierOutputSchema = z.object({
+  /** The Findings that showed twice, with the pull requests of a repo grouped into one digest. */
+  findings: z.array(findingSchema),
+  dropped: z.array(droppedSchema),
+  /** Scopes the Clerk must not take for healthy: a first or a second look there was not complete. */
+  uncheckedScopes: z.array(z.string()),
+  /** Whether the model is asked. The edge to the `triage` step is taken only when this is true. */
+  askModel: z.boolean(),
+  /** Why the model is not asked. */
+  skipReason: z.string().optional(),
+  /** The user message for the model: the Findings as JSON. Empty when it is not asked. */
+  prompt: z.string(),
+});
+type VerifierOutput = z.infer<typeof verifierOutputSchema>;
+
+const triageSummarySchema = z.object({
+  /** `applied`: the model's answer was used. `skipped`: it was not asked. `unavailable`: it gave no answer. `rejected`: its answer broke a rule. */
+  status: z.enum(["applied", "skipped", "unavailable", "rejected"]),
+  reason: z.string().optional(),
+  severityChanges: z.number(),
+  causes: z.number(),
+});
+export type TriageSummary = z.infer<typeof triageSummarySchema>;
+
+const refSchema = z.object({ fingerprint: z.string(), number: z.number(), url: z.string() });
+const clerkResultSchema = z.object({
+  tickId: z.string(),
+  mode: z.enum(["live", "dry-run"]),
+  ok: z.boolean(),
+  created: z.array(refSchema),
+  updated: z.array(refSchema),
+  commented: z.array(refSchema),
+  closed: z.array(refSchema),
+  unchanged: z.number(),
+  deferred: z.number(),
+  writes: z.number(),
+  stopped: z.enum(["write-budget", "rate-limit"]).optional(),
+  errors: z.array(z.string()),
+  open: z.array(refSchema),
+});
+
+const outcomeSchema = z.object({
+  /** The Findings the Clerk was given. */
+  findings: z.array(findingSchema),
+  dropped: z.array(droppedSchema),
+  uncheckedScopes: z.array(z.string()),
+  triage: triageSummarySchema,
+  clerk: clerkResultSchema,
+});
+
+/** What a tick came to: the output of its last step. */
+export interface TickOutcome {
+  readonly findings: readonly Finding[];
+  readonly dropped: z.infer<typeof droppedSchema>[];
+  readonly uncheckedScopes: readonly string[];
+  readonly triage: TriageSummary;
+  readonly clerk: ClerkResult;
+}
+
+/** A tool step's result as it sits in the run's state: the tool's return value is its `content`. */
+function toolResult<T>(content: z.ZodType<T>): z.ZodType<{ content: T }> {
+  return z.object({ content });
+}
+
+const verifierInputSchema = z.object({
+  [INPUT]: tickSchema,
+  [STEPS.clusterScout]: toolResult(checkOutputSchema),
+  [STEPS.siteProber]: toolResult(checkOutputSchema),
+  [STEPS.repoKeeper]: toolResult(checkOutputSchema),
+  [STEPS.dataChecker]: toolResult(checkOutputSchema),
+});
+
+const clerkInputSchema = z.object({
+  [INPUT]: tickSchema,
+  [STEPS.verifier]: toolResult(verifierOutputSchema),
+  // Absent when the step was skipped. Without `content` when the model failed and the error handler took over.
+  [STEPS.triage]: z.object({ content: z.string().optional() }).optional(),
+});
+
+/** A step's return value as the JSON that goes into the checkpoint: no `undefined`, no Date, no class. */
+function json(value: unknown): JsonValue {
+  return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+function unique(values: readonly string[]): string[] {
+  return [...new Set(values)];
+}
+
+// --- the crew ---
+
+export interface CrewOptions {
+  readonly config: Config;
+  /** Defaults to `$DATA_DIR`, or `./data` when that is unset or empty. */
+  readonly dataDir?: string;
+  /** Defaults to the run log under `dataDir`. */
+  readonly log?: RunLog;
+  /** The Shift Lead's model, registered as `MODEL_ID`. Undefined: no triage, the Findings are filed as the checks made them. */
+  readonly model?: ModelProvider | undefined;
+  /** How long the `triage` step may take. Default: 120 s. */
+  readonly modelTimeoutMs?: number;
+  /** The reader of a cluster. Default: `clusterReaderFromKubeconfig` on the config's path. */
+  readonly clusterReader?: (cluster: ClusterConfig) => ClusterReader;
+  /** Passed to the Site Prober: a fake `fetch` and `tlsProbe` in tests. */
+  readonly siteProbe?: SiteProbeOptions;
+  /** The reader of the tracker repo. Undefined (no token): the repo is not checked and says so. */
+  readonly repoReader?: RepoReader | undefined;
+  /** Default: the global `fetch`. */
+  readonly trackerFetch?: TrackerFetch;
+  /** The Clerk's GitHub client. Undefined: a dry run, the Clerk logs what it would do and sends nothing. */
+  readonly github?: GitHubIssues | undefined;
+  /** Default: `fileClerkStore(dataDir)`. */
+  readonly clerkStore?: ClerkStore;
+}
+
+export interface TickResult {
+  readonly tick: TickRef;
+  readonly status: AgentWorkflowRunOutput["status"];
+  /** Set when the tick continued from a checkpoint. `message` is the line for the log. */
+  readonly resumedFrom?: ResumedFrom;
+  /** Set when the tick's checkpoint could not be used and was moved aside. */
+  readonly quarantined?: string;
+  /** Set when the tick succeeded. */
+  readonly outcome?: TickOutcome;
+  /** Set when it did not. */
+  readonly error?: string;
+}
+
+export interface Crew {
+  readonly workflow: AgentWorkflow;
+  /**
+   * Runs the tick, or continues it when a checkpoint of this tick id is on disk. Pass the same
+   * `id` and `now` after a crash: `src/ticks.ts` keeps them. It does not reject for a step that
+   * fails: the result then has status `failed`.
+   */
+  runTick(tick: TickRef): Promise<TickResult>;
+}
+
+/** The crew with everything taken from the environment: tokens, the model, and real readers. */
+export function crewFromEnv(
+  config: Config,
+  options: { readonly dryRun?: boolean; readonly dataDir?: string; readonly log?: RunLog; readonly env?: Readonly<Record<string, string | undefined>> } = {},
+): Crew {
+  const env = options.env ?? process.env;
+  return buildCrew({
+    config,
+    model: modelFromEnv(env),
+    modelTimeoutMs: modelTimeoutMs(env),
+    repoReader: githubReaderFromEnv(config.repo, { env }),
+    // A dry run has no client for the issues, whatever the environment holds.
+    github: options.dryRun === true ? undefined : githubIssuesFromEnv(config.issuesRepo, { env }),
+    ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
+    ...(options.log === undefined ? {} : { log: options.log }),
+  });
+}
+
+/**
+ * Builds the crew. Build it the same way in the process that starts a tick and in the one that
+ * continues it: a checkpoint holds data, and the steps, the agents and the model id come from here.
+ */
+export function buildCrew(options: CrewOptions): Crew {
+  const { config } = options;
+  const dataDir = options.dataDir ?? defaultDataDir();
+  const log = options.log ?? createRunLog({ dataDir });
+  const history = fileHistory({ dataDir, log });
+  const clerkStore = options.clerkStore ?? fileClerkStore(dataDir);
+  const timeoutMs = options.modelTimeoutMs ?? DEFAULT_MODEL_TIMEOUT_SECONDS * 1000;
+  const checks = createChecks(options, history);
+
+  /** A check never fails its step: whatever goes wrong, the scope is unread and the tick goes on. */
+  async function guarded(step: string, tickId: string, scopes: readonly string[], look: () => Promise<CheckOutput>): Promise<JsonValue> {
+    let output: CheckOutput;
+    try {
+      output = await look();
+    } catch (error) {
+      log.error("check.failed", { tickId, step, error });
+      const name = error instanceof Error ? error.name : "error";
+      output = { findings: [], notes: [`${step} did not finish: unexpected ${name}`], unchecked: [...scopes] };
+    }
+    for (const note of output.notes) {
+      log.warn("check.note", { tickId, step, note });
+    }
+    log.info("check.finished", { tickId, step, findings: output.findings.length, unchecked: output.unchecked });
+    return json(output);
+  }
+
+  function codeStep(name: string, description: string, execute: (input: JsonObject) => Promise<JsonValue> | JsonValue): ToolDefinition {
+    // The input is a piece of the run's state. Each step checks the part it reads with zod.
+    return tool({ name, description, inputSchema: { type: "object", additionalProperties: true }, execute });
+  }
+
+  const tools = {
+    [STEPS.shiftLead]: codeStep("open_tick", "Shift Lead: open the tick and write down what will be checked.", (input) => {
+      const tick = tickSchema.parse(input);
+      const now = new Date(tick.now);
+      const historyPruned = history.prune(now);
+      const checklist = {
+        clusters: config.clusters.map((cluster) => cluster.name),
+        sites: config.urls,
+        repo: config.repo,
+        tracker: { url: config.tracker.url, periods: config.tracker.periods },
+        quietHours: inQuietHours(now, config.schedule),
+        triage: options.model === undefined ? "off: no model configured" : "on",
+        issues: options.github === undefined ? "dry run" : config.issuesRepo,
+      };
+      log.info("tick.opened", { tickId: tick.id, now: tick.now, ...checklist, historyPruned });
+      return json({ checklist, historyPruned });
+    }),
+
+    [STEPS.clusterScout]: codeStep("scout_clusters", "Cluster Scout: read every cluster and apply the rules.", (input) => {
+      const tick = tickSchema.parse(input);
+      const names = config.clusters.map((cluster) => cluster.name);
+      return guarded(STEPS.clusterScout, tick.id, names, async () => {
+        const looks = await Promise.all(config.clusters.map((cluster) => checks.cluster(cluster, new Date(tick.now), true)));
+        return {
+          findings: looks.flatMap((look) => look.findings),
+          notes: [],
+          unchecked: names.filter((_, index) => looks[index]?.complete !== true),
+        };
+      });
+    }),
+
+    [STEPS.siteProber]: codeStep("probe_sites", "Site Prober: one GET per URL.", (input) => {
+      const tick = tickSchema.parse(input);
+      return guarded(STEPS.siteProber, tick.id, [SITES_SCOPE], async () => {
+        const look = await checks.sites(config.urls, new Date(tick.now), true);
+        return { findings: [...look.findings], notes: [], unchecked: [] };
+      });
+    }),
+
+    [STEPS.repoKeeper]: codeStep("check_repo", "Repo Keeper: pull requests, CI and alerts of the tracker repo.", (input) => {
+      const tick = tickSchema.parse(input);
+      return guarded(STEPS.repoKeeper, tick.id, [REPO_SCOPE], async () => {
+        const result = await checkRepo(options.repoReader, { now: new Date(tick.now), thresholds: config.thresholds });
+        return { findings: result.findings, notes: result.notes, unchecked: result.complete ? [] : [REPO_SCOPE] };
+      });
+    }),
+
+    [STEPS.dataChecker]: codeStep("check_tracker", "Data Checker: the tracker's health and the age of its caches. GET only.", (input) => {
+      const tick = tickSchema.parse(input);
+      return guarded(STEPS.dataChecker, tick.id, [TRACKER_SCOPE], async () => {
+        const result = await checks.tracker(new Date(tick.now), true);
+        return { findings: result.findings, notes: result.notes, unchecked: result.complete ? [] : [TRACKER_SCOPE] };
+      });
+    }),
+
+    [STEPS.verifier]: codeStep("verify_findings", "Verifier: run the check behind each candidate again and drop what does not show twice.", async (input) => {
+      const nodes = verifierInputSchema.parse(input);
+      const tick = nodes[INPUT];
+      const first = [nodes[STEPS.clusterScout], nodes[STEPS.siteProber], nodes[STEPS.repoKeeper], nodes[STEPS.dataChecker]].map(
+        (node) => node.content,
+      );
+      const candidates = first.flatMap((check) => check.findings);
+      const result = await verifyFindings(candidates, checks.recheck(new Date(tick.now)), log);
+      const findings = groupPullReviews(result.verified);
+
+      let skipReason: string | undefined;
+      if (findings.length === 0) {
+        skipReason = "nothing to triage";
+      } else if (options.model === undefined) {
+        skipReason = "no model configured (MODEL_BASE_URL and MODEL_NAME)";
+      } else if (findings.length > MAX_TRIAGE_FINDINGS) {
+        skipReason = `more than ${String(MAX_TRIAGE_FINDINGS)} findings`;
+      }
+      const output: VerifierOutput = {
+        findings,
+        dropped: result.dropped,
+        // A scope whose first look was cut short stays unchecked even when the second look was whole:
+        // what only the second look saw is not filed, and its open issue must not count as absent.
+        uncheckedScopes: unique([...first.flatMap((check) => check.unchecked), ...result.uncheckedScopes]),
+        askModel: skipReason === undefined,
+        ...(skipReason === undefined ? {} : { skipReason }),
+        prompt: skipReason === undefined ? triagePrompt(findings) : "",
+      };
+      log.info("verifier.finished", {
+        tickId: tick.id,
+        candidates: candidates.length,
+        merged: result.merged,
+        verified: result.verified.length,
+        dropped: result.dropped.length,
+        findings: findings.length,
+        uncheckedScopes: output.uncheckedScopes,
+      });
+      return json(output);
+    }),
+
+    [STEPS.clerk]: codeStep("file_issues", "Clerk: open, update and close the night-shift issues.", async (input) => {
+      const nodes = clerkInputSchema.parse(input);
+      const tick = nodes[INPUT];
+      const verified = nodes[STEPS.verifier].content;
+      const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content);
+      const clerk = await runClerk(
+        { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls },
+      );
+      const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
+      return json(outcome);
+    }),
+  };
+
+  /**
+   * What the Clerk files: the model's triage when there is a valid one, else the Findings as the
+   * Verifier left them. Every way the model can fail ends here, in a log line.
+   */
+  function settleTriage(tickId: string, verified: VerifierOutput, answer: string | undefined): { findings: Finding[]; triage: TriageSummary } {
+    const untriaged = (status: TriageSummary["status"], reason: string): { findings: Finding[]; triage: TriageSummary } => ({
+      findings: verified.findings,
+      triage: { status, reason, severityChanges: 0, causes: 0 },
+    });
+    if (!verified.askModel) {
+      const reason = verified.skipReason ?? "not asked";
+      log.info("triage.skipped", { tickId, reason });
+      return untriaged("skipped", reason);
+    }
+    if (answer === undefined) {
+      const reason = "the model gave no answer (unreachable, timed out or failed)";
+      log.warn("triage.unavailable", { tickId, reason, fallback: "untriaged findings" });
+      return untriaged("unavailable", reason);
+    }
+    const outcome = applyTriage(answer, verified.findings);
+    if (!outcome.ok) {
+      log.warn("triage.rejected", { tickId, reason: outcome.reason, fallback: "untriaged findings" });
+      return untriaged("rejected", outcome.reason);
+    }
+    log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
+    return {
+      findings: outcome.findings,
+      triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
+    };
+  }
+
+  const checkSteps = [STEPS.clusterScout, STEPS.siteProber, STEPS.repoKeeper, STEPS.dataChecker] as const;
+  const { workflow } = defineWorkflow({
+    id: WORKFLOW_ID,
+    name: "Night Shift tick",
+    steps: [
+      inputStep(INPUT),
+      toolStep(STEPS.shiftLead, tools[STEPS.shiftLead], { inputFrom: INPUT }),
+      ...checkSteps.map((step) => toolStep(step, tools[step], { inputFrom: INPUT })),
+      // `nodes` is every finished step's output: the Verifier reads the four checks from it.
+      toolStep(STEPS.verifier, tools[STEPS.verifier], { inputFrom: "nodes" }),
+      agentStep(STEPS.triage, shiftLeadAgent, {
+        input: `{{nodes.${STEPS.verifier}.content.prompt}}`,
+        config: { timeout: timeoutMs },
+        // The model is down or too slow: on to the Clerk, which finds no answer and files the Findings untriaged.
+        onError: () => ({ goto: [STEPS.clerk] }),
+      }),
+      toolStep(STEPS.clerk, tools[STEPS.clerk], { inputFrom: "nodes" }),
+      outputStep(FINAL),
+    ],
+    edges: [
+      workflowEdge(INPUT, STEPS.shiftLead),
+      // Four edges out of one step: the checks run in the same superstep, at once, and share a checkpoint.
+      ...checkSteps.map((step) => workflowEdge(STEPS.shiftLead, step)),
+      ...checkSteps.map((step) => workflowEdge(step, STEPS.verifier)),
+      workflowEdge(STEPS.verifier, STEPS.triage, { kind: "branch", condition: { path: "output.content.askModel", equals: true } }),
+      workflowEdge(STEPS.verifier, STEPS.clerk, { kind: "fallback" }),
+      workflowEdge(STEPS.triage, STEPS.clerk),
+      workflowEdge(STEPS.clerk, FINAL),
+    ],
+  });
+
+  const providers = new ProviderRegistry();
+  if (options.model !== undefined) {
+    providers.register(options.model);
+  }
+  const registry = new ToolRegistry();
+  for (const definition of Object.values(tools)) {
+    registry.register(definition);
+  }
+  // The runtime's own retry of a failed model call (three more tries, up to 20 s apart) is off: the
+  // provider from `modelFromEnv` tries once more, and after that the tick goes on untriaged.
+  const runtime = new OmegaRuntime({ providers, tools: registry, modelRetry: false });
+
+  return {
+    workflow,
+    async runTick(tick) {
+      const { run, resumedFrom, quarantined } = await runCrashSafe({
+        runId: tick.id,
+        workflow,
+        input: { id: tick.id, now: tick.now },
+        // No tool journal: a step that was in flight at a kill runs again, and every step here may.
+        runner: { runtime, agents: crewAgents, journal: false },
+        dataDir,
+        log,
+      });
+      const parsed = run.status === "succeeded" ? toolResult(outcomeSchema).safeParse(run.output) : undefined;
+      const outcome = parsed?.success === true ? (parsed.data.content as TickOutcome) : undefined;
+      const error = outcome === undefined ? errorOf(run) : undefined;
+      const status = run.status === "succeeded" && outcome === undefined ? "failed" : run.status;
+      if (outcome === undefined) {
+        log.error("tick.failed", { tickId: tick.id, now: tick.now, status, error });
+      } else {
+        log.info("tick.finished", {
+          tickId: tick.id,
+          now: tick.now,
+          status,
+          resumed: resumedFrom !== undefined,
+          findings: outcome.findings.map(({ fingerprint, cluster, kind, severity, subject }) => ({ fingerprint, scope: cluster, kind, severity, subject })),
+          dropped: outcome.dropped.length,
+          uncheckedScopes: outcome.uncheckedScopes,
+          triage: outcome.triage,
+          clerk: { mode: outcome.clerk.mode, ok: outcome.clerk.ok, writes: outcome.clerk.writes, errors: outcome.clerk.errors.length },
+        });
+      }
+      const deleted = pruneCheckpoints({ dataDir, current: tick.id });
+      if (deleted.length > 0) {
+        log.info("checkpoints.pruned", { tickId: tick.id, deleted });
+      }
+      return {
+        tick,
+        status,
+        ...(resumedFrom === undefined ? {} : { resumedFrom }),
+        ...(quarantined === undefined ? {} : { quarantined }),
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(error === undefined ? {} : { error }),
+      };
+    },
+  };
+}
+
+function errorOf(run: AgentWorkflowRunOutput): string {
+  const { output } = run;
+  if (typeof output === "object" && output !== null && !Array.isArray(output) && typeof output.error === "string") {
+    return output.error;
+  }
+  return run.status === "succeeded" ? "the tick's last step returned something unexpected" : `the run ended as ${run.status}`;
+}
+
+// --- the checks, as the first look and the second look run them ---
+
+interface Checks {
+  /** One cluster. `save` keeps the pods' restart counts for the tick an hour later: the first look does, the second does not. */
+  cluster(cluster: ClusterConfig, now: Date, save: boolean): Promise<SecondLook>;
+  sites(urls: readonly string[], now: Date, save: boolean): Promise<SecondLook>;
+  tracker(now: Date, save: boolean): ReturnType<typeof checkTracker>;
+  /** The Verifier's second look at a scope. It reads the same history as the first and saves nothing. */
+  recheck(now: Date): Recheck;
+}
+
+function createChecks(options: CrewOptions, history: History): Checks {
+  const { config } = options;
+  const readers = new Map<string, ClusterReader>();
+  function readerOf(cluster: ClusterConfig): ClusterReader {
+    const known = readers.get(cluster.name);
+    if (known !== undefined) {
+      return known;
+    }
+    const made = options.clusterReader?.(cluster) ?? clusterReaderFromKubeconfig(cluster.kubeconfig);
+    readers.set(cluster.name, made);
+    return made;
+  }
+
+  async function cluster(target: ClusterConfig, now: Date, save: boolean): Promise<SecondLook> {
+    const reader = readerOf(target);
+    const seen: { pods?: RawPod[] } = {};
+    // The Scout returns Findings only. The pods are caught on their way to it, for their restart counts.
+    const watching: ClusterReader = {
+      listNodes: () => reader.listNodes(),
+      listPods: async () => {
+        seen.pods = await reader.listPods();
+        return seen.pods;
+      },
+      listEvents: () => reader.listEvents(),
+      listPVCs: () => reader.listPVCs(),
+      listIngressTLS: () => reader.listIngressTLS(),
+    };
+    const anHourAgo = history.restartsAnHourAgo(now, target.name);
+    const findings = await scoutCluster(watching, {
+      cluster: target.name,
+      now,
+      thresholds: config.thresholds,
+      ...(anHourAgo === undefined ? {} : { restartsAnHourAgo: anHourAgo.counts }),
+    });
+    if (save && seen.pods !== undefined) {
+      history.saveRestarts(now, target.name, restartCounts(seen.pods));
+    }
+    return { findings, complete: !findings.some((finding) => BLIND_KINDS.has(finding.kind)) };
+  }
+
+  async function sites(urls: readonly string[], now: Date, save: boolean): Promise<SecondLook> {
+    const context = { now, thresholds: config.thresholds, history: history.sitesBefore(now) };
+    const { findings, measurements } = await probeSites(urls, context, options.siteProbe);
+    if (save) {
+      history.saveSites(now, measurements);
+    }
+    return { findings, complete: true };
+  }
+
+  async function tracker(now: Date, save: boolean): ReturnType<typeof checkTracker> {
+    const context = { now, thresholds: config.thresholds, history: history.trackerBefore(now) };
+    const result = await checkTracker(config.tracker, context, options.trackerFetch === undefined ? {} : { fetch: options.trackerFetch });
+    if (save) {
+      history.saveTracker(now, result.measurements);
+    }
+    return result;
+  }
+
+  /** The configured URLs the candidates are about: a site's own URL, and every URL on a host whose certificate is the subject. */
+  function urlsBehind(candidates: readonly Finding[]): string[] {
+    const subjects = new Set(candidates.map((candidate) => candidate.subject));
+    const picked = config.urls.filter(
+      (url) => subjects.has(siteSubject(url)) || (URL.canParse(url) && subjects.has(`tls/${new URL(url).host}`)),
+    );
+    return picked.length > 0 ? picked : [...config.urls];
+  }
+
+  function recheck(now: Date): Recheck {
+    return async (scope, candidates) => {
+      const target = config.clusters.find((candidate) => candidate.name === scope);
+      if (target !== undefined) {
+        return cluster(target, now, false);
+      }
+      switch (scope) {
+        case SITES_SCOPE:
+          return sites(urlsBehind(candidates), now, false);
+        case REPO_SCOPE: {
+          const result = await checkRepo(options.repoReader, { now, thresholds: config.thresholds });
+          return { findings: result.findings, complete: result.complete };
+        }
+        case TRACKER_SCOPE: {
+          const result = await tracker(now, false);
+          return { findings: result.findings, complete: result.complete };
+        }
+        default:
+          // A scope no check owns: nothing can confirm its Findings.
+          return { findings: [], complete: false };
+      }
+    };
+  }
+
+  return { cluster, sites, tracker, recheck };
+}

@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
   AgentWorkflowRunner,
+  WorkflowGraphChangedError,
   type AgentWorkflow,
   type AgentWorkflowCheckpoint,
   type AgentWorkflowRunOutput,
@@ -13,7 +14,9 @@ import { z } from "zod";
 import { createRunLog, defaultDataDir, type LogLevel, type RunLog } from "../log.ts";
 
 /**
- * Thrown when a checkpoint cannot be named or read.
+ * Thrown when a run id cannot name a checkpoint file, by `loadCheckpoint` for a file it cannot use,
+ * and when such a file cannot be moved aside. `runCrashSafe` itself does not fail on an unusable
+ * checkpoint: it moves the file to `checkpoints/bad` and starts the run from its first step.
  * A step that fails is not an error here: the run comes back with status `failed`.
  */
 export class CheckpointError extends Error {
@@ -67,9 +70,14 @@ export interface CrashSafeRunOptions {
 export interface CrashSafeRunResult {
   readonly run: AgentWorkflowRunOutput;
   readonly resumedFrom?: ResumedFrom;
+  /** Set when a checkpoint was there and could not be used: where it was moved to. The run then started from its first step. */
+  readonly quarantined?: string;
 }
 
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** How many checkpoint files of earlier runs are kept, and how many unusable ones. */
+export const CHECKPOINTS_KEPT = 10;
+const BAD_DIR = "bad";
 
 /** Only what this module reads. Omega's `resume` checks the rest against the workflow. */
 const savedCheckpointSchema = z.object({
@@ -139,6 +147,81 @@ export function loadCheckpoint(file: string): SavedCheckpoint | undefined {
 }
 
 /**
+ * Moves a checkpoint file that cannot be used to `checkpoints/bad/<runId>.<time>.json` and returns
+ * the new path. The file is kept for a person to look at, and it is out of the way: the run can
+ * start again from its first step, where it would otherwise fail on the same file at every start.
+ */
+export function quarantineCheckpoint(file: string, now: Date = new Date()): string {
+  const badDir = join(dirname(file), BAD_DIR);
+  const stamp = now.toISOString().replaceAll(/[:.]/g, "-");
+  const moved = join(badDir, `${basename(file, ".json")}.${stamp}.json`);
+  try {
+    mkdirSync(badDir, { recursive: true });
+    renameSync(file, moved);
+  } catch (cause) {
+    throw new CheckpointError(`${file}: cannot move the unusable checkpoint aside: ${reason(cause)}`, { cause });
+  }
+  return moved;
+}
+
+interface DatedFile {
+  readonly path: string;
+  readonly name: string;
+  readonly modified: number;
+}
+
+/** The files of a directory that match, newest first. Empty when the directory is not there. */
+function filesNewestFirst(dir: string, wanted: (name: string) => boolean): DatedFile[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter(wanted)
+    .flatMap((name): DatedFile[] => {
+      const path = join(dir, name);
+      try {
+        const stats = statSync(path);
+        return stats.isFile() ? [{ path, name, modified: stats.mtimeMs }] : [];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => b.modified - a.modified || b.name.localeCompare(a.name));
+}
+
+export interface PruneCheckpointsOptions {
+  /** Defaults to `$DATA_DIR`, or `./data` when that is unset or empty. */
+  readonly dataDir?: string;
+  /** The run that is in flight or about to be resumed. Its checkpoint is never deleted. */
+  readonly current?: string;
+  /** How many earlier checkpoints stay, and how many unusable ones. Default: 10. */
+  readonly keep?: number;
+}
+
+/**
+ * Deletes the checkpoint files of earlier runs, all but the newest `keep`. Every file other than
+ * the current run's belongs to a run that is over: it finished, it failed, or it was given up for
+ * a newer tick. The unusable files in `checkpoints/bad` are thinned the same way, and a tmp file
+ * that a killed write of an earlier run left behind is removed. Returns the names it deleted.
+ */
+export function pruneCheckpoints(options: PruneCheckpointsOptions = {}): string[] {
+  const dir = join(options.dataDir ?? defaultDataDir(), "checkpoints");
+  const keep = options.keep ?? CHECKPOINTS_KEPT;
+  const current = options.current === undefined ? undefined : `${options.current}.json`;
+  const earlier = filesNewestFirst(dir, (name) => name.endsWith(".json") && name !== current);
+  const leftovers = filesNewestFirst(dir, (name) => name.endsWith(".json.tmp") && name !== `${current ?? ""}.tmp`);
+  const bad = filesNewestFirst(join(dir, BAD_DIR), (name) => name.endsWith(".json"));
+  const doomed = [...earlier.slice(keep), ...leftovers, ...bad.slice(keep)];
+  for (const { path } of doomed) {
+    rmSync(path, { force: true });
+  }
+  return doomed.map(({ path }) => (dirname(path) === dir ? basename(path) : join(BAD_DIR, basename(path))));
+}
+
+/**
  * The steps a resume from this checkpoint runs first. A `failed` checkpoint lists no next steps:
  * Omega re-runs the steps that were scheduled and did not complete.
  */
@@ -192,9 +275,32 @@ export async function runCrashSafe(options: CrashSafeRunOptions): Promise<CrashS
   const dataDir = options.dataDir ?? defaultDataDir();
   const log = options.log ?? createRunLog({ dataDir });
   const file = checkpointFile(dataDir, runId);
-  const saved = loadCheckpoint(file);
-  if (saved !== undefined && saved.runId !== runId) {
-    throw new CheckpointError(`${file}: checkpoint belongs to run ${JSON.stringify(saved.runId)}`);
+
+  let quarantined: string | undefined;
+  /** The checkpoint cannot be used: out of the way with it, and the run starts from its first step. */
+  function setAside(why: string): void {
+    quarantined = quarantineCheckpoint(file);
+    log.error("checkpoint.quarantined", {
+      runId,
+      movedTo: quarantined,
+      reason: why.split("\n", 1)[0],
+      message: `the checkpoint of run ${runId} cannot be used and was moved aside: the run starts again from its first step`,
+    });
+  }
+
+  let saved: SavedCheckpoint | undefined;
+  try {
+    saved = loadCheckpoint(file);
+    if (saved !== undefined && saved.runId !== runId) {
+      throw new CheckpointError(`${file}: checkpoint belongs to run ${JSON.stringify(saved.runId)}`);
+    }
+  } catch (error) {
+    if (!(error instanceof CheckpointError)) {
+      throw error;
+    }
+    // Throwing here would fail every start of the process on the same file: a crash loop in a pod.
+    saved = undefined;
+    setAside(error.message);
   }
 
   function persist(event: AgentWorkflowStreamEvent, checkpoint: AgentWorkflowCheckpoint): void {
@@ -261,7 +367,18 @@ export async function runCrashSafe(options: CrashSafeRunOptions): Promise<CrashS
     const { checkpoint } = saved;
     resumedFrom = describeResume(checkpoint);
     log.info("run.resumed", { ...base, ...resumedFrom });
-    run = await runner.resume(workflow, { input: checkpoint.state.input ?? options.input }, { checkpoint });
+    try {
+      run = await runner.resume(workflow, { input: checkpoint.state.input ?? options.input }, { checkpoint });
+    } catch (error) {
+      if (!(error instanceof WorkflowGraphChangedError)) {
+        throw error;
+      }
+      // A deploy changed the steps in the middle of this run. Omega refuses before anything runs.
+      resumedFrom = undefined;
+      setAside("the workflow's steps changed since the checkpoint was taken");
+      log.info("run.started", base);
+      run = await runner.run(workflow, { input: options.input });
+    }
   }
 
   log.write(finishLevel(run.status), "run.finished", {
@@ -270,5 +387,9 @@ export async function runCrashSafe(options: CrashSafeRunOptions): Promise<CrashS
     status: run.status,
     error: runError(run.output),
   });
-  return resumedFrom === undefined ? { run } : { run, resumedFrom };
+  return {
+    run,
+    ...(resumedFrom === undefined ? {} : { resumedFrom }),
+    ...(quarantined === undefined ? {} : { quarantined }),
+  };
 }

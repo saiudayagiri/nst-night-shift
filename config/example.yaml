@@ -27,6 +27,16 @@ tracker:
   url: https://os.nstsdc.org
   periods: [all, week, month]
 
+# Optional. How often a tick starts, and the night. These are the defaults.
+# The morning report is due at the first tick at or after quietHours.end, in timeZone (07:00 IST).
+# The triage model is not set here: it comes from the env variables MODEL_BASE_URL, MODEL_NAME and MODEL_API_KEY.
+schedule:
+  tickMinutes: 30
+  timeZone: Asia/Kolkata
+  quietHours:
+    start: "22:00"
+    end: "07:00"
+
 # Optional. The values below are the defaults.
 thresholds:
   podRestartsPerHour: 5

@@ -17,8 +17,14 @@ function hasDuplicates(values: readonly string[]): boolean {
 
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
+/** The scopes of the checks that are not about a cluster. A Finding's scope must say which check it came from. */
+const RESERVED_SCOPES = new Set(["sites", "repo", "tracker"]);
+
 const clusterSchema = z.strictObject({
-  name: z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes"),
+  name: z
+    .string()
+    .regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes")
+    .refine((name) => !RESERVED_SCOPES.has(name), { error: "sites, repo and tracker are taken by the other checks" }),
   /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
   kubeconfig: z.string().min(1, "kubeconfig path must not be empty"),
 });
@@ -60,6 +66,32 @@ const trackerSchema = z.strictObject({
     .default(["all", "week", "month"]),
 });
 
+const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+function isTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const clockTime = z.string().regex(CLOCK_TIME, "expected a time of day as HH:MM, such as 07:00");
+
+/** When the crew works and when it reports. */
+const scheduleSchema = z.strictObject({
+  /** Minutes from the start of one tick to the start of the next. */
+  tickMinutes: z.int().min(5).max(720).default(30),
+  /** The IANA time zone the two times below are read in. */
+  timeZone: z.string().refine(isTimeZone, { error: "expected an IANA time zone, such as Asia/Kolkata" }).default("Asia/Kolkata"),
+  /**
+   * The night: nobody is expected to read anything between `start` and `end`. The morning report
+   * is due at the first tick at or after `end`.
+   */
+  quietHours: z.strictObject({ start: clockTime.default("22:00"), end: clockTime.default("07:00") }).prefault({}),
+});
+
 const configSchema = z.strictObject({
   clusters: z
     .array(clusterSchema)
@@ -79,6 +111,7 @@ const configSchema = z.strictObject({
    */
   issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
   tracker: trackerSchema.prefault({}),
+  schedule: scheduleSchema.prefault({}),
   thresholds: thresholdsSchema.prefault({}),
 });
 
@@ -86,6 +119,7 @@ export type Config = z.infer<typeof configSchema>;
 export type ClusterConfig = Config["clusters"][number];
 export type Thresholds = Config["thresholds"];
 export type TrackerConfig = Config["tracker"];
+export type Schedule = Config["schedule"];
 
 const parsers = new Map<string, (text: string) => unknown>([
   [".json", (text) => JSON.parse(text) as unknown],

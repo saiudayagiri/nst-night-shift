@@ -25,10 +25,11 @@ const defaultThresholds = {
 
 const issuesRepo = "saiudayagiri/nst-night-shift";
 const defaultTracker = { url: "https://os.nstsdc.org", periods: ["all", "week", "month"] };
+const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
 
 describe("parseConfig", () => {
-  it("fills in the default thresholds, the default issues repo and the default tracker", () => {
-    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
+  it("fills in the default thresholds, the default issues repo, the default tracker and the default schedule", () => {
+    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
   });
 
   it("takes the tracker's URL and periods from the config, and defaults the one that is missing", () => {
@@ -48,6 +49,15 @@ describe("parseConfig", () => {
     );
   });
 
+  it("takes the tick interval, the time zone and the quiet hours from the config, and defaults what is missing", () => {
+    expect(parseConfig({ ...valid, schedule: { tickMinutes: 15 } }).schedule).toEqual({ ...defaultSchedule, tickMinutes: 15 });
+    expect(parseConfig({ ...valid, schedule: { timeZone: "UTC", quietHours: { end: "06:30" } } }).schedule).toEqual({
+      tickMinutes: 30,
+      timeZone: "UTC",
+      quietHours: { start: "22:00", end: "06:30" },
+    });
+  });
+
   it("keeps the thresholds that are given and defaults the rest", () => {
     const config = parseConfig({ ...valid, thresholds: { certExpiryDays: 30 } });
 
@@ -65,6 +75,13 @@ describe("parseConfig", () => {
     ],
     ["a cluster without a kubeconfig", { ...valid, clusters: [{ name: "pune" }] }, /kubeconfig/],
     ["an upper-case cluster name", { ...valid, clusters: [{ ...valid.clusters[0], name: "Pune" }] }, /lowercase/],
+    ["a cluster named like another check's scope", { ...valid, clusters: [{ ...valid.clusters[0], name: "sites" }] }, /taken by the other checks/],
+    ["a tick interval under 5 minutes", { ...valid, schedule: { tickMinutes: 1 } }, /tickMinutes/],
+    ["a tick interval that is not a whole number", { ...valid, schedule: { tickMinutes: 7.5 } }, /tickMinutes/],
+    ["a time zone that does not exist", { ...valid, schedule: { timeZone: "Asia/Pune" } }, /IANA time zone/],
+    ["a report time that is not a time of day", { ...valid, schedule: { quietHours: { end: "7am" } } }, /HH:MM/],
+    ["an hour past 23", { ...valid, schedule: { quietHours: { start: "24:00" } } }, /HH:MM/],
+    ["an unknown schedule key", { ...valid, schedule: { cron: "*/30 * * * *" } }, /cron/],
     ["an empty URL list", { ...valid, urls: [] }, /at least one URL/],
     ["a URL that is not http(s)", { ...valid, urls: ["ftp://os.nstsdc.org"] }, /http\(s\) URL/],
     ["a URL without a scheme", { ...valid, urls: ["os.nstsdc.org"] }, /http\(s\) URL/],
@@ -120,6 +137,7 @@ describe("loadConfig", () => {
       repo: "nst-sdc/Open-Source-Tracker-NST",
       issuesRepo,
       tracker: defaultTracker,
+      schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });
   });
@@ -127,7 +145,7 @@ describe("loadConfig", () => {
   it("loads JSON", async () => {
     const path = await fixture("night-shift.json", JSON.stringify(valid));
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
   });
 
   it("loads .yml the same as .yaml", async () => {
@@ -141,7 +159,7 @@ describe("loadConfig", () => {
       ].join("\n"),
     );
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
   });
 
   it("rejects an unknown file extension without reading the file", async () => {

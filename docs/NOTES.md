@@ -243,3 +243,81 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 
 - **No read has been made against the real tracker or the real GitHub.** The session had no network: a live run of `checkTracker` got `ENOTFOUND` and reported `tracker-down`. The tracker's answers in the tests are the ones written down in the task (18 Dec: `all` and `month` rebuilt 16 Dec 10:46 UTC, `week` rebuilt 18 Dec). Run it once with the network and compare.
 - The plan's "summary count equals the roster count" check is not built. The task as given replaced it with the cache checks above, and no GET that returns a roster count is known.
+
+## Task 7: the crew, triage and the main loop (18 Dec 2026)
+
+### What was built
+
+- `src/crew.ts`: `buildCrew(options)` and `crewFromEnv(config, { dryRun })`. One tick is the Omega workflow `night-shift-tick`, run by `runCrashSafe` under the tick's id: `shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] → verifier → triage → clerk`.
+- `src/agents/verifier.ts`: `verifyFindings(candidates, recheck)`. `src/agents/triage.ts`: `groupPullReviews`, `triagePrompt`, `applyTriage`.
+- `src/prompts/shift-lead.md` (triage) and `src/prompts/reporter.md` (for task 8).
+- `src/history.ts`: measurements and restart counts under `$DATA_DIR/history`. `src/ticks.ts`: the tick in flight and the last tick, under `$DATA_DIR/ticks`. `src/lock.ts`: the file lock. `src/schedule.ts`: slots, quiet hours, report time.
+- `src/main.ts`: `node src/main.ts [--config <file>] [--once] [--dry-run]`.
+- `src/workflow/runner.ts`: `quarantineCheckpoint`, `pruneCheckpoints`, and `runCrashSafe` no longer throws for a checkpoint it cannot use.
+- `src/config.ts`: new `schedule` (`tickMinutes` 30, `timeZone` Asia/Kolkata, `quietHours.start` 22:00, `quietHours.end` 07:00, which is the report time). A cluster may not be named `sites`, `repo` or `tracker`.
+- `src/findings.ts`: `Finding.likelyCause` and `Finding.related` (set by triage only), `findingSchema`, `SEVERITIES`.
+- `src/agents/clerk.ts`: the kind `pr-review-digest`, and the likely cause in the issue text.
+
+### Who is code and who is a model
+
+| Step | Kind | What it does |
+|---|---|---|
+| `shift-lead` | tool step (code) | opens the tick: logs the checklist from the config, prunes history older than 7 days |
+| the four checks | tool steps (code) | one superstep, so they run at once and share a checkpoint. Each saves its measurements |
+| `verifier` | tool step (code) | second look, drop, merge by fingerprint, group pull requests into the digest |
+| `triage` | agent step, agent `shift-lead` | the one model call of a tick |
+| `clerk` | tool step (code) | checks the model's answer, then `runClerk` |
+
+- **The Verifier has no model and no `AgentSpec`.** The task says only the Verifier drops and the model may not, so the Verifier is code. The crew's agents with a model are the Shift Lead and the Reporter (`crewAgents`). **The Reporter has a prompt and no step**: task 8 adds the step. Adding it changes the graph, see below.
+- The model's id is `night-shift` (`MODEL_ID`) in every process. `modelFromEnv` builds `chatCompletionsModel` from `MODEL_BASE_URL`, `MODEL_NAME`, optional `MODEL_API_KEY` and `MODEL_TIMEOUT_SECONDS` (120). Without the URL or the name there is no model and the `triage` step is skipped.
+
+### Omega, as observed (1.5.0)
+
+- **A tool step is `toolStep(id, tool({ name, description, inputSchema, execute }))`**, with the tools registered in `new ToolRegistry()` on the runtime. The tool's return value is at `nodes.<id>.content` in the run's state, and the run's output is the last step's tool result (`{ id, name, ok, content, metadata }`). The input the tool gets has an extra `callId` key.
+- **`inputFrom: "nodes"` gives a step every finished step's output.** The Verifier and the Clerk read what they need from it and check it with zod. `inputFrom: "input"` gives the workflow input.
+- **With `edges`, `defineWorkflow` adds no input or output step.** Add `inputStep("input")` and `outputStep("final")` yourself.
+- **Several edges out of one step run their targets in one superstep**, and a step with several incoming edges from that superstep runs once.
+- **A branch edge with `condition: { path: "output.content.askModel", equals: true }` and a `fallback` edge** skip the `triage` step when there is nothing to triage or no model. A quiet tick makes no model call.
+- **`onError: () => ({ goto: ["clerk"] })` on the agent step** makes a failed model call a finished step: `nodes.triage` is then `{ error: { nodeId, kind, attempts, name } }` with no `content`, and the run goes on. The handler is a function, so it is only in a workflow built in code.
+- **`journal: false` on the runner** turns off the `OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT` warning. Without a journal a tool step in flight at a kill runs again on resume, which is what every step here is written for.
+- **The runtime retries a failed model call three more times, 2 to 20 s apart** (`modelRetry`). A closed port cost one tick 9.5 s in a trial. It is set to `false`; the provider tries once more (`retry: { maxRetries: 1 }`), then the tick goes on untriaged.
+- **A resume under a graph with a step removed throws a plain `Error`** (`references unknown workflow node`), not `WorkflowGraphChangedError`. A changed step config throws `WorkflowGraphChangedError`, and `runCrashSafe` then moves the checkpoint aside and starts afresh. The plain `Error` is not caught there: the loop in `main.ts` logs `tick.crashed`, ends the tick as failed and starts a new one in the next slot. With `--once` it exits 1.
+
+### The Verifier
+
+- One second look per scope that has a candidate, all scopes at once, with the tick's `now` and the same history. The second look saves nothing.
+- Sites: only the URLs with a candidate are asked again (a `tls/<host>` candidate asks every URL of that host). The tracker gets four more GETs only when it has a candidate.
+- A Finding that both looks show is filed as the second look saw it. One that a complete second look does not show is dropped (`not-reproduced`). One that an incomplete second look does not show is dropped too (`unconfirmed`) and its scope is unchecked.
+- A Finding that only the second look shows is not filed: the next tick makes it a candidate. A problem that starts between the looks is therefore one tick late.
+- **`uncheckedScopes` for the Clerk** is every scope whose first look or second look was not complete: a check with `complete: false`, a cluster look with `cluster-unreachable` or `cluster-read-failed`, a check or second look that threw. Tested: an issue stays open over four ticks in which its scope could not be read.
+
+### Triage
+
+- **The digest is made by code**, after the Verifier: kind `pr-review-digest`, scope `repo`, subject `<owner>/<repo>`, one line per pull request (the oldest 10 in full, the rest by number). Its fingerprint does not change while pull requests come and go. Issues that earlier ticks opened per pull request are closed by the Clerk after 3 ticks, as absent.
+- **The model sees** `{"findings":[{fingerprint, scope, kind, severity, subject, detail}]}` (detail on one line, cut at 400 characters) and must answer `{"findings":[{fingerprint, severity, likelyCause?, related?}]}`.
+- **`applyTriage` throws the whole answer away** when it is not JSON, has another shape, names a fingerprint that was not given (an added Finding or a changed fingerprint), names one twice, leaves one out, moves a severity by two steps, or links to a Finding that is not there. The tick then files the Findings untriaged and logs `triage.rejected` with the reason. `triage.unavailable` is the model giving no answer, `triage.skipped` is the model not asked.
+- Only `severity`, `likelyCause` and `related` are taken from the answer. A link is made to hold both ways. The cause is one line of at most 200 characters with e-mail addresses removed.
+- More than 40 Findings are not sent to the model.
+- **The likely cause is not part of `detail`.** The Clerk shows it in its own code block, marked as a guess. A changed cause rewrites the issue and never makes a comment, because the comment signature is of the detail alone. A related problem is shown by title, and by issue number from the next tick on.
+- **A severity the model moves does make a comment**, as any severity change does. A model that moves the same Finding up in one tick and not in the next would comment on every tick. Temperature is 0 to keep it steady. If it is still noisy, keep the last triaged severity per fingerprint and require two ticks in a row.
+
+### History, ticks, checkpoints, lock
+
+- **History** is `$DATA_DIR/history/{sites,tracker,restarts}/YYYY-MM-DD.jsonl`, one appended line per tick (per tick and cluster for restarts). A tick that runs twice adds a second line and the later one wins. A line cut by a kill is skipped. The checks get everything of the last 7 days from before the tick's `now`, so a resumed tick does not read its own measurements. Pruning deletes day files whose day ended more than 7 days ago.
+- **`restartsAnHourAgo`** is the snapshot nearest to one hour before `now` among those 50 to 90 minutes old. With 30-minute ticks that is the one two ticks back. After a gap there is none and the rule covers young pods only, as before.
+- **The tick's id and time** are in `$DATA_DIR/ticks/current.json` before the first step. The id is `tick-<time to the second>`, for example `tick-2026-12-19T20-30-00Z`. A process that starts while that file is there continues the tick if it is younger than one tick interval, and gives it up for a new one otherwise (`tick.abandoned`). `ticks/last.json` holds the last tick that ended.
+- **Checkpoints**: after every tick, all but the newest 10 checkpoint files of other runs are deleted, and `checkpoints/bad` is thinned to 10. A checkpoint that cannot be parsed, is not a checkpoint, belongs to another run or cannot be read is moved to `checkpoints/bad/<runId>.<time>.json`, `checkpoint.quarantined` is logged, and the run starts from its first step. The Clerk's keys carry the tick id, so the fresh start opens nothing twice (tested).
+- **The lock** is `$DATA_DIR/night-shift.lock`, created with `wx` and touched every 5 s. It is taken over at once when its holder is a dead process on the same host or has this process's own pid, and after 20 s without a touch otherwise. A new pod after a `SIGKILL` has another host name, so it waits up to about 20 s. `SIGTERM` releases the lock at once. A process that waited 25 s for a live holder exits 1.
+- **The loop** runs a tick at start, then one at every slot start (the hour and the half hour). One tick per slot: a restart right after a finished tick waits for the next slot, unless a tick is unfinished. A tick that failed is over; the next slot starts a new one. `--once` always runs a tick.
+- **Quiet hours and the report**: `reportDue` is true for the first tick at or after `quietHours.end` in `timeZone`. `main.ts` logs `report.due` for it and does nothing else yet. `inQuietHours` is in the `tick.opened` line. Task 8 hooks the Reporter to `report.due`.
+
+### The crash test
+
+`test/workflow/crash.test.ts` now also runs `src/main.ts --once` in a child process over the fake world (`test/helpers/fake-world.ts`, `test/workflow/tick-fixture.ts`), kills it with `SIGKILL` while the Verifier's second look is in flight, and starts it again. It asserts the resume line `resumed from checkpoint <id> at step verifier`, the same tick id and time, that the four checks ran once and the Verifier twice, and that each of the five problems has one issue after the resume, after a second tick in the same slot and after the next slot's tick.
+
+### Not checked
+
+- **No call was made to a real model.** The session had no network. `chatCompletionsModel` against Ollama, qwen2.5:7b's answers to the prompt and the 120 s timeout are untried. Watch `triage.*` in the run log on the first live ticks.
+- The one live run in this session was `--once --dry-run` with `config/example.yaml` and no network: every scope came back unread or down, and six issues were logged as `clerk.dry_run`.
+- `src/workflow/spike.ts` is still there, for the runner's own tests and the README's demo by hand. The crew does not use it.
+- A checkpoint holds every step's input and output. With `inputFrom: "nodes"` the Findings of a tick are in it about three times. Fine for tens of Findings.

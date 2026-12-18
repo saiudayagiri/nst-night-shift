@@ -1,0 +1,244 @@
+import type { SiteFetch, SiteProbeOptions, SiteResponse } from "../../src/checks/sites.ts";
+import type { TrackerFetch } from "../../src/checks/tracker.ts";
+import { parseConfig, type Config } from "../../src/config.ts";
+import type { CrewOptions } from "../../src/crew.ts";
+import { githubIssues } from "../../src/tools/github.ts";
+import type { DependabotAnswer, PullRequest, RepoReader, Review, WorkflowRun } from "../../src/tools/github-read.ts";
+import { ClusterUnreachableError, type ClusterReader, type RawNode, type RawPod } from "../../src/tools/k8s.ts";
+import { fakeGitHub, type FakeGitHub } from "./fake-github.ts";
+
+/**
+ * Everything a tick reads and writes, in memory: one cluster, three sites, the tracker repo, the
+ * tracker and the issues repo. The crew runs over it with its real checks, its real Clerk and the
+ * real GitHub client. Every part can be changed between two ticks, or between the two looks of one.
+ *
+ * As it starts, it shows the night of 18 Dec 2026 plus one node that is down:
+ *
+ * - `pune`: node `pune-w-2` is not Ready (critical).
+ * - the sites all answer 200.
+ * - the tracker repo: pull requests #101 and #102 have waited 9 and 5 days, and the "Incremental
+ *   Cache Refresh" workflow fails on main.
+ * - the tracker: the caches of `all` and `month` are 49 hours old, `week` is fresh.
+ *
+ * That is 6 candidates and, after the Verifier and the grouping, 5 Findings.
+ *
+ * This file has no test framework in it: the crash test's child process loads it too.
+ */
+
+export const TRACKER_REPO = "nst-sdc/Open-Source-Tracker-NST";
+export const ISSUES_REPO = "saiudayagiri/nst-night-shift";
+export const SITE_URLS = ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"];
+/** The time of the first tick the tests run. */
+export const T0 = Date.parse("2026-12-18T12:00:00.000Z");
+export const TICK_MS = 30 * 60_000;
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+export interface SiteAnswer {
+  readonly status: number;
+  readonly body?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  /** What the prober's clock adds while this answer is on its way. Default: 120 ms. */
+  readonly latencyMs?: number;
+}
+
+export interface FakeCluster {
+  nodes: RawNode[];
+  pods: RawPod[];
+  /** Set to make every read fail the way a cluster that is down does. */
+  down: boolean;
+  /** How often the pods were listed: once per look. */
+  podLists: number;
+}
+
+export interface FakeSites {
+  /** The answer of each URL. A function gets the number of the request to that URL, from 1. An Error plays no answer at all. */
+  readonly answers: Map<string, SiteAnswer | Error | ((request: number) => SiteAnswer | Error)>;
+  /** Every URL requested, in order. */
+  readonly requests: string[];
+}
+
+export interface FakeRepo {
+  pulls: PullRequest[];
+  /** The reviews of each pull request by number. None: nobody has reviewed it. */
+  readonly reviews: Map<number, Review[]>;
+  runs: WorkflowRun[];
+  alerts: DependabotAnswer;
+  /** How often the open pull requests were listed: once per look. */
+  pullLists: number;
+  /** Runs before the pull requests are listed, with the number of the listing, from 1. */
+  beforePulls: ((listing: number) => Promise<void> | void) | undefined;
+}
+
+export interface FakeTrackerSite {
+  healthy: boolean;
+  /** `cachedAt` and `count` of each period. */
+  readonly periods: Record<string, { cachedAt: string | null; count: number }>;
+  /** `GET /api/health`, … in order. */
+  readonly requests: string[];
+}
+
+export interface FakeWorld {
+  readonly config: Config;
+  readonly github: FakeGitHub;
+  readonly cluster: FakeCluster;
+  readonly sites: FakeSites;
+  readonly repo: FakeRepo;
+  readonly tracker: FakeTrackerSite;
+  /** What a process builds its crew from: fresh clients over the same world. The model is the caller's. */
+  options(): Omit<CrewOptions, "model" | "dataDir" | "log">;
+}
+
+function ago(ms: number): string {
+  return new Date(T0 - ms).toISOString();
+}
+
+function run(id: number, workflow: string, conclusion: string): WorkflowRun {
+  return {
+    id,
+    workflow,
+    workflowId: id,
+    event: "schedule",
+    status: "completed",
+    conclusion,
+    createdAt: ago(HOUR_MS),
+    url: `https://github.com/${TRACKER_REPO}/actions/runs/${String(id)}`,
+    headRepo: TRACKER_REPO,
+  };
+}
+
+export function fakeWorld(): FakeWorld {
+  const config = parseConfig({
+    clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }],
+    urls: SITE_URLS,
+    repo: TRACKER_REPO,
+    issuesRepo: ISSUES_REPO,
+  });
+  const github = fakeGitHub({ repo: ISSUES_REPO });
+  let githubClock = T0;
+
+  const cluster: FakeCluster = {
+    nodes: [
+      { metadata: { name: "pune-w-1" }, status: { conditions: [{ type: "Ready", status: "True" }] } },
+      {
+        metadata: { name: "pune-w-2" },
+        status: { conditions: [{ type: "Ready", status: "Unknown", reason: "NodeStatusUnknown", message: "Kubelet stopped posting node status." }] },
+      },
+    ],
+    pods: [],
+    down: false,
+    podLists: 0,
+  };
+  const read = <T>(what: string, list: () => T[]): Promise<T[]> =>
+    cluster.down ? Promise.reject(new ClusterUnreachableError(what, "ECONNREFUSED")) : Promise.resolve(list());
+  const clusterReader: ClusterReader = {
+    listNodes: () => read("list nodes", () => cluster.nodes),
+    listPods: () => {
+      cluster.podLists += 1;
+      return read("list pods", () => cluster.pods);
+    },
+    listEvents: () => read("list events", () => []),
+    listPVCs: () => read("list pvcs", () => []),
+    listIngressTLS: () => read("list ingresses", () => []),
+  };
+
+  const sites: FakeSites = { answers: new Map(), requests: [] };
+  const siteFetch: SiteFetch = (url) => {
+    sites.requests.push(url);
+    const configured = sites.answers.get(url) ?? { status: 200, body: "ok" };
+    const answer = typeof configured === "function" ? configured(sites.requests.filter((requested) => requested === url).length) : configured;
+    if (answer instanceof Error) {
+      return Promise.reject(answer);
+    }
+    siteClock += answer.latencyMs ?? 120;
+    const headers = new Map(Object.entries(answer.headers ?? {}));
+    const response: SiteResponse = {
+      status: answer.status,
+      headers: { get: (name) => headers.get(name.toLowerCase()) ?? null },
+      text: () => Promise.resolve(answer.body ?? ""),
+    };
+    return Promise.resolve(response);
+  };
+  let siteClock = 0;
+  const siteProbe: SiteProbeOptions = {
+    fetch: siteFetch,
+    tlsProbe: () => Promise.resolve({ validTo: new Date(T0 + 200 * DAY_MS).toISOString() }),
+    clock: () => siteClock,
+    retryDelayMs: 0,
+  };
+
+  const repo: FakeRepo = {
+    pulls: [
+      { number: 101, title: "Add a weekly leaderboard filter", author: "octo-student", draft: false, createdAt: ago(9 * DAY_MS + HOUR_MS) },
+      { number: 102, title: "Fix the streak count", author: "second-student", draft: false, createdAt: ago(5 * DAY_MS + HOUR_MS) },
+    ],
+    reviews: new Map(),
+    runs: [run(9001, "Incremental Cache Refresh", "failure"), run(9002, "CI", "success")],
+    alerts: { readable: false, reason: "HTTP 403" },
+    pullLists: 0,
+    beforePulls: undefined,
+  };
+  const repoReader: RepoReader = {
+    repo: TRACKER_REPO,
+    async listOpenPulls() {
+      repo.pullLists += 1;
+      await repo.beforePulls?.(repo.pullLists);
+      return repo.pulls;
+    },
+    listReviews: (number) => Promise.resolve(repo.reviews.get(number) ?? []),
+    listRuns: () => Promise.resolve(repo.runs),
+    listDependabotAlerts: () => Promise.resolve(repo.alerts),
+    rateLimit: () => undefined,
+  };
+
+  const tracker: FakeTrackerSite = {
+    healthy: true,
+    periods: {
+      all: { cachedAt: ago(49 * HOUR_MS), count: 3024 },
+      week: { cachedAt: ago(HOUR_MS / 2), count: 412 },
+      month: { cachedAt: ago(49 * HOUR_MS), count: 1290 },
+    },
+    requests: [],
+  };
+  const trackerFetch: TrackerFetch = (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    tracker.requests.push(`${init.method} ${pathname}${searchParams.size > 0 ? `?${searchParams.toString()}` : ""}`);
+    if (pathname === "/api/health") {
+      return Promise.resolve({ status: tracker.healthy ? 200 : 503, json: () => Promise.resolve({ ok: tracker.healthy }) });
+    }
+    const period = tracker.periods[searchParams.get("period") ?? ""];
+    return Promise.resolve(
+      period === undefined
+        ? { status: 404, json: () => Promise.resolve({ error: "unknown period" }) }
+        : { status: 200, json: () => Promise.resolve({ ...period, fresh: false }) },
+    );
+  };
+
+  return {
+    config,
+    github,
+    cluster,
+    sites,
+    repo,
+    tracker,
+    options: () => ({
+      config,
+      clusterReader: () => clusterReader,
+      siteProbe,
+      repoReader,
+      trackerFetch,
+      github: githubIssues({
+        repo: ISSUES_REPO,
+        token: "test-token",
+        fetch: github.fetch,
+        // The client keeps a second between two writes: here that second passes at once.
+        now: () => githubClock,
+        sleep: (ms) => {
+          githubClock += ms;
+          return Promise.resolve();
+        },
+      }),
+    }),
+  };
+}

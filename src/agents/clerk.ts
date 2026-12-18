@@ -5,6 +5,7 @@ import { z } from "zod";
 import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
+import { PR_REVIEW_DIGEST } from "./triage.ts";
 import type { Finding, Severity } from "../findings.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
@@ -45,13 +46,15 @@ const LABELS = new Map<string, LabelSpec>(
 );
 
 /** A cluster that could not be read tells nothing about its other problems: they are unknown, not gone. */
-const BLIND_KINDS = new Set(["cluster-unreachable", "cluster-read-failed"]);
+export const BLIND_KINDS: ReadonlySet<string> = new Set(["cluster-unreachable", "cluster-read-failed"]);
 
 const TICK_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const FINGERPRINT = /^[0-9a-f]{16}$/;
 const LEDGER_KEEP_MS = 48 * 3_600_000;
 const IST_OFFSET_MS = 330 * 60_000;
 const MAX_DETAIL_CHARS = 1500;
+/** A digest lists up to ten pull requests, one on each line. */
+const MAX_DIGEST_CHARS = 4000;
 const MAX_TITLE_CHARS = 200;
 const SEVERITY_ORDER: Readonly<Record<Severity, number>> = { critical: 0, warning: 1, info: 2 };
 
@@ -293,6 +296,10 @@ const WHAT_IS_WRONG = new Map<string, string>([
   ["slow", "The site answers slowly."],
   ["tls-expiring", "The site's TLS certificate is close to its expiry date, or past it."],
   ["pr-unreviewed", "A pull request on the tracker repo has waited longer than it should and nobody has reviewed it."],
+  [
+    PR_REVIEW_DIGEST,
+    "Pull requests on the tracker repo have waited longer than they should and nobody has reviewed them. This one issue follows all of them: the list below is rewritten as pull requests are reviewed and new ones start to wait.",
+  ],
   ["ci-failing", "The latest run of a workflow on the tracker repo's main branch failed."],
   ["dependabot-alerts", "The tracker repo has open Dependabot alerts: it depends on a package with a known vulnerability."],
   ["tracker-down", "The tracker's server does not pass its own health check."],
@@ -320,6 +327,7 @@ const TITLES = new Map<string, string>([
   ["slow", "Site slow"],
   ["tls-expiring", "TLS certificate expiring"],
   ["pr-unreviewed", "PR waiting for a review"],
+  [PR_REVIEW_DIGEST, "PRs waiting for a review"],
   ["ci-failing", "CI failing"],
   ["dependabot-alerts", "Dependabot alerts"],
   ["tracker-down", "Tracker down"],
@@ -396,6 +404,7 @@ type Target =
   | { readonly type: "cluster" }
   | { readonly type: "namespaced"; readonly resource: string; readonly namespace: string; readonly name: string }
   | { readonly type: "pull"; readonly repo: string; readonly number: string }
+  | { readonly type: "pulls"; readonly repo: string }
   | { readonly type: "ci"; readonly repo: string; readonly branch: string }
   | { readonly type: "dependabot"; readonly repo: string }
   | { readonly type: "tracker"; readonly origin: string; readonly period: string | undefined }
@@ -436,7 +445,10 @@ function targetOf(finding: Finding, urls: readonly string[]): Target {
   const [head = "", ...rest] = finding.subject.split("/");
   const [first, second] = rest;
   if (finding.cluster === REPO_SCOPE) {
-    return repoTarget(head, rest);
+    // A digest is filed under the repo itself, `<owner>/<repo>`.
+    return finding.kind === PR_REVIEW_DIGEST && REPO_NAME.test(finding.subject)
+      ? { type: "pulls", repo: finding.subject }
+      : repoTarget(head, rest);
   }
   if (finding.cluster === TRACKER_SCOPE) {
     return trackerTarget(head, rest, urls);
@@ -478,6 +490,8 @@ function whereOf(finding: Finding, target: Target): string {
     }
     case "pull":
       return `pull request ${code(`#${target.number}`)} of ${code(target.repo)}`;
+    case "pulls":
+      return `the open pull requests of ${code(target.repo)}`;
     case "ci":
       return `branch ${code(target.branch)} of ${code(target.repo)}`;
     case "dependabot":
@@ -531,6 +545,8 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
         `gh pr view ${sh(target.number)} --repo ${sh(target.repo)}`,
         `gh api --method GET ${sh(`repos/${target.repo}/pulls/${target.number}/reviews`)} --jq length`,
       ];
+    case "pulls":
+      return [`gh pr list --repo ${sh(target.repo)} --search ${sh("review:none draft:false sort:created-asc")}`];
     case "ci":
       return [`gh run list --repo ${sh(target.repo)} --branch ${sh(target.branch)} --limit 10`];
     case "dependabot":
@@ -548,10 +564,20 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
   }
 }
 
+/** Another Finding of the tick that the triage model put down to the same cause. */
+export interface RelatedIssue {
+  /** The title its issue has. */
+  readonly title: string;
+  /** Its issue, once it has one. */
+  readonly number?: number | undefined;
+}
+
 export interface RenderOptions {
   /** The earliest `firstSeen` known for the problem. */
   readonly since: string;
   readonly note?: IssueNote | undefined;
+  /** What `finding.related` points at, in that order. */
+  readonly related?: readonly RelatedIssue[] | undefined;
   readonly urls?: readonly string[];
   readonly closeAfterAbsentTicks?: number;
 }
@@ -561,6 +587,47 @@ export interface RenderedIssue {
   readonly body: string;
   readonly labels: string[];
   readonly marker: IssueMarker;
+}
+
+/**
+ * The detail as an issue shows it. A digest keeps its lines, one pull request on each; every other
+ * detail is one line. Each line is made safe to publish on its own.
+ */
+function shownDetail(finding: Finding): string {
+  if (finding.kind !== PR_REVIEW_DIGEST) {
+    return plain(finding.detail);
+  }
+  const lines = finding.detail
+    .split("\n")
+    .map(plain)
+    .filter((line) => line !== "")
+    .join("\n");
+  return lines.length > MAX_DIGEST_CHARS ? `${lines.slice(0, MAX_DIGEST_CHARS)}…` : lines;
+}
+
+/** An issue's title. It never changes while the issue is open, so it holds nothing that moves. */
+function issueTitle(finding: Finding): string {
+  const title = oneLine(`${TITLES.get(finding.kind) ?? finding.kind}: ${finding.subject} (${finding.cluster})`);
+  return title.length > MAX_TITLE_CHARS ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title;
+}
+
+/**
+ * The triage model's guess, set apart from the facts and marked as a guess. Its words sit in a
+ * code block like a check's: whatever the model wrote, it cannot mention a person or pass for
+ * one of the hidden lines.
+ */
+function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[]): string[] {
+  if (finding.likelyCause === undefined || plain(finding.likelyCause) === "") {
+    return [];
+  }
+  const links = related.map(({ title, number }) => `${number === undefined ? "" : `#${String(number)} `}${code(title)}`);
+  return [
+    "",
+    "**Likely cause** (the triage model's guess, not a check):",
+    "",
+    fenced("text", plain(finding.likelyCause)),
+    ...(links.length > 0 ? ["", `**Related:** ${links.join(", ")}`] : []),
+  ];
 }
 
 /** The issue for a Finding: what is wrong, where, since when, how to check it by hand, and the two hidden lines. */
@@ -599,7 +666,8 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "",
     "**What the check saw:**",
     "",
-    fenced("text", plain(finding.detail)),
+    fenced("text", shownDetail(finding)),
+    ...likelyCauseLines(finding, options.related ?? []),
     "",
     "**How to check it by hand:**",
     "",
@@ -619,9 +687,8 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     hash: shortHash(visible),
     ...(options.note === undefined ? {} : { note: options.note }),
   };
-  const title = oneLine(`${TITLES.get(finding.kind) ?? finding.kind}: ${finding.subject} (${finding.cluster})`);
   return {
-    title: title.length > MAX_TITLE_CHARS ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title,
+    title: issueTitle(finding),
     body: `${visible}\n\n${stateMarker(marker)}\n${fingerprintMarker(finding.fingerprint)}`,
     labels: [NIGHT_SHIFT_LABEL, `${SEVERITY_LABEL_PREFIX}${finding.severity}`],
     marker,
@@ -638,7 +705,7 @@ function changeComment(finding: Finding, note: IssueNote): string {
     "",
     "What the check sees now:",
     "",
-    fenced("text", plain(finding.detail)),
+    fenced("text", shownDetail(finding)),
     "",
     `<!-- night-shift:key ${note.key} -->`,
   ].join("\n");
@@ -760,10 +827,24 @@ function loadState(store: ClerkStore, tick: ClerkTick, log: ClerkLog): ClerkStat
   return state;
 }
 
+/** The Findings of the tick that `finding.related` names, with the number of the issue each one has so far. */
+function relatedIssues(
+  finding: Finding,
+  present: ReadonlyMap<string, Finding>,
+  numberOf: (fingerprint: string) => number | undefined,
+): RelatedIssue[] {
+  return (finding.related ?? []).flatMap((fingerprint) => {
+    const other = present.get(fingerprint);
+    return other === undefined ? [] : [{ title: issueTitle(other), number: numberOf(fingerprint) }];
+  });
+}
+
 function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], log: ClerkLog): ClerkResult {
   // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
+  const present = new Map(findings.map((finding) => [finding.fingerprint, finding]));
   for (const finding of findings) {
-    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen });
+    const related = relatedIssues(finding, present, () => undefined);
+    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related });
     log.info("clerk.dry_run", {
       tickId: tick.id,
       would: "create issue",
@@ -854,6 +935,10 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   ]);
   const plan: Work[] = [];
   const absent: ClerkState["absent"] = {};
+  // A related problem is named by its issue number once it has one. An issue opened in this tick
+  // has none yet when its neighbour is written: the next tick adds it with a silent rewrite.
+  const relatedOf = (finding: Finding): RelatedIssue[] =>
+    relatedIssues(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
   for (const finding of findings) {
     if (!tracked.has(finding.fingerprint)) {
@@ -890,7 +975,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
           }
         : marker?.note;
       const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
-      const rendered = renderIssue(finding, { ...rendering, since, note });
+      const rendered = renderIssue(finding, { ...rendering, since, note, related: relatedOf(finding) });
       const labels = wantedLabels(issue.labels, finding.severity);
       const rewrite = marker?.hash !== rendered.marker.hash;
       const relabel = !sameLabels(labels, issue.labels);
@@ -978,7 +1063,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         tally.unchanged += 1;
         return;
       }
-      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen });
+      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding) });
       await ensureLabels(rendered.labels);
       spend();
       const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });

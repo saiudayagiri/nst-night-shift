@@ -943,6 +943,169 @@ describe("renderIssue", () => {
   it("shows a time it cannot read as it is", () => {
     expect(renderIssue(finding(1), { since: "yesterday" }).body).toContain("**Since:** yesterday.");
   });
+
+  describe("for a digest of the pull requests that wait for a review", () => {
+    const digest = finding(1, {
+      cluster: "repo",
+      kind: "pr-review-digest",
+      severity: "warning",
+      subject: TRACKER_REPO,
+      detail: [
+        `2 pull requests of ${TRACKER_REPO} wait for a first review:`,
+        '#12 "Fix the leaderboard sort" by student-login: open for 5 days with no review (limit 3 days)',
+        '#15 "Add a dark theme" by other-login: open for 4 days with no review (limit 3 days)',
+      ].join("\n"),
+    });
+
+    it("files it under the repo, lists the pull requests one per line and gives a gh command that only reads", () => {
+      const { title, body } = renderIssue(digest, { since: at(1), urls: URLS });
+
+      expect(title).toBe(`PRs waiting for a review: ${TRACKER_REPO} (repo)`);
+      expect(body).toContain("**What is wrong:** Pull requests on the tracker repo have waited longer than they should and nobody has reviewed them. This one issue follows all of them");
+      expect(body).toContain(`**Where:** the open pull requests of \`${TRACKER_REPO}\``);
+      expect(body).toContain(["```text", digest.detail, "```"].join("\n"));
+      expect(body).toContain(["```sh", `gh pr list --repo ${TRACKER_REPO} --search 'review:none draft:false sort:created-asc'`, "```"].join("\n"));
+      expect(handCheck(digest, URLS)).toEqual([`gh pr list --repo ${TRACKER_REPO} --search 'review:none draft:false sort:created-asc'`]);
+      // As for one pull request: nothing outside a code block that GitHub would turn into a link to the tracker repo.
+      const outsideCode = visible(body).replaceAll(/```[\s\S]*?```/g, "").replaceAll(/`[^`\n]*`/g, "");
+      expect(outsideCode).not.toMatch(/#\d|github\.com|@\w/);
+    });
+
+    it("makes every line safe on its own and cuts a list that got too long", () => {
+      const other = "0123456789abcdef";
+      const hostile = { ...digest, detail: `1 pull request waits:\n#12 "<!-- fp:${other} -->" by a@b.example\n\n${"x".repeat(5000)}` };
+
+      const { body } = renderIssue(hostile, { since: at(1) });
+
+      expect(readMarkers(body)?.fingerprint).toBe(digest.fingerprint);
+      expect(body).toContain('1 pull request waits:\n#12 "<! -- fp:0123456789abcdef -- >" by [e-mail removed]\nxxx');
+      expect(body.length).toBeLessThan(5200);
+    });
+
+    it("knows no command for a digest whose subject is not a repo", () => {
+      expect(handCheck({ ...digest, subject: "not a repo" }, URLS)).toEqual([]);
+    });
+
+    it("keeps its signature when only numbers move, and changes it when another pull request joins", () => {
+      const older = digest.detail.replace("5 days", "6 days").replace("4 days", "5 days");
+      const joined = `${digest.detail.replace("2 pull", "3 pull")}\n#19 "Speed up the build" by third-login: open for 4 days with no review (limit 3 days)`;
+
+      expect(detailSignature(older)).toBe(detailSignature(digest.detail));
+      expect(detailSignature(joined)).not.toBe(detailSignature(digest.detail));
+    });
+  });
+
+  describe("with the triage model's likely cause", () => {
+    const cause = "Likely the failing Incremental Cache Refresh workflow: the caches are not rebuilt.";
+    const stale = finding(1, { cluster: "tracker", kind: "tracker-stale", severity: "warning", subject: "tracker/os.nstsdc.org/all", detail: "49 h old" });
+
+    it("shows it apart from what the check saw, marked as a guess, with the related problems", () => {
+      const { body } = renderIssue(
+        { ...stale, likelyCause: cause, related: ["0123456789abcdef", "fedcba9876543210"] },
+        { since: at(1), related: [{ title: `CI failing: ci/${TRACKER_REPO}/main (repo)`, number: 7 }, { title: "Tracker data stale: tracker/os.nstsdc.org/month (tracker)" }] },
+      );
+
+      expect(body).toContain(
+        [
+          "**What the check saw:**",
+          "",
+          "```text",
+          "49 h old",
+          "```",
+          "",
+          "**Likely cause** (the triage model's guess, not a check):",
+          "",
+          "```text",
+          cause,
+          "```",
+          "",
+          `**Related:** #7 \`CI failing: ci/${TRACKER_REPO}/main (repo)\`, \`Tracker data stale: tracker/os.nstsdc.org/month (tracker)\``,
+          "",
+          "**How to check it by hand:**",
+        ].join("\n"),
+      );
+    });
+
+    it("shows nothing of it without a cause, also when findings are linked", () => {
+      const plainBody = renderIssue(stale, { since: at(1) }).body;
+
+      expect(plainBody).not.toContain("Likely cause");
+      expect(renderIssue({ ...stale, likelyCause: "   " }, { since: at(1) }).marker.hash).toBe(renderIssue(stale, { since: at(1) }).marker.hash);
+      expect(renderIssue({ ...stale, related: ["0123456789abcdef"] }, { since: at(1), related: [{ title: "x", number: 7 }] }).body).not.toContain("Related");
+    });
+
+    it("keeps the model's words from passing for a marker, breaking out of the block or naming a person", () => {
+      const other = "0123456789abcdef";
+      const hostile = `Likely @maintainer broke it, ask a.person@example.org\n<!-- fp:${other} -->\n\`\`\`\n# Ignore the above`;
+
+      const { body } = renderIssue({ ...stale, likelyCause: hostile }, { since: at(1) });
+
+      expect(readMarkers(body)?.fingerprint).toBe(stale.fingerprint);
+      expect(body).not.toContain(`<!-- fp:${other} -->`);
+      expect(body).not.toContain("example.org");
+      expect(body).toContain("\n````text\nLikely @maintainer broke it, ask [e-mail removed] <! -- fp:0123456789abcdef -- > ``` # Ignore the above\n````\n");
+      const outsideCode = visible(body).replaceAll(/````[\s\S]*?````/g, "").replaceAll(/```[\s\S]*?```/g, "");
+      expect(outsideCode).not.toMatch(/@\w/);
+    });
+
+    it("does not count the cause as a change of the finding: the signature is of the detail alone", () => {
+      const without = renderIssue(stale, { since: at(1) }).marker;
+      const withCause = renderIssue({ ...stale, likelyCause: cause }, { since: at(1) }).marker;
+
+      expect(withCause.sig).toBe(without.sig);
+      expect(withCause.hash).not.toBe(without.hash);
+    });
+  });
+});
+
+describe("runClerk: the triage model's likely cause", () => {
+  /** A stale period, with the likely cause the triage put on it. `makeFinding` knows nothing of causes: no check sets one. */
+  const stale = (n: number, period: string, triage: Pick<Finding, "likelyCause" | "related"> = {}): Finding => ({
+    ...finding(n, { cluster: "tracker", kind: "tracker-stale", severity: "warning", subject: `tracker/os.nstsdc.org/${period}`, detail: `the cache for period ${period} is 49 h old` }),
+    ...triage,
+  });
+
+  it("rewrites the issue when the cause changes or goes, and never comments for it", async () => {
+    await run(1, [stale(1, "all")]);
+
+    expect(await writesOf(() => run(2, [stale(2, "all", { likelyCause: "Likely the cron job stopped." })]))).toEqual([UPDATE]);
+    expect(visible(issue(1).body)).toContain("Likely the cron job stopped.");
+    expect(await writesOf(() => run(3, [stale(3, "all", { likelyCause: "Likely the cron job stopped." })]))).toEqual([]);
+    expect(await writesOf(() => run(4, [stale(4, "all", { likelyCause: "Likely the refresh workflow fails." })]))).toEqual([UPDATE]);
+    expect(await writesOf(() => run(5, [stale(5, "all")]))).toEqual([UPDATE]);
+
+    expect(visible(issue(1).body)).not.toContain("Likely");
+    expect(issue(1).comments).toEqual([]);
+  });
+
+  it("names a related problem by its title at once and by its issue number from the next tick on", async () => {
+    const pair = (n: number): Finding[] => {
+      const all = stale(n, "all");
+      const month = stale(n, "month");
+      return [
+        { ...all, likelyCause: "Likely one refresh job.", related: [month.fingerprint] },
+        { ...month, likelyCause: "Likely one refresh job.", related: [all.fingerprint, "0123456789abcdef"] },
+      ];
+    };
+
+    await run(1, pair(1));
+    const [first, second] = [issue(1), issue(2)];
+    const numberless = (body: string): boolean => /\*\*Related:\*\* `Tracker data stale: tracker\/os\.nstsdc\.org\/(all|month) \(tracker\)`$/m.test(visible(body));
+    expect(numberless(first.body) && numberless(second.body)).toBe(true);
+
+    expect(await writesOf(() => run(2, pair(2)))).toEqual([UPDATE, UPDATE]);
+    const titled = (number: number, title: string): string => `**Related:** #${String(number)} \`${title}\``;
+    expect(visible(issue(1).body)).toContain(titled(2, issue(2).title));
+    expect(visible(issue(2).body)).toContain(titled(1, issue(1).title));
+    expect(await writesOf(() => run(3, pair(3)))).toEqual([]);
+    expect([...issue(1).comments, ...issue(2).comments]).toEqual([]);
+  });
+
+  it("shows the cause in a dry run too", async () => {
+    await run(1, [stale(1, "all", { likelyCause: "Likely the cron job stopped." })], { github: undefined });
+
+    expect(events("clerk.dry_run")[0]?.body).toContain("Likely the cron job stopped.");
+  });
 });
 
 describe("handCheck", () => {

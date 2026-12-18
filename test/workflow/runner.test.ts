@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OmegaRuntime, ProviderRegistry, agentStep, defineWorkflow, type AgentWorkflow } from "@future-agi/omega-core";
@@ -9,12 +9,14 @@ import {
   CheckpointError,
   checkpointFile,
   loadCheckpoint,
+  pruneCheckpoints,
+  quarantineCheckpoint,
   runCrashSafe,
   saveCheckpoint,
   type CrashSafeRunResult,
   type SavedCheckpoint,
 } from "../../src/workflow/runner.ts";
-import { FAKE_MODEL_ID, SCOUT, VERIFIER, scoutAgent, spikeAgents, spikeWorkflow } from "../../src/workflow/spike.ts";
+import { FAKE_MODEL_ID, SCOUT, VERIFIER, scoutAgent, spikeAgents, spikeWorkflow, verifierAgent } from "../../src/workflow/spike.ts";
 import { eventNames, readRunLog } from "./helpers.ts";
 
 describe("runCrashSafe", () => {
@@ -294,32 +296,189 @@ describe("runCrashSafe", () => {
       mkdirSync(join(dataDir, "checkpoints"));
     });
 
-    it("refuses a file that is not JSON", async () => {
+    /** The run started from its first step, finished, and the unusable file is in `checkpoints/bad`. */
+    function expectFreshRun(result: CrashSafeRunResult, reason: RegExp): void {
+      expect(result.run.status).toBe("succeeded");
+      expect(result.resumedFrom).toBeUndefined();
+      expect(calls).toEqual([SCOUT, VERIFIER]);
+      const bad = readdirSync(join(dataDir, "checkpoints", "bad"));
+      expect(bad).toEqual([expect.stringMatching(/^tick-1\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/)]);
+      expect(result.quarantined).toBe(join(dataDir, "checkpoints", "bad", bad[0] ?? ""));
+      const entries = readRunLog(dataDir);
+      expect(entries.filter((entry) => entry.event === "checkpoint.quarantined")).toMatchObject([
+        { level: "error", runId: "tick-1", movedTo: result.quarantined, reason: expect.stringMatching(reason) as string },
+      ]);
+      expect(eventNames(entries)).toContain("run.started");
+      expect(eventNames(entries)).not.toContain("run.resumed");
+      expect(saved("tick-1").checkpoint.phase).toBe("finished");
+    }
+
+    it("moves a file that is not JSON aside and starts the run from its first step", async () => {
       writeFileSync(file, '{"runId":');
 
-      await expect(start("tick-1")).rejects.toThrow(/tick-1\.json: cannot parse checkpoint/);
+      expectFreshRun(await start("tick-1"), /tick-1\.json: cannot parse checkpoint/);
+      expect(readFileSync(join(dataDir, "checkpoints", "bad", readdirSync(join(dataDir, "checkpoints", "bad"))[0] ?? ""), "utf8")).toBe('{"runId":');
     });
 
-    it("refuses JSON that is not a saved checkpoint", async () => {
+    it("moves JSON that is not a saved checkpoint aside", async () => {
       writeFileSync(file, JSON.stringify({ runId: "tick-1", checkpoint: { id: 7 } }));
 
-      await expect(start("tick-1")).rejects.toThrow(/tick-1\.json: not a saved checkpoint/);
+      expectFreshRun(await start("tick-1"), /tick-1\.json: not a saved checkpoint/);
     });
 
-    it("refuses a checkpoint that belongs to another run", async () => {
+    it("moves a checkpoint that belongs to another run aside", async () => {
       await start("tick-2");
       saveCheckpoint(file, saved("tick-2"));
       calls = [];
+      rmSync(join(dataDir, "runlog"), { recursive: true });
 
-      await expect(start("tick-1")).rejects.toThrow(/tick-1\.json: checkpoint belongs to run "tick-2"/);
-      expect(calls).toEqual([]);
+      expectFreshRun(await start("tick-1"), /tick-1\.json: checkpoint belongs to run "tick-2"/);
     });
 
-    it("refuses a file it cannot read", async () => {
+    it("moves a file it cannot read aside", async () => {
       mkdirSync(file);
 
-      await expect(start("tick-1")).rejects.toThrow(/tick-1\.json: cannot read checkpoint/);
+      expectFreshRun(await start("tick-1"), /tick-1\.json: cannot read checkpoint/);
     });
+
+    it("does not crash-loop: the start after the bad one resumes like any other", async () => {
+      writeFileSync(file, "not a checkpoint");
+      await start("tick-1");
+      calls = [];
+
+      const { run, resumedFrom, quarantined } = await start("tick-1");
+
+      expect(run.status).toBe("succeeded");
+      expect(resumedFrom?.phase).toBe("finished");
+      expect(quarantined).toBeUndefined();
+      expect(calls).toEqual([]);
+      expect(readdirSync(join(dataDir, "checkpoints", "bad"))).toHaveLength(1);
+    });
+
+    it("starts afresh when the workflow's steps changed since the checkpoint was taken", async () => {
+      failures[VERIFIER] = 1;
+      expect((await start("tick-1")).run.status).toBe("failed");
+      calls = [];
+      rmSync(join(dataDir, "runlog"), { recursive: true });
+      const changed = defineWorkflow({
+        id: "checkpoint-spike",
+        name: "Checkpoint spike",
+        steps: [
+          agentStep(SCOUT, scoutAgent, { input: "Tick {{input.tick}}: list candidate findings." }),
+          agentStep(VERIFIER, verifierAgent, { input: "Verify twice: {{nodes.scout.content}}" }),
+        ],
+      }).workflow;
+
+      const result = await start("tick-1", { workflow: changed });
+
+      expect(result.run.status).toBe("succeeded");
+      expect(result.resumedFrom).toBeUndefined();
+      expect(calls).toEqual([SCOUT, VERIFIER]);
+      expect(result.quarantined).toContain(join("checkpoints", "bad", "tick-1."));
+      expect(readRunLog(dataDir).find((entry) => entry.event === "checkpoint.quarantined")).toMatchObject({
+        reason: "the workflow's steps changed since the checkpoint was taken",
+      });
+    });
+  });
+});
+
+describe("quarantineCheckpoint", () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "night-shift-quarantine-"));
+  });
+
+  afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("moves the file to checkpoints/bad under the run id and the time", () => {
+    const file = checkpointFile(dataDir, "tick-1");
+    mkdirSync(join(dataDir, "checkpoints"));
+    writeFileSync(file, "broken");
+
+    const moved = quarantineCheckpoint(file, new Date("2026-12-22T18:30:00.123Z"));
+
+    expect(moved).toBe(join(dataDir, "checkpoints", "bad", "tick-1.2026-12-22T18-30-00-123Z.json"));
+    expect(readFileSync(moved, "utf8")).toBe("broken");
+    expect(readdirSync(join(dataDir, "checkpoints"))).toEqual(["bad"]);
+  });
+
+  it("throws a CheckpointError when there is nothing to move", () => {
+    expect(() => quarantineCheckpoint(checkpointFile(dataDir, "tick-1"))).toThrow(CheckpointError);
+    expect(() => quarantineCheckpoint(checkpointFile(dataDir, "tick-1"))).toThrow(/cannot move the unusable checkpoint aside/);
+  });
+});
+
+describe("pruneCheckpoints", () => {
+  let dataDir: string;
+  let dir: string;
+
+  /** Writes a file whose modification time is `minutes` after a fixed start. */
+  function touch(name: string, minutes: number): void {
+    const path = join(dir, name);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "{}");
+    const seconds = Date.parse("2026-12-22T18:00:00.000Z") / 1000 + minutes * 60;
+    utimesSync(path, seconds, seconds);
+  }
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "night-shift-prune-"));
+    dir = join(dataDir, "checkpoints");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("does nothing when there is no checkpoint directory", () => {
+    expect(pruneCheckpoints({ dataDir })).toEqual([]);
+  });
+
+  it("keeps the 10 newest checkpoints of earlier runs and the current run's, and deletes the rest", () => {
+    for (let n = 1; n <= 14; n += 1) {
+      touch(`tick-${String(n).padStart(2, "0")}.json`, n);
+    }
+    // The run in flight is the oldest file here: a tick that was resumed.
+    touch("tick-00.json", 0);
+
+    const deleted = pruneCheckpoints({ dataDir, current: "tick-00" });
+
+    expect(deleted.toSorted()).toEqual(["tick-01.json", "tick-02.json", "tick-03.json", "tick-04.json"]);
+    expect(readdirSync(dir).sort()).toEqual(["tick-00.json", ...Array.from({ length: 10 }, (_, index) => `tick-${String(index + 5).padStart(2, "0")}.json`)]);
+  });
+
+  it("takes the number to keep, and the data dir from $DATA_DIR", () => {
+    vi.stubEnv("DATA_DIR", dataDir);
+    touch("a.json", 1);
+    touch("b.json", 2);
+    touch("c.json", 3);
+
+    expect(pruneCheckpoints({ keep: 1 }).toSorted()).toEqual(["a.json", "b.json"]);
+    expect(readdirSync(dir)).toEqual(["c.json"]);
+  });
+
+  it("removes the tmp file a killed write of an earlier run left, and not the current run's", () => {
+    touch("tick-1.json", 1);
+    touch("tick-1.json.tmp", 1);
+    touch("tick-2.json.tmp", 2);
+
+    expect(pruneCheckpoints({ dataDir, current: "tick-2" })).toEqual(["tick-1.json.tmp"]);
+    expect(readdirSync(dir).sort()).toEqual(["tick-1.json", "tick-2.json.tmp"]);
+  });
+
+  it("thins checkpoints/bad the same way and leaves anything else alone", () => {
+    for (let n = 1; n <= 12; n += 1) {
+      touch(join("bad", `tick-${String(n).padStart(2, "0")}.2026.json`), n);
+    }
+    touch("notes.txt", 1);
+
+    expect(pruneCheckpoints({ dataDir }).toSorted()).toEqual([join("bad", "tick-01.2026.json"), join("bad", "tick-02.2026.json")]);
+    expect(readdirSync(join(dir, "bad"))).toHaveLength(10);
+    expect(readdirSync(dir).sort()).toEqual(["bad", "notes.txt"]);
   });
 });
 
