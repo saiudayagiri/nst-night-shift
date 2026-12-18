@@ -171,7 +171,7 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
-  // Whatever a test did, the Clerk stayed inside the six routes and its one repository.
+  // Whatever a test did, the Clerk stayed inside the client's routes and its one repository.
   const allowed = new Set(
     Object.values(GITHUB_ROUTES).map((route) => `${route.method} ${route.path.replace("{owner}/{repo}", "{repo}")}`),
   );
@@ -304,6 +304,48 @@ describe("runClerk: opening issues", () => {
   });
 });
 
+describe("runClerk: what the state keeps for the Reporter", () => {
+  it("keeps the title, the present severity and the earliest time of each open issue", async () => {
+    await run(1, [finding(1, { severity: "warning" })]);
+    await run(2, [finding(2, { severity: "critical" })]);
+
+    expect(fileClerkStore(dataDir).load()?.issues).toEqual({
+      [finding(1).fingerprint]: {
+        number: 1,
+        url: `https://github.com/${REPO}/issues/1`,
+        title: "Node not Ready: node/pune-w-2 (pune)",
+        severity: "critical",
+        since: at(1),
+      },
+    });
+  });
+
+  it("keeps them for an issue whose problem is absent, and lets go of the issue when it is closed", async () => {
+    await run(1, [finding(1)]);
+    await run(2, []);
+
+    expect(fileClerkStore(dataDir).load()?.issues).toMatchObject({ [finding(1).fingerprint]: { number: 1, severity: "critical", since: at(1) } });
+
+    await run(3, []);
+    const result = await run(4, []);
+
+    expect(result.closed).toHaveLength(1);
+    expect(result.open).toEqual([]);
+    expect(fileClerkStore(dataDir).load()?.issues).toEqual({});
+  });
+
+  it("reads a state file from before they were kept", async () => {
+    await run(1, [finding(1)]);
+    const store = fileClerkStore(dataDir);
+    const old = JSON.parse(readFileSync(store.file, "utf8")) as { issues: Record<string, Record<string, unknown>> };
+    old.issues = Object.fromEntries(Object.entries(old.issues).map(([fingerprint, { number, url }]) => [fingerprint, { number, url }]));
+    writeFileSync(store.file, JSON.stringify(old));
+
+    expect(store.load()?.issues).toEqual({ [finding(1).fingerprint]: { number: 1, url: `https://github.com/${REPO}/issues/1` } });
+    expect((await run(2, [finding(2)])).open).toEqual([{ fingerprint: finding(1).fingerprint, number: 1, url: `https://github.com/${REPO}/issues/1` }]);
+  });
+});
+
 describe("runClerk: a crash in the middle of a tick", () => {
   it("finds the issue by its fingerprint when the process died before it was recorded locally", async () => {
     const node = finding(1);
@@ -328,8 +370,15 @@ describe("runClerk: a crash in the middle of a tick", () => {
 
     expect(routes).toEqual([]);
     expect(api.issues).toHaveLength(1);
+    // The state also keeps what the Reporter shows of an open issue: its title, its severity and since when.
     expect(fileClerkStore(dataDir).load()?.issues).toEqual({
-      [node.fingerprint]: { number: 1, url: `https://github.com/${REPO}/issues/1` },
+      [node.fingerprint]: {
+        number: 1,
+        url: `https://github.com/${REPO}/issues/1`,
+        title: "Node not Ready: node/pune-w-2 (pune)",
+        severity: "critical",
+        since: new Date(T0 + TICK_MS).toISOString(),
+      },
     });
   });
 

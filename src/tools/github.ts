@@ -17,11 +17,15 @@ import { GitHubError, githubTransport, parseAnswer, type GitHubTransportOptions,
 export { GITHUB_API, GitHubError, GitHubRateLimitError } from "./github-transport.ts";
 export type { GitHubFetch, GitHubRequest, GitHubResponse, RateLimit } from "./github-transport.ts";
 
-/** The whole surface: four issue calls, and two label calls that together are "ensure label". */
+/**
+ * The whole surface: four issue calls, one read of an issue's comments (the Reporter asks whether
+ * its comment for a date is already there), and two label calls that together are "ensure label".
+ */
 export const GITHUB_ROUTES = {
   listIssues: { method: "GET", path: "/repos/{owner}/{repo}/issues", write: false },
   createIssue: { method: "POST", path: "/repos/{owner}/{repo}/issues", write: true },
   updateIssue: { method: "PATCH", path: "/repos/{owner}/{repo}/issues/{number}", write: true },
+  listComments: { method: "GET", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: false },
   createComment: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: true },
   getLabel: { method: "GET", path: "/repos/{owner}/{repo}/labels/{name}", write: false },
   createLabel: { method: "POST", path: "/repos/{owner}/{repo}/labels", write: true },
@@ -82,6 +86,11 @@ export interface CommentRef {
   readonly url: string;
 }
 
+export interface IssueComment extends CommentRef {
+  /** Empty when the comment has no body. */
+  readonly body: string;
+}
+
 /** The only GitHub calls Night Shift makes to write. Tests run the real client over a fake `fetch`. */
 export interface GitHubIssues {
   /** `owner/name`. */
@@ -91,6 +100,8 @@ export interface GitHubIssues {
   createIssue(issue: NewIssue): Promise<Issue>;
   updateIssue(number: number, patch: IssuePatch): Promise<Issue>;
   createComment(number: number, body: string): Promise<CommentRef>;
+  /** The comments of an issue that were written or edited at or after `since`, oldest first, all pages. */
+  listComments(number: number, query: { readonly since: Date }): Promise<IssueComment[]>;
   /** Creates the label when the repository does not have it. `created` says whether it wrote. */
   ensureLabel(label: LabelSpec): Promise<{ created: boolean }>;
   /** The quota as of the last answer. Undefined before the first one. */
@@ -118,6 +129,7 @@ const issueSchema = z.object({
 });
 
 const commentSchema = z.object({ id: z.int(), html_url: z.string() });
+const listedCommentSchema = commentSchema.extend({ body: z.string().nullish() });
 
 type RawIssue = z.infer<typeof issueSchema>;
 
@@ -207,6 +219,26 @@ export function githubIssues(options: GitHubClientOptions): GitHubIssues {
       const { data } = await send("createComment", { param: issueParam("createComment", number), body: { body } });
       const comment = parseAnswer("createComment", commentSchema, data);
       return { id: comment.id, url: comment.html_url };
+    },
+
+    async listComments(number, query) {
+      const param = issueParam("listComments", number);
+      let comments: IssueComment[] = [];
+      for (let page = 1; ; page += 1) {
+        if (page > maxPages) {
+          // A short list would hide a comment that is there, and the caller would post it again.
+          throw new GitHubError("listComments", `more than ${String(maxPages * PER_PAGE)} comments`);
+        }
+        const { data } = await send("listComments", {
+          param,
+          query: { since: query.since.toISOString(), per_page: String(PER_PAGE), page: String(page) },
+        });
+        const raw = parseAnswer("listComments", z.array(listedCommentSchema), data);
+        comments = [...comments, ...raw.map((comment) => ({ id: comment.id, url: comment.html_url, body: comment.body ?? "" }))];
+        if (raw.length < PER_PAGE) {
+          return comments;
+        }
+      }
     },
 
     async ensureLabel(label) {

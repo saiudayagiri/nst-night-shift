@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { functionModel } from "@future-agi/omega-core/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { fileReporterStore, pendingReport, scheduleReport, type ReportRequest, type ReportResult } from "../src/agents/reporter.ts";
 import { buildCrew, MODEL_ID, type Crew, type TickResult } from "../src/crew.ts";
 import { LOCK_FILE } from "../src/lock.ts";
 import { main, type CrewFactory, type MainOptions } from "../src/main.ts";
@@ -20,6 +21,8 @@ let now: number;
 let ran: TickRef[];
 /** What `factory` was called with. */
 let built: { dryRun: boolean; dataDir: string }[];
+/** Every report the stub crew was asked for. */
+let reported: { request: ReportRequest; preview: boolean }[];
 
 const config = { clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }], urls: SITE_URLS, repo: TRACKER_REPO, issuesRepo: ISSUES_REPO };
 
@@ -39,8 +42,28 @@ function quiet(tick: TickRef, extra: Partial<TickResult> = {}): TickResult {
   };
 }
 
-/** A crew whose ticks are answered by `runTick`. Default: every tick is quiet. */
-function factory(runTick: (tick: TickRef) => Promise<TickResult> | TickResult = quiet): CrewFactory {
+/** A report as the crew gives it back when it was posted. */
+function posted(request: ReportRequest, extra: Partial<ReportResult> = {}): ReportResult {
+  return {
+    date: request.date,
+    text: `report ${request.date}`,
+    file: join(dataDir, "reports", `${request.date}.md`),
+    summary: "plain",
+    outcome: "posted",
+    comment: `https://github.com/${ISSUES_REPO}/issues/1#issuecomment-1001`,
+    ...extra,
+  };
+}
+
+/**
+ * A crew whose ticks are answered by `runTick` and whose reports by `runReport`. Default: every
+ * tick is quiet and every report is posted. As the real Reporter does, the stub records a report
+ * that was posted as finished.
+ */
+function factory(
+  runTick: (tick: TickRef) => Promise<TickResult> | TickResult = quiet,
+  runReport: (request: ReportRequest) => Promise<ReportResult> | ReportResult = posted,
+): CrewFactory {
   return (_config, options) => {
     built.push({ dryRun: options.dryRun, dataDir: options.dataDir });
     const crew: Crew = {
@@ -48,6 +71,14 @@ function factory(runTick: (tick: TickRef) => Promise<TickResult> | TickResult = 
       runTick: async (tick) => {
         ran.push(tick);
         return runTick(tick);
+      },
+      runReport: async (request, reportOptions) => {
+        reported.push({ request, preview: reportOptions?.preview === true });
+        const result = await runReport(request);
+        if (result.outcome === "posted" && reportOptions?.preview !== true) {
+          fileReporterStore(options.dataDir).save({ version: 1, last: { ...request, outcome: "posted" } });
+        }
+        return result;
       },
     };
     return crew;
@@ -79,6 +110,7 @@ beforeEach(() => {
   now = T0 + 7 * 60_000;
   ran = [];
   built = [];
+  reported = [];
 });
 
 afterEach(() => {
@@ -235,6 +267,190 @@ describe("main --once", () => {
     expect(logged("report.due")).toMatchObject([{ tickId: "tick-2026-12-23T01-31-00Z", reportTime: "07:00", timeZone: "Asia/Kolkata" }]);
   });
 
+  it("has the Reporter write the report right after the tick that makes it due, once for the date", async () => {
+    now = Date.parse("2026-12-23T01:25:00.000Z");
+    await run(["--once"]);
+    expect(reported).toEqual([]);
+
+    now = Date.parse("2026-12-23T01:31:00.000Z");
+    expect(await run(["--once"])).toBe(0);
+    now = Date.parse("2026-12-23T02:00:00.000Z");
+    await run(["--once"]);
+
+    // No earlier report: the last 12 hours, up to the tick that was due.
+    expect(reported).toEqual([{ request: { date: "2026-12-23", from: "2026-12-22T13:31:00.000Z", to: "2026-12-23T01:31:00.000Z" }, preview: false }]);
+    expect(printed.filter((line) => line.startsWith("morning report"))).toEqual([
+      `morning report 2026-12-23: written to ${join(dataDir, "reports", "2026-12-23.md")}, posted as https://github.com/${ISSUES_REPO}/issues/1#issuecomment-1001`,
+    ]);
+    // The tick is reported on first: its own line comes before the report's.
+    expect(printed.findIndex((line) => line.startsWith("tick tick-2026-12-23T01-31-00Z"))).toBe(printed.findIndex((line) => line.startsWith("morning report")) - 1);
+
+    // The next morning's report starts where this one ended.
+    now = Date.parse("2026-12-24T01:30:00.000Z");
+    await run(["--once"]);
+    expect(reported.at(-1)).toEqual({ request: { date: "2026-12-24", from: "2026-12-23T01:31:00.000Z", to: "2026-12-24T01:30:00.000Z" }, preview: false });
+  });
+
+  it("tries a report that could not be posted again at the next start and after the next tick, until it is posted", async () => {
+    let tries = 0;
+    const crew = factory(quiet, (request) => {
+      tries += 1;
+      return tries < 3 ? posted(request, { outcome: "not-posted", error: "HTTP 502" }) : posted(request);
+    });
+
+    now = Date.parse("2026-12-23T01:31:00.000Z");
+    expect(await run(["--once"], { crew })).toBe(0);
+    expect(printed.at(-1)).toBe(
+      `morning report 2026-12-23: written to ${join(dataDir, "reports", "2026-12-23.md")}, not posted (HTTP 502): it is tried again after the next tick`,
+    );
+
+    now = Date.parse("2026-12-23T02:00:00.000Z");
+    await run(["--once"], { crew });
+    now = Date.parse("2026-12-23T02:30:00.000Z");
+    await run(["--once"], { crew });
+
+    // After the tick at 07:01, at the start at 07:30, and after that tick. Then it is done.
+    expect(reported).toHaveLength(3);
+    expect(new Set(reported.map(({ request }) => JSON.stringify(request)))).toEqual(new Set([JSON.stringify(reported[0]?.request)]));
+    expect(printed.filter((line) => line.startsWith("morning report")).at(-1)).toMatch(/posted as https:/);
+    expect(logged("report.due")).toHaveLength(1);
+  });
+
+  it.each([
+    ["already-posted", "its comment was already there (https://github.com/saiudayagiri/nst-night-shift/issues/1#issuecomment-1001): nothing posted"],
+    ["dry-run", "dry run: the text is in the run log, nothing posted"],
+  ] as const)("says in its line when the report was %s", async (outcome, words) => {
+    now = Date.parse("2026-12-23T01:31:00.000Z");
+    await run(["--once"], { crew: factory(quiet, (request) => posted(request, { outcome })) });
+
+    expect(printed.at(-1)).toBe(`morning report 2026-12-23: written to ${join(dataDir, "reports", "2026-12-23.md")}, ${words}`);
+  });
+
+  it("finds the report still due when the process died right after the tick that made it due", async () => {
+    // What that process left: the tick is over, the report is marked and was never run.
+    const tick = newTick(Date.parse("2026-12-23T01:31:00.000Z"));
+    fileTickStore(dataDir).finish(tick, "succeeded", new Date(tick.now));
+    const request = scheduleReport(fileReporterStore(dataDir), new Date(tick.now), "Asia/Kolkata");
+    const order: string[] = [];
+    const crew = factory(
+      (next) => {
+        order.push("tick");
+        return quiet(next);
+      },
+      (due) => {
+        order.push("report");
+        return posted(due);
+      },
+    );
+
+    now = Date.parse("2026-12-23T01:40:00.000Z");
+    await run(["--once"], { crew });
+
+    expect(reported).toEqual([{ request, preview: false }]);
+    expect(order).toEqual(["report", "tick"]);
+  });
+
+  it("lets a tick that is unfinished at the start end before the report that is due", async () => {
+    const tick = newTick(Date.parse("2026-12-23T01:31:00.000Z"));
+    fileTickStore(dataDir).begin(tick);
+    scheduleReport(fileReporterStore(dataDir), new Date(tick.now), "Asia/Kolkata");
+    const order: string[] = [];
+    const crew = factory(
+      (next) => {
+        order.push(`tick ${next.id}`);
+        return quiet(next);
+      },
+      (due) => {
+        order.push("report");
+        return posted(due);
+      },
+    );
+
+    now = Date.parse("2026-12-23T01:40:00.000Z");
+    await run(["--once"], { crew });
+
+    expect(order).toEqual([`tick ${tick.id}`, "report"]);
+  });
+
+  it("goes on when the Reporter throws: the tick's result stands and the report stays due", async () => {
+    const crew = factory(quiet, () => {
+      throw new Error("disk full");
+    });
+
+    now = Date.parse("2026-12-23T01:31:00.000Z");
+    expect(await run(["--once"], { crew })).toBe(0);
+
+    expect(printed.at(-1)).toBe("morning report 2026-12-23 failed: disk full");
+    expect(logged("report.crashed")).toMatchObject([{ level: "error", date: "2026-12-23" }]);
+    expect(pendingReport(fileReporterStore(dataDir))).toMatchObject({ date: "2026-12-23" });
+  });
+});
+
+describe("main --report-now", () => {
+  it("prints a report for the last 12 hours and exits 0, without a tick, a lock or a write", async () => {
+    // The loop is running in another process and holds the lock.
+    mkdirSync(dataDir);
+    writeFileSync(join(dataDir, LOCK_FILE), JSON.stringify({ pid: 1, host: "another-pod", token: "theirs", acquiredAt: new Date().toISOString() }));
+    now = Date.parse("2026-12-23T09:10:07.400Z");
+
+    expect(await run(["--report-now", "--dry-run"])).toBe(0);
+
+    expect(reported).toEqual([{ request: { date: "2026-12-23", from: "2026-12-22T21:10:07.000Z", to: "2026-12-23T09:10:07.000Z" }, preview: true }]);
+    expect(printed).toEqual(["report 2026-12-23"]);
+    expect(ran).toEqual([]);
+    expect(logged("loop.started")).toEqual([]);
+    expect(existsSync(join(dataDir, "reporter"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(dataDir, LOCK_FILE), "utf8"))).toMatchObject({ token: "theirs" });
+  });
+
+  it("builds the crew dry whether or not --dry-run is given: a report on demand is never posted", async () => {
+    await run(["--report-now"]);
+    await run(["--report-now", "--dry-run"]);
+
+    expect(built).toEqual([
+      { dryRun: true, dataDir },
+      { dryRun: true, dataDir },
+    ]);
+    expect(reported.map(({ preview }) => preview)).toEqual([true, true]);
+  });
+
+  it("is in the usage", async () => {
+    await main({ argv: ["--help"], env: {}, print: (line) => void printed.push(line) });
+
+    expect(printed.join("\n")).toContain("--report-now     Print a report for the last 12 hours");
+  });
+
+  it("renders the night from what the loop left under the data dir, over the real crew", async () => {
+    const world = fakeWorld();
+    const crew: CrewFactory = (loaded, options) => {
+      const { github, ...readers } = world.options();
+      return buildCrew({ ...readers, config: loaded, dataDir: options.dataDir, log: options.log, github: options.dryRun ? undefined : github });
+    };
+    now = T0;
+    await run(["--once"], { crew });
+    now = T0 + TICK_MS;
+    await run(["--once"], { crew });
+    const requests = world.github.requests.length;
+    printed = [];
+
+    now = T0 + TICK_MS + 5 * 60_000;
+    expect(await run(["--report-now", "--dry-run"], { crew })).toBe(0);
+
+    const [text = ""] = printed;
+    expect(printed).toHaveLength(1);
+    expect(text).toContain("# Night Shift morning report: Fri 18 Dec 2026");
+    expect(text).toContain("Covers 18 Dec, 06:05 to 18 Dec, 18:05 IST.");
+    expect(text).toContain(`- **critical** [#1](https://github.com/${ISSUES_REPO}/issues/1) \`Node not Ready: node/pune-w-2 (pune)\`, since 18 Dec, 17:30 IST (new tonight)`);
+    expect(text).toContain("| Site `os.nstsdc.org` | 100% up | p95 ");
+    expect(text).toContain("| Cluster `pune` | 2/2 ticks read OK |  |");
+    expect(text).toContain("Night Shift ran 2 ticks unattended from 17:30 to 18:00 IST.");
+    expect(logged("reporter.dry_run")).toMatchObject([{ body: text }]);
+    expect(world.github.requests).toHaveLength(requests);
+    expect(existsSync(join(dataDir, "reports"))).toBe(false);
+  });
+});
+
+describe("main --once, the tick's line", () => {
   it("names what a tick found, dropped and filed in its line", async () => {
     const world = fakeWorld();
     const crew: CrewFactory = (loaded, options) =>

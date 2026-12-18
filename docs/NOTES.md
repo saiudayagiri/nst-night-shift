@@ -321,3 +321,77 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 - The one live run in this session was `--once --dry-run` with `config/example.yaml` and no network: every scope came back unread or down, and six issues were logged as `clerk.dry_run`.
 - `src/workflow/spike.ts` is still there, for the runner's own tests and the README's demo by hand. The crew does not use it.
 - A checkpoint holds every step's input and output. With `inputFrom: "nodes"` the Findings of a tick are in it about three times. Fine for tens of Findings.
+
+## Task 8: the morning report (18 Dec 2026)
+
+### What was built
+
+- `src/agents/reporter.ts`: `gatherFacts`, `summaryPrompt`, `plainSummary`, `checkSummary`, `renderReport`, `runReporter`, the due-report state (`scheduleReport`, `pendingReport`, `reportNow`, `fileReporterStore`) and the markers `MORNING_REPORT_MARKER` and `reportMarker(date)`.
+- `src/crew.ts`: `Crew.runReport(request, { preview? })` and the Reporter's own workflow `night-shift-report` (one agent step, `summary`).
+- `src/main.ts`: the report is scheduled and run after the tick that makes it due, and `--report-now`.
+- `src/tools/github.ts`: a seventh route, `listComments` (GET), and `listComments(number, { since })`.
+- `src/agents/clerk.ts`: the state file keeps `title`, `severity` and `since` of each open issue. `NIGHT_SHIFT_LABEL_SPEC` is exported.
+- `src/history.ts`: `sitesBetween(from, to)` and `trackerBetween(from, to)`. `src/log.ts`: `readRunLog(dataDir, from, to)`.
+- `src/prompts/reporter.md` is rewritten: the model writes the summary only.
+- `test/morning-report.test.ts` runs a whole night through the real `main` and the real crew over the fake world. The report it ends with is the snapshot `test/__snapshots__/morning-report.md`.
+
+### Where each fact comes from
+
+| In the report | From | How |
+|---|---|---|
+| ticks run, done, failed, not finished | run log | every tick id with a `tick.*` line whose `now` is in the window. Done: it has `tick.finished`. Failed: `tick.failed` or `tick.crashed` |
+| resumes after a crash | run log | `tick.resuming` lines: a process picked up a tick another one had left |
+| Verifier drops, triage counts, Clerk trouble | run log | `dropped`, `triage.status` and `clerk` of each `tick.finished` |
+| model triage on or off | run log | `triage` of the last `tick.opened` |
+| ticks read OK per cluster | run log | finished ticks without the cluster in `uncheckedScopes`, over all ticks of the window |
+| uptime and p95 latency per URL | history `sites` | `ok` probes over all probes; the p95 (nearest rank) of the `ok` probes' latency |
+| cache age per period | history `tracker` | `cachedAt` of the last measurement in the window, as an age at the window's end |
+| needs a human | the Clerk's state file | open issues with severity critical or warning: title, link, `since`, and the absent count |
+| fixed itself | run log | a `clerk.issue_created` and a `clerk.issue_closed` with reason `absent` for the same issue, both in the window |
+
+- **A tick belongs to the window by its own time, not by when a line was written.** The window is `from < now <= to`. The other lines belong by their `tickId`. `readRunLog` reads the day files from the day before `from` to the day after `to`.
+- **`main` now gives the run log its own clock** (`options.clock`). In production that is the wall clock, as before. In tests the day file of a line is then the day of its tick, which the Reporter relies on.
+- **The window** is the end of the last finished report to the time of the tick that is due. With no earlier report it is the last 12 hours. It never reaches further back than the 7 days of history.
+- **After a dry-run night there are no issues**, and the Clerk keeps no state. *Needs a human* is then the last finished tick's critical and warning findings, with the titles from its `clerk.dry_run` lines, no links, and `since` as the first tick of the window that saw the problem. The report says so under the list. The same happens when the Clerk's state file is missing or unusable.
+- **An issue whose severity the state does not know is left out** of *Needs a human*. That is an open issue whose hidden state line was edited away and whose problem is absent. Severity `info` is never listed.
+- **`not seen in the last N ticks`** on a line means the problem was absent in the last ticks and the Clerk has not closed the issue yet (it closes at 3).
+- **Uptime is cut to one decimal, never rounded up**: 299 of 300 probes is 99.6%, not 99.7%, and nothing under 100 reads as 100.
+
+### The model's part
+
+- The model gets `summaryPrompt(facts)`: compact JSON with the counts, the titles, and times already in the schedule's zone (`19 Dec, 22:30`). It holds no ISO time stamp, so that few numbers pass the check by accident.
+- `checkSummary` rejects an answer that is empty, longer than 500 characters, not plain sentences (a heading, a list, a table, a code span, a link, an HTML comment), that holds `@`, `http` or `www.`, or that mentions a number that is not in the prompt. Numbers are compared in one spelling: `1,290` is `1290`, `97.9%` is `97.9`, the words two to twelve are digits, and a time of day (`07:00`) is one token, so its hour is not a count.
+- **What the check cannot see:** a number that is wrong but happens to be another fact (the issue number 3 used as a count), the word "one", and a name the model makes up that has no `@` in it. The model is shown no name, login or detail, and its temperature is 0. The lists and the table are the record, and code writes them.
+- A rejected answer is logged as `reporter.summary_rejected` with the reason and without the text.
+- The model is asked through a one-step Omega workflow, with no checkpoint. A model that fails makes the step fail, `run` returns `failed` without throwing, and the summary is written by code (`reporter.model_failed`, `reporter.summary_unavailable`).
+- **Omega:** `agentStep(id, agent, { input: "{{input.prompt}}" })` reads the workflow input, and the run's `output` is then `{ content: <the model's text> }`.
+
+### Posting, and running twice
+
+- **The Reporter is not a step of the tick.** The report is about many ticks, and the tick that is due logs its own `tick.finished` only after its workflow ends. So `main` runs the Reporter after the tick. The tick's graph did not change: no `WorkflowGraphChangedError` on the deploy that brings task 8.
+- **Due is written down before the tick is recorded as over**: `scheduleReport` saves `pending` in `$DATA_DIR/reporter/state.json`, then `ticks/last.json` is written, then the Reporter runs. A process that dies in between finds `pending` at its next start and runs the report before its first tick, or after it when a tick is unfinished.
+- **The file is the report.** `reports/YYYY-MM-DD.md` is written once (tmp file, flush, rename). A later run for the same date posts that file as it is and does not ask the model again, so the file and the comment cannot differ.
+- **The comment is found by its last line**, `<!-- night-shift:report YYYY-MM-DD -->`. Before posting, the Reporter lists the issue's comments since the window's start and posts nothing when one has that line. This is why the client got `listComments`: the Clerk's trick with the comment count would lose a report whenever a person commented in between.
+- **The issue** is the oldest open `night-shift` issue whose body has `<!-- night-shift:morning-report -->`. The Clerk ignores it, because it has no fingerprint line. When none is open, the Reporter creates one (after making sure the label exists) and remembers its number in `pending`, for a re-run that lists before GitHub shows the new issue. A closed report issue is not found: the next report opens a new one, and the issue's text says so.
+- **Pinning is by hand.** REST has no call for it. The issue's text asks for it.
+- **GitHub down:** the outcome is `not-posted`, `pending` stays, and the report is tried again after every tick and at every start. A newer date's report replaces an older pending one, and its window starts at the last report that was finished, so no night is left out.
+- **Writes per report:** at most three (label, issue, comment), usually one.
+- What is still possible: two comments for one date when the first was posted, the process was killed before it was recorded, and GitHub's list on the re-run did not show the comment yet.
+
+### `--report-now`
+
+- `node src/main.ts --report-now --dry-run` prints a report for the last 12 hours and logs it as `reporter.dry_run`. It takes no lock and runs no tick, so it works with `kubectl exec` next to the running loop.
+- **It never posts and writes no file, with or without `--dry-run`.** There is one comment and one file per date: a report on demand at 02:00 would take the place of the morning report at 07:00.
+- It asks the model when one is configured. Without `MODEL_BASE_URL` and `MODEL_NAME` the summary is code's.
+
+### Hard limits
+
+- **4, no personal data:** the report takes titles, hosts, cluster and period names, counts and times. It never reads a finding's `detail` or `likelyCause`. E-mail addresses are removed from titles. A namespace or pod named after a student would still show in a title, as it does in the issue itself.
+- **2, issues and comments only:** nothing links to the tracker repo. Titles are in code spans, so GitHub makes no reference or mention out of them, and the only links are to issues of the issues repo.
+- **The agents never push.** `reports/` is under `$DATA_DIR`, which is not in the repo. To keep a report as evidence, copy it out of the pod by hand.
+
+### Not checked
+
+- **No request was made to the real GitHub or to a real model.** `GET /repos/{owner}/{repo}/issues/{number}/comments` with `since`, `per_page` and `page` is from GitHub's REST docs as remembered. qwen2.5:7b's summary is untried: watch `reporter.summary_rejected` on the first mornings. If it is rejected most days, the usual cause will be a number it computed itself.
+- The fake GitHub ignores `since`: its comments carry no time.
+- The latencies in the snapshot (p95 480 ms for a site that answers in 150 to 240 ms) come from the fake world's one clock for three probes that run at once. They are stable, not realistic.

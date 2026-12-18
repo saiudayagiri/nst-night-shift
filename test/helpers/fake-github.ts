@@ -4,7 +4,7 @@ import type { GitHubFetch, GitHubRequest, GitHubResponse } from "../../src/tools
  * A GitHub that lives in memory and speaks REST. The real client runs over its `fetch`, so a
  * test covers the Clerk, the client and the requests on the wire together.
  *
- * It answers the six routes the client may use, for one repository. Anything else gets a 404
+ * It answers the seven routes the client may use, for one repository. Anything else gets a 404
  * and is listed in `unexpected`, which the tests assert is empty.
  */
 
@@ -51,7 +51,7 @@ export interface FakeGitHub {
   readonly labels: Set<string>;
   /** Every request, in order. */
   readonly requests: RecordedRequest[];
-  /** Requests outside the six routes, and fields an update may not carry. */
+  /** Requests outside the seven routes, and fields an update may not carry. */
   readonly unexpected: string[];
   /** What the next answer's `x-ratelimit-remaining` counts down from. */
   remaining: number;
@@ -131,6 +131,12 @@ export function fakeGitHub(options: FakeGitHubOptions = {}): FakeGitHub {
     };
   }
 
+  /** The `position`-th comment of an issue, counted from 1. */
+  function commentJson(issueNumber: number, position: number): { id: number; html_url: string } {
+    const commentId = issueNumber * 1000 + position;
+    return { id: commentId, html_url: `https://github.com/${repo}/issues/${String(issueNumber)}#issuecomment-${String(commentId)}` };
+  }
+
   function unknownLabels(labels: unknown): boolean {
     return !Array.isArray(labels) || labels.some((label) => typeof label !== "string" || !api.labels.has(label));
   }
@@ -196,16 +202,22 @@ export function fakeGitHub(options: FakeGitHubOptions = {}): FakeGitHub {
         }
         return { status: 200, body: json(issue) };
       }
+      case "GET /repos/{repo}/issues/{number}/comments": {
+        if (issue === undefined) {
+          return { status: 404, body: { message: "Not Found" } };
+        }
+        // The comments here carry no time, so `since` leaves none out.
+        const perPage = Number(request.query.per_page ?? "30");
+        const page = Number(request.query.page ?? "1");
+        const listed = issue.comments.map((text, index) => ({ ...commentJson(issue.number, index + 1), body: text }));
+        return { status: 200, body: listed.slice((page - 1) * perPage, page * perPage) };
+      }
       case "POST /repos/{repo}/issues/{number}/comments": {
         if (issue === undefined || typeof body.body !== "string") {
           return { status: 404, body: { message: "Not Found" } };
         }
         issue.comments.push(body.body);
-        const commentId = issue.number * 1000 + issue.comments.length;
-        return {
-          status: 201,
-          body: { id: commentId, html_url: `https://github.com/${repo}/issues/${id}#issuecomment-${String(commentId)}` },
-        };
+        return { status: 201, body: commentJson(issue.number, issue.comments.length) };
       }
       case "GET /repos/{repo}/labels/{name}":
         return api.labels.has(id)

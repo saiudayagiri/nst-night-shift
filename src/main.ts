@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { fileReporterStore, pendingReport, reportNow, scheduleReport, type ReporterStore, type ReportResult } from "./agents/reporter.ts";
 import { ConfigError, loadConfig, type Config } from "./config.ts";
 import { crewFromEnv, type Crew, type TickResult } from "./crew.ts";
 import { createRunLog, type RunLog } from "./log.ts";
@@ -13,8 +14,13 @@ import { fileTickStore, pickTick, type TickStore } from "./ticks.ts";
  * default), for as long as it runs.
  *
  * ```
- * node src/main.ts [--config <file>] [--once] [--dry-run]
+ * node src/main.ts [--config <file>] [--once] [--dry-run] [--report-now]
  * ```
+ *
+ * The first tick at or after the end of the quiet hours (07:00 IST) makes the morning report due.
+ * That is written down before the tick is recorded as over, and the Reporter runs right after: a
+ * process that dies in between finds the report still due when it starts again, and a report that
+ * could not be posted is tried again after every tick until it is.
  *
  * It holds a file lock in `$DATA_DIR`, so a second process on the same directory waits and then
  * gives up. A process that starts while a tick is unfinished continues that tick with the same id
@@ -25,12 +31,15 @@ import { fileTickStore, pickTick, type TickStore } from "./ticks.ts";
 export const DEFAULT_CONFIG_FILE = "config/night-shift.yaml";
 
 const USAGE = [
-  "Usage: node src/main.ts [--config <file>] [--once] [--dry-run]",
+  "Usage: node src/main.ts [--config <file>] [--once] [--dry-run] [--report-now]",
   "",
   "  --config <file>  The config, YAML or JSON. Default: $NIGHT_SHIFT_CONFIG, else config/night-shift.yaml.",
   "  --once           Run one tick and exit: 0 when it succeeded, 1 when it did not.",
-  "  --dry-run        Read everything, write nothing to GitHub: the run log shows the issues it would open.",
-  "                   Also on with DRY_RUN=1, and whenever GITHUB_TOKEN is not set.",
+  "  --dry-run        Read everything, write nothing to GitHub: the run log shows the issues it would open",
+  "                   and the full morning report. Also on with DRY_RUN=1, and whenever GITHUB_TOKEN is not set.",
+  "  --report-now     Print a report for the last 12 hours from what is in $DATA_DIR, and exit. No tick runs,",
+  "                   no file is written and nothing is posted, with or without --dry-run, so it is safe",
+  "                   next to a running loop.",
   "",
   "Environment: DATA_DIR (default ./data), MODEL_BASE_URL and MODEL_NAME (the triage model; optional",
   "MODEL_API_KEY and MODEL_TIMEOUT_SECONDS), GITHUB_TOKEN (issues), GITHUB_READ_TOKEN (the tracker repo).",
@@ -100,10 +109,24 @@ function describe(result: TickResult): string {
   );
 }
 
+/** One line a person can read in the pod's log. */
+function describeReport(result: ReportResult): string {
+  const where = result.file === undefined ? "" : `: written to ${result.file}`;
+  const outcome: Record<ReportResult["outcome"], string> = {
+    posted: `posted as ${result.comment ?? "a comment"}`,
+    "already-posted": `its comment was already there (${result.comment ?? "found by its date"}): nothing posted`,
+    "dry-run": "dry run: the text is in the run log, nothing posted",
+    "not-posted": `not posted (${result.error ?? "GitHub did not answer"}): it is tried again after the next tick`,
+    preview: "a preview: nothing written, nothing posted",
+  };
+  return `morning report ${result.date}${where}, ${outcome[result.outcome]}`;
+}
+
 interface Loop {
   readonly config: Config;
   readonly crew: Crew;
   readonly store: TickStore;
+  readonly reports: ReporterStore;
   readonly log: RunLog;
   readonly once: boolean;
   readonly print: (line: string) => void;
@@ -148,6 +171,11 @@ async function runDueTick(loop: Loop): Promise<TickResult | undefined> {
     return undefined;
   }
 
+  if (reportDue(new Date(tick.now), previous === undefined ? undefined : new Date(previous.now), config.schedule)) {
+    log.info("report.due", { tickId: tick.id, now: tick.now, reportTime: config.schedule.quietHours.end, timeZone: config.schedule.timeZone });
+    // Before the tick is recorded as over: from here on a process that dies still finds the report due.
+    scheduleReport(loop.reports, new Date(tick.now), config.schedule.timeZone);
+  }
   store.finish(tick, result.status, new Date(loop.clock()));
   if (result.resumedFrom !== undefined) {
     print(result.resumedFrom.message);
@@ -156,15 +184,34 @@ async function runDueTick(loop: Loop): Promise<TickResult | undefined> {
     print(`the checkpoint of ${tick.id} could not be used and was moved to ${result.quarantined}: the tick started again`);
   }
   print(describe(result));
-  if (reportDue(new Date(tick.now), previous === undefined ? undefined : new Date(previous.now), config.schedule)) {
-    // The Reporter's step is task 8. Until then the due time is only marked.
-    log.info("report.due", { tickId: tick.id, now: tick.now, reportTime: config.schedule.quietHours.end, timeZone: config.schedule.timeZone });
-  }
+  await runPendingReport(loop);
   return result;
+}
+
+/**
+ * Runs the report that is due, if one is: the one the tick just made due, or one an earlier process
+ * or an earlier tick could not finish. Nothing the Reporter does stops the loop.
+ */
+async function runPendingReport(loop: Loop): Promise<void> {
+  const request = pendingReport(loop.reports);
+  if (request === undefined || loop.signal.aborted) {
+    return;
+  }
+  try {
+    loop.print(describeReport(await loop.crew.runReport(request)));
+  } catch (error) {
+    loop.log.error("report.crashed", { date: request.date, error });
+    loop.print(`morning report ${request.date} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 async function runLoop(loop: Loop): Promise<number> {
   const { config, store, log } = loop;
+  if (store.current() === undefined) {
+    // A process died after a tick made the report due and before the report was finished. With a
+    // tick still unfinished the report waits for it: that tick belongs in it.
+    await runPendingReport(loop);
+  }
   for (;;) {
     if (loop.signal.aborted) {
       return 0;
@@ -190,11 +237,17 @@ export async function main(options: MainOptions = {}): Promise<number> {
   const env = options.env ?? process.env;
   const print = options.print ?? console.log;
 
-  let flags: { config?: string; once?: boolean; "dry-run"?: boolean; help?: boolean };
+  let flags: { config?: string; once?: boolean; "dry-run"?: boolean; "report-now"?: boolean; help?: boolean };
   try {
     flags = parseArgs({
       args: [...(options.argv ?? process.argv.slice(2))],
-      options: { config: { type: "string" }, once: { type: "boolean" }, "dry-run": { type: "boolean" }, help: { type: "boolean" } },
+      options: {
+        config: { type: "string" },
+        once: { type: "boolean" },
+        "dry-run": { type: "boolean" },
+        "report-now": { type: "boolean" },
+        help: { type: "boolean" },
+      },
     }).values;
   } catch (error) {
     print(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
@@ -217,9 +270,22 @@ export async function main(options: MainOptions = {}): Promise<number> {
   }
 
   const dataDir = setting(env.DATA_DIR) ?? "data";
-  const log = createRunLog({ dataDir });
+  const clock = options.clock ?? Date.now;
+  // The run log goes by the same clock as the ticks, so a line's day file is the day of its tick.
+  const log = createRunLog({ dataDir, now: () => new Date(clock()) });
   const once = flags.once === true;
   const dryRun = flags["dry-run"] === true || isOn(env.DRY_RUN);
+
+  if (flags["report-now"] === true) {
+    // No lock and no tick: it only reads what the loop wrote, so it can run beside the loop. The crew
+    // is built dry whatever the flags say: a comment made now would take the date's place from the
+    // morning report.
+    const crew = (options.crew ?? crewFromEnv)(config, { dryRun: true, dataDir, log, env });
+    const now = new Date(Math.floor(clock() / 1000) * 1000);
+    const report = await crew.runReport(reportNow(now, config.schedule.timeZone), { preview: true });
+    print(report.text);
+    return 0;
+  }
 
   // One signal for both ways to stop: the caller's, and a lock that was taken from under this process.
   const stop = new AbortController();
@@ -257,10 +323,11 @@ export async function main(options: MainOptions = {}): Promise<number> {
       config,
       crew,
       store: fileTickStore(dataDir, log),
+      reports: fileReporterStore(dataDir, log),
       log,
       once,
       print,
-      clock: options.clock ?? Date.now,
+      clock,
       sleep: options.sleep ?? timerSleep,
       signal: stop.signal,
     });

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+  AgentWorkflowRunner,
   OmegaRuntime,
   ProviderRegistry,
   ToolRegistry,
@@ -21,6 +22,7 @@ import {
 } from "@future-agi/omega-core";
 import { z } from "zod";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
+import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
 import { restartCounts, scoutCluster } from "./checks/cluster.ts";
@@ -59,7 +61,10 @@ import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/run
  * | `triage` | Shift Lead, model | severity by one step, one line of likely cause |
  * | `clerk` | Clerk, code | opens, updates and closes the issues |
  *
- * The Reporter is a member of the crew with a prompt and no step yet: the morning report is task 8.
+ * The Reporter is not a step of the tick. Its report is about many ticks, the one that just ended
+ * included, so `runReport` runs after a tick is over: code gathers the night's facts, and a
+ * workflow of one agent step (`night-shift-report`) asks the Reporter's model for the two or three
+ * sentences on top. `src/agents/reporter.ts` checks that answer and writes everything else.
  *
  * What a step returns goes into the checkpoint, so it is JSON and holds no token. A killed process
  * continues at the step that was in flight. Every step can run twice: the checks and the Verifier
@@ -81,6 +86,9 @@ export const STEPS = {
 } as const;
 
 export const WORKFLOW_ID = "night-shift-tick";
+/** The Reporter's own workflow: one agent step, run when a report is written. */
+export const REPORT_WORKFLOW_ID = "night-shift-report";
+export const REPORT_STEP = "summary";
 
 const INPUT = "input";
 const FINAL = "final";
@@ -100,7 +108,7 @@ function crewAgent(id: string, name: string): AgentSpec {
 
 /** Triages the verified Findings. Its prompt is `src/prompts/shift-lead.md`. */
 export const shiftLeadAgent = crewAgent("shift-lead", "Shift Lead");
-/** Writes the morning report (task 8). Its prompt is `src/prompts/reporter.md`. */
+/** Writes the summary on top of the morning report. Its prompt is `src/prompts/reporter.md`. */
 export const reporterAgent = crewAgent("reporter", "Reporter");
 /** The crew's agents that have a model. The Verifier and the Clerk are code and have none. */
 export const crewAgents: readonly AgentSpec[] = [shiftLeadAgent, reporterAgent];
@@ -297,6 +305,12 @@ export interface Crew {
    * fails: the result then has status `failed`.
    */
   runTick(tick: TickRef): Promise<TickResult>;
+  /**
+   * The Reporter: writes the report of `request` under `<dataDir>/reports` and posts it as a
+   * comment on the "Morning report" issue, or logs it in a dry run. Safe to run again after a
+   * crash. It does not reject for the model or for GitHub: see `ReportResult.outcome`.
+   */
+  runReport(request: ReportRequest, options?: ReportOptions): Promise<ReportResult>;
 }
 
 /** The crew with everything taken from the environment: tokens, the model, and real readers. */
@@ -535,8 +549,44 @@ export function buildCrew(options: CrewOptions): Crew {
   // provider from `modelFromEnv` tries once more, and after that the tick goes on untriaged.
   const runtime = new OmegaRuntime({ providers, tools: registry, modelRetry: false });
 
+  const reportWorkflow = defineWorkflow({
+    id: REPORT_WORKFLOW_ID,
+    name: "Night Shift morning report",
+    steps: [
+      inputStep(INPUT),
+      agentStep(REPORT_STEP, reporterAgent, { input: `{{${INPUT}.prompt}}`, config: { timeout: timeoutMs } }),
+      outputStep(FINAL),
+    ],
+    edges: [workflowEdge(INPUT, REPORT_STEP), workflowEdge(REPORT_STEP, FINAL)],
+  }).workflow;
+
+  /**
+   * The Reporter's model, asked once. Undefined for every way it can fail: the report then gets the
+   * summary that code writes. No checkpoint is kept: the report file is what a re-run goes by.
+   */
+  async function summarize(prompt: string): Promise<string | undefined> {
+    try {
+      const run = await new AgentWorkflowRunner({ runtime, agents: crewAgents, journal: false }).run(reportWorkflow, { input: { prompt } });
+      const answer = run.status === "succeeded" ? z.object({ content: z.string() }).safeParse(run.output) : undefined;
+      if (answer?.success === true) {
+        return answer.data.content;
+      }
+      log.warn("reporter.model_failed", { status: run.status, error: errorOf(run) });
+    } catch (error) {
+      log.warn("reporter.model_failed", { error });
+    }
+    return undefined;
+  }
+
   return {
     workflow,
+    runReport(request, reportOptions) {
+      return runReporter(
+        request,
+        { config, dataDir, log, history, clerkStore, github: options.github, summarize: options.model === undefined ? undefined : summarize },
+        reportOptions,
+      );
+    },
     async runTick(tick) {
       const { run, resumedFrom, quarantined } = await runCrashSafe({
         runId: tick.id,

@@ -6,7 +6,7 @@ import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
-import type { Finding, Severity } from "../findings.ts";
+import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
   GitHubError,
@@ -36,9 +36,15 @@ export const MAX_WRITES_PER_TICK = 20;
 export const CLOSE_AFTER_ABSENT_TICKS = 3;
 
 const SEVERITY_LABEL_PREFIX = "severity:";
+/** The label every issue of Night Shift carries, the Reporter's "Morning report" issue included. */
+export const NIGHT_SHIFT_LABEL_SPEC: LabelSpec = {
+  name: NIGHT_SHIFT_LABEL,
+  color: "1d76db",
+  description: "Filed by Night Shift: one issue per problem",
+};
 const LABELS = new Map<string, LabelSpec>(
   [
-    { name: NIGHT_SHIFT_LABEL, color: "1d76db", description: "Filed by Night Shift: one issue per problem" },
+    NIGHT_SHIFT_LABEL_SPEC,
     { name: `${SEVERITY_LABEL_PREFIX}critical`, color: "b60205", description: "Night Shift: something is down" },
     { name: `${SEVERITY_LABEL_PREFIX}warning`, color: "fbca04", description: "Night Shift: will become a problem" },
     { name: `${SEVERITY_LABEL_PREFIX}info`, color: "c5def5", description: "Night Shift: worth knowing" },
@@ -134,8 +140,22 @@ const stateSchema = z.object({
   version: z.literal(1),
   /** The tick the write count belongs to. */
   tick: z.object({ id: z.string(), writes: z.int().nonnegative() }),
-  /** The open issue of each fingerprint, as of the last tick. */
-  issues: z.record(z.string(), z.object({ number: z.int().positive(), url: z.string() })),
+  /**
+   * The open issue of each fingerprint, as of the last tick. The title, the severity and `since`
+   * (the earliest time the problem was seen) are for the Reporter, which reads this file and not
+   * GitHub. A state file from before they were kept has none, and neither has an issue whose
+   * hidden state line was edited away (no severity).
+   */
+  issues: z.record(
+    z.string(),
+    z.object({
+      number: z.int().positive(),
+      url: z.string(),
+      title: z.string().optional(),
+      severity: z.enum(SEVERITIES).optional(),
+      since: z.string().optional(),
+    }),
+  ),
   /** Ticks in a row a fingerprint with an open issue has been absent, and the last tick counted. */
   absent: z.record(z.string(), z.object({ ticks: z.int().nonnegative(), lastTick: z.string() })),
   /** The ledger: idempotency key of every write made, with the time of its tick. */
@@ -187,6 +207,11 @@ export function fileClerkStore(dataDir: string = defaultDataDir()): ClerkStore &
       renameSync(tmp, file);
     },
   };
+}
+
+/** An open issue as the state file keeps it. */
+function openIssue(issue: Pick<Issue, "number" | "url" | "title">, severity: Severity | undefined, since: string): ClerkState["issues"][string] {
+  return { number: issue.number, url: issue.url, title: issue.title, since, ...(severity === undefined ? {} : { severity }) };
 }
 
 function emptyState(tickId: string): ClerkState {
@@ -935,6 +960,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   ]);
   const plan: Work[] = [];
   const absent: ClerkState["absent"] = {};
+  const openIssues: ClerkState["issues"] = {};
   // A related problem is named by its issue number once it has one. An issue opened in this tick
   // has none yet when its neighbour is written: the next tick adds it with a silent rewrite.
   const relatedOf = (finding: Finding): RelatedIssue[] =>
@@ -975,6 +1001,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
           }
         : marker?.note;
       const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
+      openIssues[fingerprint] = openIssue(issue, finding.severity, since);
       const rendered = renderIssue(finding, { ...rendering, since, note, related: relatedOf(finding) });
       const labels = wantedLabels(issue.labels, finding.severity);
       const rewrite = marker?.hash !== rendered.marker.hash;
@@ -993,6 +1020,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
 
     // Absent. A re-run of the tick that already counted it does not count it twice.
+    openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt);
     const before = state.absent[fingerprint] ?? { ticks: 0, lastTick: "" };
     const unknown = marker !== undefined && blind.has(marker.scope);
     const counted =
@@ -1012,11 +1040,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
   }
   state.absent = absent;
-  state.issues = Object.fromEntries(
-    [...tracked].flatMap(([fingerprint, [first]]) =>
-      first === undefined ? [] : [[fingerprint, { number: first.issue.number, url: first.issue.url }]],
-    ),
-  );
+  state.issues = openIssues;
   store.save(state);
 
   // --- write ---
@@ -1068,7 +1092,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
       spend();
       const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });
       const ref = { fingerprint, number: issue.number, url: issue.url };
-      state.issues[fingerprint] = { number: issue.number, url: issue.url };
+      state.issues[fingerprint] = openIssue(issue, work.finding.severity, work.finding.firstSeen);
       record(key);
       tally.created.push(ref);
       log.info("clerk.issue_created", { ...base, ...ref, key, severity: work.finding.severity, title: rendered.title });
@@ -1147,7 +1171,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   store.save(state);
 
   const open = Object.entries(state.issues)
-    .map(([fingerprint, issue]) => ({ fingerprint, ...issue }))
+    .map(([fingerprint, issue]) => ({ fingerprint, number: issue.number, url: issue.url }))
     .sort((a, b) => a.number - b.number);
   const result = resultOf(tick.id, "live", true, tally, state.tick.writes, open);
   log.info("clerk.finished", { ...base, ...result });

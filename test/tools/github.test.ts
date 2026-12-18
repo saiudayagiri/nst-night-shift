@@ -62,7 +62,7 @@ afterEach(() => {
   expect(api.unexpected).toEqual([]);
 });
 
-describe("githubIssues: the five calls", () => {
+describe("githubIssues: the six calls", () => {
   it("lists the open issues with a label, as plain objects", async () => {
     api.seed({ title: "Node not Ready", body: "text", labels: ["night-shift", "severity:critical"], comments: ["a", "b"] });
     api.seed({ title: "Closed long ago", labels: ["night-shift"], state: "closed" });
@@ -167,11 +167,35 @@ describe("githubIssues: the five calls", () => {
     expect(api.issues[0]?.comments).toEqual(["Still down."]);
   });
 
+  it("lists the comments of an issue since a time, with their text", async () => {
+    api.seed({ title: "Morning report", labels: ["night-shift"], comments: ["first", "second"] });
+
+    const comments = await client().listComments(1, { since: new Date(START) });
+
+    expect(comments).toEqual([
+      { id: 1001, url: `https://github.com/${REPO}/issues/1#issuecomment-1001`, body: "first" },
+      { id: 1002, url: `https://github.com/${REPO}/issues/1#issuecomment-1002`, body: "second" },
+    ]);
+    expect(api.requests).toMatchObject([
+      { method: "GET", path: `/repos/${REPO}/issues/1/comments`, query: { since: "2026-12-19T20:00:00.000Z", per_page: "100", page: "1" } },
+    ]);
+  });
+
+  it("reads every page of an issue's comments, and fails on more pages than the limit", async () => {
+    api.seed({ title: "Morning report", labels: ["night-shift"], comments: Array.from({ length: 205 }, (_, index) => `comment ${String(index + 1)}`) });
+
+    expect(await client().listComments(1, { since: new Date(START) })).toHaveLength(205);
+    expect(api.requests.map((request) => request.query.page)).toEqual(["1", "2", "3"]);
+
+    expect((await failure(client({ maxPages: 2 }).listComments(1, { since: new Date(START) }))).reason).toBe("more than 200 comments");
+  });
+
   it.each([0, -1, 1.5, Number.NaN])("refuses issue number %s without sending anything", async (number) => {
     const github = client();
 
     expect((await failure(github.updateIssue(number, { body: "x" }))).reason).toBe("invalid issue number");
     expect((await failure(github.createComment(number, "x"))).reason).toBe("invalid issue number");
+    expect((await failure(github.listComments(number, { since: new Date(START) }))).reason).toBe("invalid issue number");
     expect(api.requests).toEqual([]);
   });
 
@@ -496,11 +520,12 @@ describe("endpoint guard on src/tools/github.ts", () => {
   const sendCall = /\bsend\(\s*"(\w+)"/g;
   const pathLiteral = /["'`](\/\w[^"'`\s]*)["'`]/g;
 
-  it("has exactly the six routes: list, create and update issues, comment, and read and create a label", () => {
+  it("has exactly the seven routes: list, create and update issues, read and add comments, and read and create a label", () => {
     expect(GITHUB_ROUTES).toEqual({
       listIssues: { method: "GET", path: "/repos/{owner}/{repo}/issues", write: false },
       createIssue: { method: "POST", path: "/repos/{owner}/{repo}/issues", write: true },
       updateIssue: { method: "PATCH", path: "/repos/{owner}/{repo}/issues/{number}", write: true },
+      listComments: { method: "GET", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: false },
       createComment: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: true },
       getLabel: { method: "GET", path: "/repos/{owner}/{repo}/labels/{name}", write: false },
       createLabel: { method: "POST", path: "/repos/{owner}/{repo}/labels", write: true },
@@ -546,6 +571,7 @@ describe("endpoint guard on src/tools/github.ts", () => {
     await github.createIssue({ title: "New", body: "text", labels: ["night-shift"] });
     await github.updateIssue(1, { body: "new", state: "closed", labels: ["night-shift"] });
     await github.createComment(1, "note");
+    await github.listComments(1, { since: new Date(START) });
     await github.ensureLabel({ name: "night-shift", color: "1d76db", description: "there" });
     await github.ensureLabel({ name: "severity:warning", color: "fbca04", description: "missing" });
 

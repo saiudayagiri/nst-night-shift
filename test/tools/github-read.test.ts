@@ -428,7 +428,8 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
   });
 
   it("gives the issue client no new route", () => {
-    expect(Object.keys(GITHUB_ROUTES)).toEqual(["listIssues", "createIssue", "updateIssue", "createComment", "getLabel", "createLabel"]);
+    // Seven since task 8: the Reporter reads the comments of its own issue. None is a route into the tracker repo.
+    expect(Object.keys(GITHUB_ROUTES)).toEqual(["listIssues", "createIssue", "updateIssue", "listComments", "createComment", "getLabel", "createLabel"]);
     const readPaths = new Set<string>(Object.values(GITHUB_READ_ROUTES).map((route) => route.path));
     expect(Object.values(GITHUB_ROUTES).filter((route) => readPaths.has(route.path))).toEqual([]);
   });

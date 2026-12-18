@@ -7,8 +7,8 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Tasks 1 to 7 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner, the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper, the Data Checker, and the crew that runs them as one tick every 30 minutes.
-The morning report and the deployment come next.
+Tasks 1 to 8 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner, the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper, the Data Checker, the crew that runs them as one tick every 30 minutes, and the morning report.
+The deployment comes next.
 
 ## Run
 
@@ -18,15 +18,18 @@ DATA_DIR=/tmp/night-shift node src/main.ts --once --dry-run --config config/exam
 
 # The loop: a tick now, then one at every slot start, until it is stopped.
 node src/main.ts --config config/night-shift.yaml
+
+# A report for the last 12 hours, printed. No tick, no file, nothing posted: safe next to a running loop.
+node src/main.ts --report-now --dry-run --config config/night-shift.yaml
 ```
 
 | Variable | What for |
 |---|---|
-| `DATA_DIR` | run logs, checkpoints, history, the lock. Default `./data` |
+| `DATA_DIR` | run logs, checkpoints, history, the morning reports, the lock. Default `./data` |
 | `NIGHT_SHIFT_CONFIG` | the config file when `--config` is not given. Default `config/night-shift.yaml` |
-| `MODEL_BASE_URL`, `MODEL_NAME` | the triage model, any Chat Completions server (Ollama: `http://ollama.team-memory:11434/v1`, `qwen2.5:7b`). Without them there is no triage |
+| `MODEL_BASE_URL`, `MODEL_NAME` | the model for triage and for the report's summary, any Chat Completions server (Ollama: `http://ollama.team-memory:11434/v1`, `qwen2.5:7b`). Without them there is no triage and code writes the summary |
 | `MODEL_API_KEY`, `MODEL_TIMEOUT_SECONDS` | optional: a bearer token, and how long one answer may take (120) |
-| `GITHUB_TOKEN` | the issues repo. Without it, or with `--dry-run` or `DRY_RUN=1`, the Clerk writes nothing |
+| `GITHUB_TOKEN` | the issues repo. Without it, or with `--dry-run` or `DRY_RUN=1`, the Clerk writes nothing and the report is logged, not posted |
 | `GITHUB_READ_TOKEN` | the tracker repo, read only. Falls back to `GITHUB_TOKEN` |
 
 ## One tick (the crew)
@@ -45,6 +48,18 @@ shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] 
 - A scope that could not be read in full is passed to the Clerk as unchecked, so its open issues are not closed.
 
 [src/main.ts](src/main.ts) is the loop. It holds a file lock in `$DATA_DIR`, keeps the id and time of the tick in flight in `$DATA_DIR/ticks/current.json`, and continues that tick from its checkpoint when the process starts again. The schedule (`tickMinutes`, `timeZone`, `quietHours`) is in the config; the morning report is due at the first tick at or after `quietHours.end` (07:00 IST).
+
+## Morning report (the Reporter)
+
+After the first tick at or after 07:00 IST, [src/agents/reporter.ts](src/agents/reporter.ts) writes `$DATA_DIR/reports/YYYY-MM-DD.md` and posts the same text as a comment on the "Morning report" issue in `issuesRepo`. It covers the time since the previous report (the last 12 hours the first time). An example is the test snapshot, [test/__snapshots__/morning-report.md](test/__snapshots__/morning-report.md).
+
+- **Order:** two or three sentences, then *Needs a human* (open critical and warning issues, each with its link and since when), *Fixed itself overnight* (issues opened and closed again in the window), one table of quiet stats (uptime and p95 latency per site, ticks read OK per cluster, cache age per tracker period), *How the night ran* (ticks done, resumes after a crash, Verifier drops, model triage on or off), and one last line.
+- **Code computes every number**, from the run log, the history and the Clerk's state. The model ([src/prompts/reporter.md](src/prompts/reporter.md)) writes only the sentences on top. Its text is used only when it is one short plain paragraph and every number in it is one of the facts it was shown. With no model, or an answer that fails that check, code writes the sentences.
+- **The issue** is found by a hidden `<!-- night-shift:morning-report -->` line and created once when it is missing. **Pin it by hand:** pinning is not available over the REST API, and the issue's text says so.
+- **One comment per date.** Each report ends with `<!-- night-shift:report YYYY-MM-DD -->`. A run after a crash posts the file that is already on disk, and posts nothing when a comment with that line is there. A report that could not be posted stays due and is tried again after every tick.
+- **The agents never push to git.** The Reporter writes the markdown file under `$DATA_DIR` and the comment, nothing else. Copy `reports/` out of the pod by hand to keep it in the repo.
+- **Dry run:** the file is written and the full text goes to the run log as `reporter.dry_run`. Nothing is sent to GitHub.
+- **No personal data:** the report shows issue titles, hosts, cluster and period names, counts and times. It never shows a finding's detail, where a pull request's title and its author's login are, and e-mail addresses are removed from what it does show.
 
 ## Development
 
@@ -99,7 +114,7 @@ Secrets never go in the config or the repo: kubeconfigs are mounted from Kuberne
 
 The token comes from `GITHUB_TOKEN` (fine-grained, that one repo, issues read and write). Without it the Clerk does a dry run: it logs the issues it would open and sends nothing.
 
-[src/tools/github.ts](src/tools/github.ts) can list, create and update issues, add a comment and make sure a label exists, and nothing else; a test fails if another endpoint is added. A tick that runs twice writes nothing the second time, and no tick makes more than 20 writes.
+[src/tools/github.ts](src/tools/github.ts) can list, create and update issues, read and add comments and make sure a label exists, and nothing else; a test fails if another endpoint is added. A tick that runs twice writes nothing the second time, and no tick makes more than 20 writes.
 
 ## Repo and tracker checks
 

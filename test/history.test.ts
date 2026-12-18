@@ -75,6 +75,23 @@ describe("fileHistory", () => {
     expect(history.trackerBefore(at(60)).map((measurement) => measurement.count)).toEqual([3024, 412, 3010]);
   });
 
+  it("gives back the measurements of the ticks after one time up to and with another, for the Reporter", () => {
+    history.saveSites(at(0), [site(0, 180)]);
+    history.saveSites(at(30), [site(30, 210), site(30, 95, "https://cluster.nstsdc.org")]);
+    history.saveSites(at(60), [site(60, 4000)]);
+    history.saveSites(at(90), [site(90, 200)]);
+    history.saveTracker(at(0), [period(0, 3024)]);
+    history.saveTracker(at(30), [period(30, 3010), period(30, 412, "week")]);
+    history.saveTracker(at(60), [period(60, 3011)]);
+
+    expect(history.sitesBetween(at(0), at(60))).toEqual([site(30, 210), site(30, 95, "https://cluster.nstsdc.org"), site(60, 4000)]);
+    expect(history.trackerBetween(at(0), at(30))).toEqual([period(30, 3010), period(30, 412, "week")]);
+    expect(history.sitesBetween(at(90), at(120))).toEqual([]);
+    // Over midnight, into the next day's file.
+    history.saveSites(at(13 * 60), [site(13 * 60, 220)]);
+    expect(history.sitesBetween(at(60), at(13 * 60))).toEqual([site(90, 200), site(13 * 60, 220)]);
+  });
+
   it("writes one line per tick into the day file of the tick's UTC day", () => {
     history.saveSites(new Date("2026-12-18T23:30:00.000Z"), [site(690, 200)]);
     history.saveSites(new Date("2026-12-19T00:00:00.000Z"), [site(720, 200)]);

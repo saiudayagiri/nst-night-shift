@@ -69,6 +69,9 @@ export interface History {
   /** Every site measurement of the last 7 days from before `now`: this tick's own are left out. */
   sitesBefore(now: Date): SiteMeasurement[];
   trackerBefore(now: Date): TrackerMeasurement[];
+  /** The site measurements of the ticks after `from` up to and with `to`, oldest first. For the Reporter. */
+  sitesBetween(from: Date, to: Date): SiteMeasurement[];
+  trackerBetween(from: Date, to: Date): TrackerMeasurement[];
   /**
    * The cluster's restart counts from about an hour before `now`: the snapshot nearest to that
    * mark among those 50 to 90 minutes old. Undefined when there is none, and then the restart rule
@@ -181,6 +184,13 @@ export function fileHistory(options: HistoryOptions = {}): History {
     },
     trackerBefore(now) {
       return read("tracker", ...window(now), (line) => line.timestamp).flatMap((line) => line.measurements);
+    },
+    // `read` takes `from <= time < before`: one millisecond on each end makes it `from < time <= to`.
+    sitesBetween(from, to) {
+      return read("sites", from.getTime() + 1, to.getTime() + 1, (line) => line.timestamp).flatMap((line) => line.measurements);
+    },
+    trackerBetween(from, to) {
+      return read("tracker", from.getTime() + 1, to.getTime() + 1, (line) => line.timestamp).flatMap((line) => line.measurements);
     },
     restartsAnHourAgo(now, cluster) {
       const mark = now.getTime() - HOUR_MS;

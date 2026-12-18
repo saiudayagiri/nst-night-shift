@@ -1,8 +1,8 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRunLog } from "../src/log.ts";
+import { createRunLog, readRunLog } from "../src/log.ts";
 
 function readLines(file: string): unknown[] {
   return readFileSync(file, "utf8")
@@ -129,5 +129,51 @@ describe("createRunLog", () => {
     vi.stubEnv("DATA_DIR", "");
 
     expect(createRunLog().dir).toBe(join("data", "runlog"));
+  });
+});
+
+describe("readRunLog", () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "night-shift-log-"));
+  });
+
+  afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  function logAt(iso: string, event: string): void {
+    createRunLog({ dataDir, now: () => new Date(iso) }).info(event, { n: 1 });
+  }
+
+  it("is empty before anything was logged", () => {
+    expect(readRunLog(dataDir, new Date("2026-12-22T00:00:00.000Z"), new Date("2026-12-23T00:00:00.000Z"))).toEqual([]);
+  });
+
+  it("gives back the lines of the days around a stretch of time, oldest first, and no other day's", () => {
+    logAt("2026-12-19T23:59:00.000Z", "too.early");
+    logAt("2026-12-20T08:00:00.000Z", "day.before");
+    logAt("2026-12-21T22:00:00.000Z", "first.day");
+    logAt("2026-12-22T01:30:00.000Z", "second.day");
+    logAt("2026-12-23T12:00:00.000Z", "day.after");
+    logAt("2026-12-24T00:00:00.000Z", "too.late");
+
+    const lines = readRunLog(dataDir, new Date("2026-12-21T16:30:00.000Z"), new Date("2026-12-22T01:30:00.000Z"));
+
+    expect(lines.map((line) => line.event)).toEqual(["day.before", "first.day", "second.day", "day.after"]);
+    expect(lines[1]).toEqual({ n: 1, ts: "2026-12-21T22:00:00.000Z", level: "info", event: "first.day" });
+  });
+
+  it("leaves out a line cut short by a kill, a line that is no event, and files that are not day files", () => {
+    logAt("2026-12-22T01:00:00.000Z", "whole");
+    const dir = join(dataDir, "runlog");
+    appendFileSync(join(dir, "2026-12-22.jsonl"), '[1,2]\n"text"\n{"ts":"x"}\n\n{"event":"tick.fin');
+    writeFileSync(join(dir, "notes.txt"), '{"event":"not.a.day.file"}\n');
+    mkdirSync(join(dir, "2026-12-21.jsonl"));
+
+    const lines = readRunLog(dataDir, new Date("2026-12-22T00:00:00.000Z"), new Date("2026-12-22T02:00:00.000Z"));
+
+    expect(lines.map((line) => line.event)).toEqual(["whole"]);
   });
 });

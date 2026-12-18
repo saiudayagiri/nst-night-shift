@@ -74,7 +74,10 @@ describe("acquireLock", () => {
   it("waits for a holder that lets go in time", async () => {
     const first = await acquire({ pid: 4242, host: "pod-a" });
 
-    const second = acquire({ pid: 5151, host: "pod-b", waitMs: 5000 });
+    // The waiter's clock stands still, so its deadline cannot pass however long a slow machine takes
+    // to get to the release below.
+    const started = Date.now();
+    const second = acquire({ pid: 5151, host: "pod-b", waitMs: 5000, now: () => started });
     await sleep(30);
     first.release();
 

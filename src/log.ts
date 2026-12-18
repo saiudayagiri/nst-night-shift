@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type LogLevel = "info" | "warn" | "error";
@@ -25,6 +25,63 @@ export interface RunLog {
 export function defaultDataDir(): string {
   const fromEnv = process.env.DATA_DIR;
   return fromEnv === undefined || fromEnv === "" ? "data" : fromEnv;
+}
+
+/** One line of the run log, read back. */
+export interface RunLogLine {
+  readonly ts: string;
+  readonly level: string;
+  readonly event: string;
+  readonly [field: string]: unknown;
+}
+
+const DAY_MS = 86_400_000;
+const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+/**
+ * The lines of the run log that were written around a stretch of time, oldest first: every line of
+ * the day files from the day before `from` to the day after `to`. The caller picks its lines by
+ * what they say (a tick's `now`), not by `ts`: a tick that is continued after a crash logs later
+ * than its time. A line that is not a JSON object with an event, such as one cut short by a kill,
+ * is left out.
+ */
+export function readRunLog(dataDir: string, from: Date, to: Date): RunLogLine[] {
+  const dir = join(dataDir, "runlog");
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const first = new Date(from.getTime() - DAY_MS).toISOString().slice(0, 10);
+  const last = new Date(to.getTime() + DAY_MS).toISOString().slice(0, 10);
+  const lines: RunLogLine[] = [];
+  for (const name of names.sort()) {
+    const day = DAY_FILE.exec(name)?.[1];
+    if (day === undefined || day < first || day > last) {
+      continue;
+    }
+    let text: string;
+    try {
+      text = readFileSync(join(dir, name), "utf8");
+    } catch {
+      continue;
+    }
+    for (const raw of text.split("\n")) {
+      if (raw === "") {
+        continue;
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === "object" && parsed !== null && typeof (parsed as RunLogLine).event === "string") {
+          lines.push(parsed as RunLogLine);
+        }
+      } catch {
+        // A line cut short by a kill.
+      }
+    }
+  }
+  return lines;
 }
 
 /** JSON.stringify drops an Error's fields and throws on a bigint, so spell both out. */

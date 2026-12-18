@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ModelRequest } from "@future-agi/omega-core";
 import { functionModel } from "@future-agi/omega-core/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { reportNow, type ReportRequest } from "../src/agents/reporter.ts";
 import { buildCrew, crewAgents, crewFromEnv, MODEL_ID, modelFromEnv, modelTimeoutMs, STEPS, type Crew, type TickResult } from "../src/crew.ts";
 import type { Finding } from "../src/findings.ts";
 import { newTick, type TickRef } from "../src/ticks.ts";
@@ -699,5 +700,94 @@ describe("the crew's parts", () => {
 
     expect(built.workflow.id).toBe("night-shift-tick");
     expect(world.config.issuesRepo).toBe(ISSUES_REPO);
+  });
+});
+
+describe("the Reporter, run by the crew", () => {
+  /** The last 12 hours up to tick `n`. */
+  function upTo(n: number): ReportRequest {
+    return reportNow(new Date(T0 + n * TICK_MS), world.config.schedule.timeZone);
+  }
+
+  /** A crew whose Shift Lead keeps every finding and whose Reporter answers with `report`. */
+  function reporting(report: (prompt: string) => string | Error): Crew {
+    return buildCrew({
+      ...world.options(),
+      dataDir,
+      model: functionModel({
+        id: MODEL_ID,
+        respond: (request) => {
+          asked.push(request);
+          const content = request.messages.at(-1)?.content;
+          return request.agent.id === "reporter" ? report(typeof content === "string" ? content : "") : keep(shownTo(request));
+        },
+      }),
+    });
+  }
+
+  it("asks the Reporter's model once, outside the tick, and puts its sentences on top of the report", async () => {
+    const night = reporting((prompt) => {
+      const brief = JSON.parse(prompt) as { needsHuman: { count: number }; run: { ticks: number } };
+      return `${String(brief.needsHuman.count)} problems need a human. Both of the ${String(brief.run.ticks)} ticks ran.`;
+    });
+    succeeded(await night.runTick(tick(0)));
+    succeeded(await night.runTick(tick(1)));
+
+    const result = await night.runReport(upTo(1));
+
+    expect(result).toMatchObject({ date: "2026-12-18", summary: "model", outcome: "posted" });
+    expect(result.text.split("\n")[4]).toBe("5 problems need a human. Both of the 2 ticks ran.");
+    expect(asked.map((request) => request.agent.id)).toEqual(["shift-lead", "shift-lead", "reporter"]);
+    expect(asked.at(-1)?.agent.instructions).toBe(readFileSync(new URL("../src/prompts/reporter.md", import.meta.url), "utf8").trim());
+    expect(readFileSync(join(dataDir, "reports", "2026-12-18.md"), "utf8")).toBe(result.text);
+    expect(world.github.issues.find((issue) => issue.title === "Morning report")?.comments).toEqual([result.text]);
+    // The report is not a step of the tick: the tick's workflow is as it was.
+    expect(night.workflow.nodes.map((node) => node.id)).not.toContain("summary");
+  });
+
+  it("writes the summary by code when the model mentions a number that is not in the facts", async () => {
+    const night = reporting(() => "7 problems need a human and uptime was 99.99%.");
+    succeeded(await night.runTick(tick(0)));
+
+    const result = await night.runReport(upTo(0));
+
+    expect(result).toMatchObject({ summary: "plain", summaryReason: "the answer mentions a number that is not in the facts: 7, 99.99", outcome: "posted" });
+    expect(result.text.split("\n")[4]).toBe("5 open problems need a human: 1 critical and 4 warnings. The only tick ran to the end, and every site answered every probe.");
+    expect(logged("reporter.summary_rejected")).toHaveLength(1);
+  });
+
+  it("writes the summary by code when the model cannot be reached, and says so in the log", async () => {
+    const night = reporting(() => new Error("connect ECONNREFUSED"));
+    succeeded(await night.runTick(tick(0)));
+
+    const result = await night.runReport(upTo(0));
+
+    expect(result).toMatchObject({ summary: "plain", summaryReason: "the model gave no answer (unreachable, timed out or failed)", outcome: "posted" });
+    expect(logged("reporter.model_failed")).toMatchObject([{ level: "warn", status: "failed" }]);
+    expect(logged("reporter.summary_unavailable")).toHaveLength(1);
+  });
+
+  it("writes the summary by code when there is no model, and asks nobody", async () => {
+    const night = crew(null);
+    succeeded(await night.runTick(tick(0)));
+
+    const result = await night.runReport(upTo(0));
+
+    expect(result).toMatchObject({ summary: "plain", summaryReason: "no model configured", outcome: "posted" });
+    expect(result.text).toContain("- Model triage: off (no model configured)");
+    expect(asked).toEqual([]);
+  });
+
+  it("logs the full report and posts nothing when the crew runs dry", async () => {
+    const dry = buildCrew({ ...world.options(), github: undefined, dataDir });
+    succeeded(await dry.runTick(tick(0)));
+
+    const result = await dry.runReport(upTo(0));
+
+    expect(result.outcome).toBe("dry-run");
+    expect(logged("reporter.dry_run")).toMatchObject([{ repo: ISSUES_REPO, body: result.text }]);
+    expect(result.text).toContain("- **critical** `Node not Ready: node/pune-w-2 (pune)`, since 18 Dec, 17:30 IST");
+    expect(result.text).toContain("- Dry run: nothing was written to GitHub");
+    expect(world.github.requests).toEqual([]);
   });
 });
