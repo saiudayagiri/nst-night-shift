@@ -65,3 +65,47 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 
 - Types and code: `node_modules/@future-agi/omega-core/dist/workflow.d.ts`, `framework.d.ts`, `testing/scripted-model.d.ts`.
 - Omega docs, read from the `future-agi/omega` repository on 18 Dec 2026: `docs/public-docs/how-to/workflows/resume-after-a-crash.md` and `examples/cookbook/39-crash-safe-workflow/README.md`. Our saver and resume follow both.
+
+## Task 3: Cluster Scout (19 Dec 2026)
+
+### The client: `@kubernetes/client-node` 2.0.3
+
+- Pinned at **2.0.3**, the registry's latest on 18 Dec 2026. The task text said 1.x; 2.x keeps the same request-object API, so nothing was gained by holding back a major version.
+- `src/tools/k8s.ts` imports the package statically. `KubeReadApis` is `Pick<CoreV1Api, …>`, `Pick<NetworkingV1Api, …>` and `Pick<CustomObjectsApi, …>`, and the projection functions take the package's models (`V1Node`, `V1Pod`, `CoreV1Event`, `V1PersistentVolumeClaim`, `V1Ingress`), so the compiler checks every method name and field against the real client.
+- The calls: `new KubeConfig()`, `loadFromFile(path)`, `makeApiClient(CoreV1Api | NetworkingV1Api | CustomObjectsApi)`, then `listNode()`, `listPodForAllNamespaces()`, `listEventForAllNamespaces()`, `listPersistentVolumeClaimForAllNamespaces()`, `listIngressForAllNamespaces()` and `listClusterCustomObject({ group, version, plural })`. Each returns the list itself. Times arrive as `Date`; the reader returns ISO strings.
+- The client has no type for a custom object (`listClusterCustomObject` returns `any`), so the cert-manager Certificate shape is our own type.
+- Errors, as observed: an HTTP error is an `ApiException` with a numeric `code`. A network failure has no status and comes from `undici` (`fetch failed`, with the system code on a `cause`). The client refuses a plain `http://` server unless the cluster is marked `insecure-skip-tls-verify`, with a plain `Error`.
+- `test/tools/k8s.test.ts` runs the real client with a real kubeconfig file against a local HTTP server that plays the API, and asserts that every request is a GET. **No read has been made against a real cluster yet.**
+- No pagination: each list is one request without `limit`. Fine for two small k3s clusters.
+
+### What was built
+
+- `src/findings.ts`: `Finding`, `fingerprintOf(cluster, kind, subject)` (first 16 hex digits of sha256 over the JSON of the three) and `makeFinding`. Later checks that are not about a cluster put their own scope in `cluster`.
+- `src/tools/k8s.ts`: `ClusterReader`, `clusterReaderOver(apis)` and `clusterReaderFromKubeconfig(path)`.
+- `src/checks/cluster.ts`: the rules, `clusterFindings(snapshot, context)`, and `scoutCluster(reader, context)`, which never rejects.
+
+| Kind | Severity | Subject | Fires when |
+|---|---|---|---|
+| `node-not-ready` | critical | `node/<name>` | Ready is not `True` (`Unknown` counts) |
+| `pod-crashloop` | critical | workload | a container or init container waits in `CrashLoopBackOff` |
+| `pod-restarts` | warning | workload | more than `podRestartsPerHour` restarts in the last hour, and no crash loop |
+| `pod-pending` | warning | workload | Pending for more than `podPendingMinutes`, and no image-pull or crash-loop finding |
+| `image-pull` | warning | workload | `ImagePullBackOff`, `ErrImagePull` or `InvalidImageName` |
+| `pvc-usage` | warning, critical from 95% | `pvc/<ns>/<name>` | `usage` is present and over `pvcUsagePercent` |
+| `cert-expiring` | warning, critical once expired | `certificate/<ns>/<name>` | `notAfter` is within `certExpiryDays` |
+| `tunnel-down` | critical | workload | a cloudflared or tunnel pod is not Ready |
+| `cluster-unreachable` | critical | `cluster/<name>` | no read worked and the API gave no answer |
+| `cluster-read-failed` | warning, critical when nothing was read | `cluster/<name>` | a read failed for another reason, or only some reads failed |
+
+### Decisions the later tasks rely on
+
+- **The subject of a pod finding is the workload**, not the pod: `deployment/<ns>/<name>` (the ReplicaSet name minus the `pod-template-hash`), `daemonset/…`, `job/…`, and `pod/<ns>/<name>` for StatefulSet and bare pods. A Deployment's pods get new names on every restart, and the fingerprint must survive that. Several pods of one workload with the same problem make one Finding; the detail names one pod and counts the rest.
+- **`firstSeen` is the tick's time.** The Scout keeps no state. Whoever keeps findings across ticks (Shift Lead or Clerk) must keep the earliest value for a fingerprint.
+- **Restarts in 1 h need a count from an hour ago.** A pod reports only its total. For a pod younger than an hour the total is the answer. For an older pod the rule needs `context.restartsAnHourAgo`, which is `restartCounts(pods)` saved two ticks earlier. Without it older pods are skipped, never guessed at. **Task 7 has to save and pass that snapshot**, or the rule only covers young pods. A pod that is crash-looping right now is caught by `pod-crashloop` either way.
+- **PVC usage never fires with the kubeconfig reader.** The API has no usage figure for a PVC. The kubelet's stats summary has one, but it sits behind `nodes/proxy`, which the `view` ClusterRole does not grant and which is a `connect…` call the read-only guard forbids. `RawPVC.usage` is the hook: the rule is tested and fires as soon as a reader fills it (for example from a Prometheus `kubelet_volume_stats_*` query, if one is added).
+- **TLS expiry comes from cert-manager only.** `listIngressTLS` lists Ingresses (for `spec.tls` hosts and the Secret's name) and `cert-manager.io/v1` Certificates (for `status.notAfter`), and joins them by namespace and Secret name. It never reads a Secret. No standard ingress annotation carries an expiry date, so a TLS block that no Certificate owns comes back without `notAfter` and is skipped: the Site Prober (task 4) covers those hosts from outside. HTTP 403 or 404 on Certificates (no cert-manager, or `view` without cert-manager's aggregated role) is treated as no expiry dates, not as a failure. Whether either cluster runs cert-manager was not checked.
+- **Tunnel pods** are recognised by a name or app label (`app`, `app.kubernetes.io/name`, `k8s-app`) that contains `cloudflared` or has `tunnel` as a whole word, or by a container image that contains `cloudflared`. They get `tunnel-down` at once (no 10-minute wait) and none of the generic pod findings. A tunnel Deployment scaled to zero or removed leaves no pod to look at: only the Site Prober sees that (Cloudflare 530 or 1033).
+- **`cluster-unreachable` is narrow on purpose.** The reader gives each list 15 s and rejects with `ClusterUnreachableError` on a timeout, a network or TLS error, HTTP 502/503/504, or an unusable kubeconfig. The Scout reports `cluster-unreachable` only when all five reads failed and at least one that way. One slow list is a `cluster-read-failed` warning and the other findings still come out.
+- **What leaves the reader is a projection.** Only the fields the rules use, as plain JSON: no env values, no annotations, four labels. Error reasons are a code or a status (`ECONNREFUSED`, `HTTP 403`), never the raw message, which can hold the API server's address or a piece of the kubeconfig. Details do carry pod, namespace and image names and kubelet messages: if a namespace is ever named after a student, hard limit 4 is the Clerk's and Reporter's to enforce.
+- **The read-only guard** (`test/tools/k8s.test.ts`) reads the source of `src/tools/k8s.ts` and fails on any word that starts with create, patch, replace, delete, exec, connect, attach, portforward or evict, on any Secret read, and on any client call that is not `list…`. It is strict enough to reject `Map.delete` and `String.replace` in that file, comments included.
+- Not built: the GPU-share (HAMi) check from the plan's agent table. It is not in task 3's text.

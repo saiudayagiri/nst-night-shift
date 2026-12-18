@@ -1,0 +1,39 @@
+[
+  {
+    "involvedObject": { "kind": "Pod", "namespace": "gpu-jobs", "name": "notebook-0" },
+    "type": "Warning",
+    "reason": "FailedScheduling",
+    "message": "an older warning that no longer applies",
+    "count": 1,
+    "lastTimestamp": "2026-12-19T19:40:05Z"
+  },
+  {
+    "involvedObject": { "kind": "Pod", "namespace": "gpu-jobs", "name": "notebook-0" },
+    "type": "Warning",
+    "reason": "FailedMount",
+    "message": "MountVolume.SetUp failed for volume \"data\" :\n  persistentvolumeclaim \"notebook-data\" not found",
+    "count": 14,
+    "lastTimestamp": "2026-12-19T19:58:00Z"
+  },
+  {
+    "involvedObject": { "kind": "Pod", "namespace": "gpu-jobs", "name": "notebook-0" },
+    "type": "Normal",
+    "reason": "Scheduled",
+    "message": "Successfully assigned gpu-jobs/notebook-0 to rishihood-gpu-1",
+    "lastTimestamp": "2026-12-19T19:59:00Z"
+  },
+  {
+    "involvedObject": { "kind": "Pod", "namespace": "other", "name": "notebook-0" },
+    "type": "Warning",
+    "reason": "BackOff",
+    "message": "a pod with the same name in another namespace",
+    "lastTimestamp": "2026-12-19T19:59:30Z"
+  },
+  {
+    "involvedObject": { "kind": "Node", "name": "notebook-0" },
+    "type": "Warning",
+    "reason": "NodeNotReady",
+    "message": "not about a pod",
+    "lastTimestamp": "2026-12-19T19:59:40Z"
+  }
+]

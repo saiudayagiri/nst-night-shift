@@ -1,0 +1,72 @@
+[
+  {
+    "metadata": {
+      "name": "trainer-0",
+      "namespace": "gpu-jobs",
+      "creationTimestamp": "2026-12-19T19:35:00Z",
+      "ownerReferences": [{ "kind": "StatefulSet", "name": "trainer" }]
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [
+        {
+          "type": "PodScheduled",
+          "status": "False",
+          "reason": "Unschedulable",
+          "message": "0/3 nodes are available: 3 Insufficient nvidia.com/gpu."
+        }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "just-started",
+      "namespace": "gpu-jobs",
+      "creationTimestamp": "2026-12-19T19:55:00Z"
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }]
+    }
+  },
+  {
+    "metadata": {
+      "name": "notebook-0",
+      "namespace": "gpu-jobs",
+      "creationTimestamp": "2026-12-19T19:40:00Z"
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [{ "type": "PodScheduled", "status": "True" }],
+      "containerStatuses": [
+        { "name": "notebook", "ready": false, "restartCount": 0, "state": { "waiting": { "reason": "ContainerCreating" } } }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "silent",
+      "namespace": "gpu-jobs",
+      "creationTimestamp": "2026-12-19T19:45:00Z"
+    },
+    "status": { "phase": "Pending" }
+  },
+  {
+    "metadata": {
+      "name": "creating",
+      "namespace": "gpu-jobs",
+      "creationTimestamp": "2026-12-19T19:45:00Z"
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [{ "type": "PodScheduled", "status": "True" }],
+      "containerStatuses": [
+        { "name": "main", "ready": false, "restartCount": 0, "state": { "waiting": { "reason": "ContainerCreating" } } }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "no-age", "namespace": "gpu-jobs" },
+    "status": { "phase": "Pending" }
+  }
+]

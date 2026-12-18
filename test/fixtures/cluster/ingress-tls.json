@@ -1,0 +1,53 @@
+[
+  {
+    "namespace": "tracker",
+    "certificate": "os-nstsdc-org",
+    "secretName": "os-nstsdc-org-tls",
+    "hosts": ["os.nstsdc.org"],
+    "ingresses": ["tracker"],
+    "notAfter": "2026-12-28T20:00:00Z"
+  },
+  {
+    "namespace": "cluster-ui",
+    "certificate": "cluster-nstsdc-org",
+    "secretName": "cluster-nstsdc-org-tls",
+    "hosts": ["cluster.nstsdc.org"],
+    "ingresses": [],
+    "notAfter": "2026-12-17T08:00:00Z"
+  },
+  {
+    "namespace": "team-memory",
+    "certificate": "memory-airis",
+    "secretName": "memory-airis-tls",
+    "hosts": ["memory.airis.org.in"],
+    "ingresses": ["memory"],
+    "notAfter": "2027-02-17T20:00:00Z"
+  },
+  {
+    "namespace": "tracker",
+    "certificate": "exactly-at-threshold",
+    "hosts": [],
+    "ingresses": [],
+    "notAfter": "2027-01-02T20:00:00Z"
+  },
+  {
+    "namespace": "legacy",
+    "secretName": "manual-tls",
+    "hosts": ["legacy.nstsdc.org"],
+    "ingresses": ["legacy"]
+  },
+  {
+    "namespace": "legacy",
+    "secretName": "annotated-tls",
+    "hosts": ["old.nstsdc.org"],
+    "ingresses": ["old"],
+    "notAfter": "2026-12-20T20:00:00Z"
+  },
+  {
+    "namespace": "legacy",
+    "certificate": "bad-date",
+    "hosts": [],
+    "ingresses": [],
+    "notAfter": "soon"
+  }
+]

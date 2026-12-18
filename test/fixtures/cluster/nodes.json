@@ -1,0 +1,41 @@
+[
+  {
+    "metadata": { "name": "pune-cp-1" },
+    "status": {
+      "conditions": [
+        { "type": "MemoryPressure", "status": "False", "reason": "KubeletHasSufficientMemory" },
+        { "type": "Ready", "status": "True", "reason": "KubeletReady", "message": "kubelet is posting ready status" }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "pune-worker-1" },
+    "status": {
+      "conditions": [
+        {
+          "type": "Ready",
+          "status": "False",
+          "reason": "KubeletNotReady",
+          "message": "container runtime network not ready: NetworkReady=false"
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "pune-worker-2" },
+    "status": {
+      "conditions": [
+        {
+          "type": "Ready",
+          "status": "Unknown",
+          "reason": "NodeStatusUnknown",
+          "message": "Kubelet stopped posting node status."
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "pune-worker-3" },
+    "status": { "conditions": [{ "type": "DiskPressure", "status": "False" }] }
+  }
+]

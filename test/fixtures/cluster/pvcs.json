@@ -1,0 +1,32 @@
+[
+  {
+    "metadata": { "name": "postgres-data", "namespace": "tracker" },
+    "spec": { "resources": { "requests": { "storage": "10Gi" } } },
+    "status": { "phase": "Bound", "capacity": { "storage": "10Gi" } },
+    "usage": { "usedBytes": 9771050598, "capacityBytes": 10737418240 }
+  },
+  {
+    "metadata": { "name": "ollama-models", "namespace": "team-memory" },
+    "status": { "phase": "Bound", "capacity": { "storage": "50Gi" } },
+    "usage": { "usedBytes": 52076478464, "capacityBytes": 53687091200 }
+  },
+  {
+    "metadata": { "name": "half-full", "namespace": "tracker" },
+    "status": { "phase": "Bound", "capacity": { "storage": "1Gi" } },
+    "usage": { "usedBytes": 536870912, "capacityBytes": 1073741824 }
+  },
+  {
+    "metadata": { "name": "exactly-at-threshold", "namespace": "tracker" },
+    "status": { "phase": "Bound", "capacity": { "storage": "1000" } },
+    "usage": { "usedBytes": 800, "capacityBytes": 1000 }
+  },
+  {
+    "metadata": { "name": "no-metrics", "namespace": "tracker" },
+    "status": { "phase": "Bound", "capacity": { "storage": "1Gi" } }
+  },
+  {
+    "metadata": { "name": "zero-capacity", "namespace": "tracker" },
+    "status": { "phase": "Pending" },
+    "usage": { "usedBytes": 10, "capacityBytes": 0 }
+  }
+]

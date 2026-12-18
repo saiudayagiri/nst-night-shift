@@ -1,0 +1,74 @@
+[
+  {
+    "metadata": {
+      "name": "leaderboard-64b8f9d7c5-p0d1a",
+      "namespace": "tracker",
+      "creationTimestamp": "2026-12-19T19:30:00Z",
+      "labels": { "pod-template-hash": "64b8f9d7c5" },
+      "ownerReferences": [{ "kind": "ReplicaSet", "name": "leaderboard-64b8f9d7c5" }]
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [{ "type": "PodScheduled", "status": "True" }],
+      "containerStatuses": [
+        {
+          "name": "leaderboard",
+          "image": "ghcr.io/nst-sdc/leaderboard:2.0.0",
+          "ready": false,
+          "restartCount": 0,
+          "state": {
+            "waiting": {
+              "reason": "ImagePullBackOff",
+              "message": "Back-off pulling image \"ghcr.io/nst-sdc/leaderboard:2.0.0\""
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "docs-0",
+      "namespace": "tracker",
+      "creationTimestamp": "2026-12-19T19:59:00Z"
+    },
+    "status": {
+      "phase": "Pending",
+      "containerStatuses": [
+        {
+          "name": "docs",
+          "image": "ghcr.io/nst-sdc/docs:latest",
+          "ready": false,
+          "restartCount": 0,
+          "state": { "waiting": { "reason": "ErrImagePull", "message": "manifest unknown" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "migrate-0",
+      "namespace": "tracker",
+      "creationTimestamp": "2026-12-19T19:00:00Z"
+    },
+    "status": {
+      "phase": "Pending",
+      "initContainerStatuses": [
+        {
+          "name": "wait-for-db",
+          "ready": false,
+          "restartCount": 0,
+          "state": { "waiting": { "reason": "ImagePullBackOff" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "fine-0", "namespace": "tracker", "creationTimestamp": "2026-12-10T09:00:00Z" },
+    "status": {
+      "phase": "Running",
+      "conditions": [{ "type": "Ready", "status": "True" }],
+      "containerStatuses": [{ "name": "fine", "ready": true, "restartCount": 0, "state": {} }]
+    }
+  }
+]
