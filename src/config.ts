@@ -1,0 +1,105 @@
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+
+/** Thrown for every way a config can fail: unreadable, unparsable or invalid. */
+export class ConfigError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ConfigError";
+  }
+}
+
+function hasDuplicates(values: readonly string[]): boolean {
+  return new Set(values).size !== values.length;
+}
+
+const clusterSchema = z.strictObject({
+  name: z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes"),
+  /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
+  kubeconfig: z.string().min(1, "kubeconfig path must not be empty"),
+});
+
+/** Defaults come from docs/PLAN.md. */
+const thresholdsSchema = z.strictObject({
+  /** Pod restarts within one hour before it is a finding. */
+  podRestartsPerHour: z.int().positive().default(5),
+  /** Minutes a pod may stay Pending. */
+  podPendingMinutes: z.number().positive().default(10),
+  /** PVC usage, in percent of capacity. */
+  pvcUsagePercent: z.number().positive().max(100).default(80),
+  /** Days before a TLS certificate expires. */
+  certExpiryDays: z.int().positive().default(14),
+  /** Timeout for one site probe. */
+  siteTimeoutSeconds: z.number().positive().default(10),
+  /** Days an open PR may wait for a first review. */
+  prUnreviewedDays: z.number().positive().default(3),
+  /** Maximum age of the tracker's last refresh tick. */
+  trackerRefreshMaxAgeHours: z.number().positive().default(2),
+});
+
+const configSchema = z.strictObject({
+  clusters: z
+    .array(clusterSchema)
+    .min(1, "list at least one cluster")
+    .refine((clusters) => !hasDuplicates(clusters.map((cluster) => cluster.name)), {
+      error: "cluster names must be unique",
+    }),
+  urls: z
+    .array(z.url({ protocol: /^https?$/, error: "expected an http(s) URL" }))
+    .min(1, "list at least one URL")
+    .refine((urls) => !hasDuplicates(urls), { error: "URLs must be unique" }),
+  /** The tracker repo to watch, as `owner/name`. */
+  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/, "expected owner/name"),
+  thresholds: thresholdsSchema.prefault({}),
+});
+
+export type Config = z.infer<typeof configSchema>;
+export type ClusterConfig = Config["clusters"][number];
+export type Thresholds = Config["thresholds"];
+
+const parsers = new Map<string, (text: string) => unknown>([
+  [".json", (text) => JSON.parse(text) as unknown],
+  [".yaml", (text) => parseYaml(text) as unknown],
+  [".yml", (text) => parseYaml(text) as unknown],
+]);
+
+function reason(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** Validates an already parsed config. `source` names it in error messages. */
+export function parseConfig(raw: unknown, source = "config"): Config {
+  const result = configSchema.safeParse(raw);
+  if (!result.success) {
+    throw new ConfigError(`${source}: invalid config\n${z.prettifyError(result.error)}`, {
+      cause: result.error,
+    });
+  }
+  return result.data;
+}
+
+/** Reads and validates a config file. The extension picks the format: .yaml, .yml or .json. */
+export async function loadConfig(path: string): Promise<Config> {
+  const parse = parsers.get(extname(path).toLowerCase());
+  if (parse === undefined) {
+    throw new ConfigError(`${path}: unsupported config format, use .yaml, .yml or .json`);
+  }
+
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (cause) {
+    throw new ConfigError(`${path}: cannot read config file: ${reason(cause)}`, { cause });
+  }
+
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (cause) {
+    throw new ConfigError(`${path}: cannot parse config file: ${reason(cause)}`, { cause });
+  }
+
+  return parseConfig(raw, path);
+}

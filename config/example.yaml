@@ -1,0 +1,28 @@
+# Night Shift example config. Copy it, adjust the paths, and pass the copy to loadConfig().
+# No secrets belong here: kubeconfigs are mounted from Kubernetes Secrets, tokens come from env.
+
+# Clusters to read. Each kubeconfig must be read-only (bound to the built-in `view` ClusterRole).
+clusters:
+  - name: pune
+    kubeconfig: /secrets/pune.kubeconfig
+  - name: rishihood
+    kubeconfig: /secrets/rishihood.kubeconfig
+
+# Sites to probe.
+urls:
+  - https://os.nstsdc.org
+  - https://cluster.nstsdc.org
+  - https://memory.airis.org.in
+
+# Tracker repo to watch (read-only).
+repo: nst-sdc/Open-Source-Tracker-NST
+
+# Optional. The values below are the defaults.
+thresholds:
+  podRestartsPerHour: 5
+  podPendingMinutes: 10
+  pvcUsagePercent: 80
+  certExpiryDays: 14
+  siteTimeoutSeconds: 10
+  prUnreviewedDays: 3
+  trackerRefreshMaxAgeHours: 2

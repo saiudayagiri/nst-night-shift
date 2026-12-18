@@ -1,0 +1,16 @@
+# dependencies and build output
+node_modules/
+dist/
+coverage/
+
+# runtime state: run logs, checkpoints, locks ($DATA_DIR in local dev)
+data/
+
+# secrets: never commit these (gitleaks also runs in CI)
+.env*
+*.kubeconfig
+
+# SonarQube scanner work dir
+.scannerwork/
+
+.DS_Store
