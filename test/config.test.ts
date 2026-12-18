@@ -22,9 +22,17 @@ const defaultThresholds = {
   trackerRefreshMaxAgeHours: 2,
 };
 
+const issuesRepo = "saiudayagiri/nst-night-shift";
+
 describe("parseConfig", () => {
-  it("fills in the default thresholds", () => {
-    expect(parseConfig(valid)).toEqual({ ...valid, thresholds: defaultThresholds });
+  it("fills in the default thresholds and the default issues repo", () => {
+    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
+  });
+
+  it("takes the issues repo from the config", () => {
+    expect(parseConfig({ ...valid, issuesRepo: "nst-sdc/night-shift-issues" }).issuesRepo).toBe(
+      "nst-sdc/night-shift-issues",
+    );
   });
 
   it("keeps the thresholds that are given and defaults the rest", () => {
@@ -49,6 +57,7 @@ describe("parseConfig", () => {
     ["a URL without a scheme", { ...valid, urls: ["os.nstsdc.org"] }, /http\(s\) URL/],
     ["duplicate URLs", { ...valid, urls: [...valid.urls, ...valid.urls] }, /URLs must be unique/],
     ["a repo without an owner", { ...valid, repo: "Open-Source-Tracker-NST" }, /owner\/name/],
+    ["an issues repo that is a URL", { ...valid, issuesRepo: "https://github.com/a/b" }, /owner\/name[\s\S]*issuesRepo/],
     ["an unknown key", { ...valid, kubeconfigs: [] }, /kubeconfigs/],
     ["a threshold out of range", { ...valid, thresholds: { pvcUsagePercent: 150 } }, /pvcUsagePercent/],
     ["a threshold of the wrong type", { ...valid, thresholds: { certExpiryDays: "14" } }, /certExpiryDays/],
@@ -88,6 +97,7 @@ describe("loadConfig", () => {
       ],
       urls: ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"],
       repo: "nst-sdc/Open-Source-Tracker-NST",
+      issuesRepo,
       thresholds: defaultThresholds,
     });
   });
@@ -95,7 +105,7 @@ describe("loadConfig", () => {
   it("loads JSON", async () => {
     const path = await fixture("night-shift.json", JSON.stringify(valid));
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
   });
 
   it("loads .yml the same as .yaml", async () => {
@@ -109,7 +119,7 @@ describe("loadConfig", () => {
       ].join("\n"),
     );
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, thresholds: defaultThresholds });
   });
 
   it("rejects an unknown file extension without reading the file", async () => {

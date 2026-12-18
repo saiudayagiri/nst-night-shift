@@ -15,6 +15,8 @@ function hasDuplicates(values: readonly string[]): boolean {
   return new Set(values).size !== values.length;
 }
 
+const REPO = /^[\w.-]+\/[\w.-]+$/;
+
 const clusterSchema = z.strictObject({
   name: z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes"),
   /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
@@ -53,7 +55,12 @@ const configSchema = z.strictObject({
     .min(1, "list at least one URL")
     .refine((urls) => !hasDuplicates(urls), { error: "URLs must be unique" }),
   /** The tracker repo to watch, as `owner/name`. */
-  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/, "expected owner/name"),
+  repo: z.string().regex(REPO, "expected owner/name"),
+  /**
+   * Where the Clerk files its `night-shift` issues, as `owner/name`. This is Night Shift's own
+   * repo, not the tracker: filing there waits for a maintainer's OK (docs/PLAN.md, hard limit 2).
+   */
+  issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
   thresholds: thresholdsSchema.prefault({}),
 });
 

@@ -17,6 +17,10 @@ urls:
 # Tracker repo to watch (read-only).
 repo: nst-sdc/Open-Source-Tracker-NST
 
+# Optional. Where the Clerk opens its `night-shift` issues. This is the default.
+# The token comes from the GITHUB_TOKEN env variable. Without it the Clerk only logs what it would do.
+issuesRepo: saiudayagiri/nst-night-shift
+
 # Optional. The values below are the defaults.
 thresholds:
   podRestartsPerHour: 5

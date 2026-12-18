@@ -7,8 +7,8 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Tasks 1 and 2 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, and the crash-safe workflow runner (proved on a two-step spike with a fake model).
-The checks and the agents come next.
+Tasks 1 to 5 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner (proved on a two-step spike with a fake model), the Cluster Scout, the Site Prober and the Clerk.
+The repo and tracker checks, the crew and the morning report come next.
 
 ## Development
 
@@ -52,10 +52,18 @@ import { defineHarness, runAgent } from "@future-agi/omega-sdk";
 
 ## Configure
 
-The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo and optional thresholds.
+The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo, the repo the issues go to (`issuesRepo`, default `saiudayagiri/nst-night-shift`) and optional thresholds.
 Start from [config/example.yaml](config/example.yaml). `loadConfig()` in [src/config.ts](src/config.ts) validates it and reports every problem it finds.
 
 Secrets never go in the config or the repo: kubeconfigs are mounted from Kubernetes Secrets and tokens come from the environment.
+
+## Issues (the Clerk)
+
+[src/agents/clerk.ts](src/agents/clerk.ts) keeps one open issue labelled `night-shift` per problem in `issuesRepo`. Each issue says what is wrong, where, since when and which `kubectl` or `curl` command shows it, and ends with a hidden `<!-- fp:<fingerprint> -->` line that the Clerk finds it by. The issue is rewritten when the finding changes, gets a comment only when the severity or the wording changes, and is closed after the problem has been absent for 3 ticks.
+
+The token comes from `GITHUB_TOKEN` (fine-grained, that one repo, issues read and write). Without it the Clerk does a dry run: it logs the issues it would open and sends nothing.
+
+[src/tools/github.ts](src/tools/github.ts) can list, create and update issues, add a comment and make sure a label exists, and nothing else; a test fails if another endpoint is added. A tick that runs twice writes nothing the second time, and no tick makes more than 20 writes.
 
 ## Run log
 

@@ -1,0 +1,1046 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  ClerkStateError,
+  detailSignature,
+  fileClerkStore,
+  fingerprintMarker,
+  handCheck,
+  MAX_WRITES_PER_TICK,
+  readMarkers,
+  renderIssue,
+  runClerk,
+  type ClerkDeps,
+  type ClerkResult,
+  type ClerkState,
+  type ClerkStore,
+  type ClerkTick,
+} from "../../src/agents/clerk.ts";
+import { makeFinding, type Finding, type FindingParts } from "../../src/findings.ts";
+import { createRunLog } from "../../src/log.ts";
+import { GITHUB_ROUTES, githubIssues, githubIssuesFromEnv } from "../../src/tools/github.ts";
+import { fakeGitHub, type FakeGitHub, type FakeIssue } from "../helpers/fake-github.ts";
+import { readRunLog, type LogEntry } from "../workflow/helpers.ts";
+
+const REPO = "saiudayagiri/nst-night-shift";
+const URLS = ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "http://memory.airis.org.in/health"];
+const T0 = Date.parse("2026-12-19T20:00:00.000Z");
+const TICK_MS = 30 * 60_000;
+
+let dataDir: string;
+let api: FakeGitHub;
+let clock: number;
+
+/** The time of tick `n`. The checks keep no state, so every Finding of a tick carries that time as `firstSeen`. */
+function at(n: number): string {
+  return new Date(T0 + n * TICK_MS).toISOString();
+}
+
+function finding(n: number, parts: Partial<FindingParts> = {}): Finding {
+  return makeFinding({
+    cluster: "pune",
+    kind: "node-not-ready",
+    severity: "critical",
+    subject: "node/pune-w-2",
+    detail: "Ready is Unknown: Kubelet stopped posting node status",
+    firstSeen: at(n),
+    ...parts,
+  });
+}
+
+/** A second, unrelated problem: a slow site. Its detail is all numbers that move. */
+function slow(n: number, parts: Partial<FindingParts> = {}): Finding {
+  return finding(n, {
+    cluster: "sites",
+    kind: "slow",
+    severity: "warning",
+    subject: "site/os.nstsdc.org",
+    detail: "p95 latency 4200 ms over the last 20 probes (threshold 3000 ms); this probe took 4100 ms",
+    ...parts,
+  });
+}
+
+function crashLoop(n: number, parts: Partial<FindingParts> = {}): Finding {
+  return finding(n, {
+    kind: "pod-crashloop",
+    subject: "deployment/tracker/api",
+    detail: "pod api-7d9f8b6c5-x2k4q: container api: CrashLoopBackOff, 12 restarts (last exit code 1, Error)",
+    ...parts,
+  });
+}
+
+function tick(n: number, findings: readonly Finding[], extra: Partial<ClerkTick> = {}): ClerkTick {
+  return { id: `tick-${String(n)}`, now: new Date(T0 + n * TICK_MS), findings, ...extra };
+}
+
+/** What a fresh process has: a new client, the state file and the run log. */
+function deps(extra: Partial<ClerkDeps> = {}): ClerkDeps {
+  return {
+    github: githubIssues({
+      repo: REPO,
+      token: "test-token",
+      fetch: api.fetch,
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+    }),
+    store: fileClerkStore(dataDir),
+    log: createRunLog({ dataDir, now: () => new Date(clock) }),
+    urls: URLS,
+    ...extra,
+  };
+}
+
+function run(n: number, findings: readonly Finding[], extra: Partial<ClerkDeps> = {}): Promise<ClerkResult> {
+  clock = T0 + n * TICK_MS;
+  return runClerk(tick(n, findings), deps(extra));
+}
+
+/** The writes a piece of work made, as routes. */
+async function writesOf(work: () => Promise<unknown>): Promise<string[]> {
+  const before = api.writes().length;
+  await work();
+  return api
+    .writes()
+    .slice(before)
+    .map((request) => request.route);
+}
+
+function events(name: string): LogEntry[] {
+  return readRunLog(dataDir).filter((entry) => entry.event === name);
+}
+
+function issue(number: number): FakeIssue {
+  const found = api.issues.find((candidate) => candidate.number === number);
+  if (found === undefined) {
+    throw new Error(`no issue #${String(number)}`);
+  }
+  return found;
+}
+
+function visible(body: string): string {
+  return body.split("\n\n<!-- night-shift:state")[0] ?? "";
+}
+
+/** Makes the list answer with `issues` as they were when this was called: a read that has not caught up. */
+function staleList(issues: readonly FakeIssue[]): void {
+  const body = issues.map((stale) => ({
+    number: stale.number,
+    title: stale.title,
+    body: stale.body,
+    state: stale.state,
+    labels: [...stale.labels],
+    comments: stale.comments.length,
+    html_url: `https://github.com/${REPO}/issues/${String(stale.number)}`,
+    created_at: stale.created_at,
+  }));
+  api.before = (request) => (request.route === "GET /repos/{repo}/issues" ? { status: 200, body } : undefined);
+}
+
+class Crash extends Error {}
+
+/** A store that dies in place of the save `when` picks: the process was killed just before it. */
+function crashingStore(when: (state: ClerkState) => boolean): ClerkStore {
+  const inner = fileClerkStore(dataDir);
+  return {
+    load: () => inner.load(),
+    save(state) {
+      if (when(state)) {
+        throw new Crash("killed");
+      }
+      inner.save(state);
+    },
+  };
+}
+
+const CREATE = "POST /repos/{repo}/issues";
+const UPDATE = "PATCH /repos/{repo}/issues/{number}";
+const COMMENT = "POST /repos/{repo}/issues/{number}/comments";
+const LABEL = "POST /repos/{repo}/labels";
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), "night-shift-clerk-"));
+  clock = T0;
+  api = fakeGitHub({ repo: REPO, now: () => clock });
+});
+
+afterEach(() => {
+  rmSync(dataDir, { recursive: true, force: true });
+  // Whatever a test did, the Clerk stayed inside the six routes and its one repository.
+  const allowed = new Set(
+    Object.values(GITHUB_ROUTES).map((route) => `${route.method} ${route.path.replace("{owner}/{repo}", "{repo}")}`),
+  );
+  expect(api.unexpected).toEqual([]);
+  expect(api.requests.filter((request) => !allowed.has(request.route))).toEqual([]);
+});
+
+describe("runClerk: opening issues", () => {
+  it("opens one issue per Finding, labelled and marked with its fingerprint", async () => {
+    const node = finding(1);
+    const site = slow(1);
+
+    const result = await run(1, [site, node]);
+
+    expect(api.issues).toHaveLength(2);
+    expect(issue(1)).toMatchObject({
+      title: "Node not Ready: node/pune-w-2 (pune)",
+      state: "open",
+      labels: ["night-shift", "severity:critical"],
+    });
+    expect(issue(2)).toMatchObject({
+      title: "Site slow: site/os.nstsdc.org (sites)",
+      labels: ["night-shift", "severity:warning"],
+    });
+    expect(issue(1).body.endsWith(`\n<!-- fp:${node.fingerprint} -->`)).toBe(true);
+    expect(issue(2).body).toContain(`<!-- fp:${site.fingerprint} -->`);
+    expect(result).toMatchObject({
+      tickId: "tick-1",
+      mode: "live",
+      ok: true,
+      created: [
+        { fingerprint: node.fingerprint, number: 1, url: `https://github.com/${REPO}/issues/1` },
+        { fingerprint: site.fingerprint, number: 2 },
+      ],
+      updated: [],
+      commented: [],
+      closed: [],
+      deferred: 0,
+      errors: [],
+    });
+    expect(result.open.map((ref) => ref.number)).toEqual([1, 2]);
+  });
+
+  it("makes sure each label exists before it uses it, once", async () => {
+    const routes = await writesOf(() => run(1, [finding(1), crashLoop(1), slow(1)]));
+
+    expect(routes).toEqual([LABEL, LABEL, CREATE, CREATE, LABEL, CREATE]);
+    expect([...api.labels]).toEqual(["night-shift", "severity:critical", "severity:warning"]);
+    await expect(writesOf(() => run(2, [finding(2), crashLoop(2), slow(2)]))).resolves.toEqual([]);
+  });
+
+  it("creates nothing new when the same tick runs twice", async () => {
+    const findings = [finding(1), slow(1), crashLoop(1)];
+    await run(1, findings);
+    const bodies = api.issues.map((candidate) => candidate.body);
+
+    const routes = await writesOf(async () => {
+      const again = await run(1, findings);
+
+      expect(again).toMatchObject({ created: [], updated: [], commented: [], closed: [], unchanged: 3, errors: [] });
+      expect(again.open.map((ref) => ref.number)).toEqual([1, 2, 3]);
+    });
+
+    expect(routes).toEqual([]);
+    expect(api.issues).toHaveLength(3);
+    expect(api.issues.map((candidate) => candidate.body)).toEqual(bodies);
+    expect(api.issues.flatMap((candidate) => candidate.comments)).toEqual([]);
+    expect(events("clerk.issue_created")).toHaveLength(3);
+  });
+
+  it("creates nothing new on the ticks that follow, and keeps the first time it saw the problem", async () => {
+    await run(1, [finding(1)]);
+
+    const routes = await writesOf(async () => {
+      for (let n = 2; n <= 11; n += 1) {
+        await run(n, [finding(n)]);
+      }
+    });
+
+    expect(routes).toEqual([]);
+    expect(api.issues).toHaveLength(1);
+    expect(readMarkers(issue(1).body)?.marker?.since).toBe(at(1));
+    expect(issue(1).body).toContain("**Since:** 19 Dec 2026, 20:30 UTC (20 Dec 2026, 02:00 IST)");
+  });
+
+  it("finds its issue on the second page of a long list", async () => {
+    for (let index = 0; index < 120; index += 1) {
+      api.seed({ title: `Hand-made ${String(index)}`, body: "no marker here", labels: ["night-shift"] });
+    }
+    const node = finding(0);
+    api.seed({ ...renderIssue(node, { since: at(0) }), labels: ["night-shift", "severity:critical"] });
+
+    const result = await run(1, [finding(1)]);
+
+    expect(api.writes()).toEqual([]);
+    expect(api.requests.filter((request) => request.route === "GET /repos/{repo}/issues")).toHaveLength(2);
+    expect(result.open).toEqual([{ fingerprint: node.fingerprint, number: 121, url: `https://github.com/${REPO}/issues/121` }]);
+  });
+
+  it("takes two Findings with one fingerprint as one problem, at its worst", async () => {
+    await run(1, [finding(1, { severity: "warning", detail: "flapping" }), finding(1)]);
+
+    expect(api.issues).toHaveLength(1);
+    expect(issue(1).labels).toEqual(["night-shift", "severity:critical"]);
+  });
+
+  it("skips a Finding whose fingerprint it could never find again", async () => {
+    const result = await run(1, [{ ...finding(1), fingerprint: "not-a-fingerprint" }]);
+
+    expect(api.requests.filter((request) => request.method !== "GET")).toEqual([]);
+    expect(result.created).toEqual([]);
+    expect(events("clerk.finding_skipped")).toHaveLength(1);
+  });
+
+  it("leaves issues without a fingerprint line alone, and pull requests too", async () => {
+    api.seed({ title: "Night Shift is too noisy", body: "Please file less.", labels: ["night-shift"] });
+    api.seed({ title: "Fix the Clerk", body: `<!-- fp:${finding(1).fingerprint} -->`, labels: ["night-shift"], pull_request: true });
+
+    for (let n = 1; n <= 4; n += 1) {
+      await run(n, []);
+    }
+
+    expect(api.writes()).toEqual([]);
+    expect(issue(1).state).toBe("open");
+  });
+
+  it("rejects a tick id that could not be part of a key", async () => {
+    await expect(runClerk({ ...tick(1, []), id: "tick 1 -->" }, deps())).rejects.toThrow(/invalid tick id/);
+    expect(api.requests).toEqual([]);
+  });
+});
+
+describe("runClerk: a crash in the middle of a tick", () => {
+  it("finds the issue by its fingerprint when the process died before it was recorded locally", async () => {
+    const node = finding(1);
+    // The issue is on GitHub. The save that would have recorded it never happens.
+    const dying = crashingStore((state) => Object.keys(state.applied).some((key) => key.includes("/create/")));
+
+    await expect(run(1, [node], { store: dying })).rejects.toThrow(Crash);
+
+    expect(api.issues).toHaveLength(1);
+    const saved = fileClerkStore(dataDir).load();
+    expect(saved?.issues).toEqual({});
+    expect(saved?.applied).toEqual({});
+
+    // The step starts again from the top, in a new process, with the same tick.
+    const routes = await writesOf(async () => {
+      const again = await run(1, [node]);
+
+      expect(again.created).toEqual([]);
+      expect(again.unchanged).toBe(1);
+      expect(again.open).toEqual([{ fingerprint: node.fingerprint, number: 1, url: `https://github.com/${REPO}/issues/1` }]);
+    });
+
+    expect(routes).toEqual([]);
+    expect(api.issues).toHaveLength(1);
+    expect(fileClerkStore(dataDir).load()?.issues).toEqual({
+      [node.fingerprint]: { number: 1, url: `https://github.com/${REPO}/issues/1` },
+    });
+  });
+
+  it("opens no second issue when the answer to the create was lost", async () => {
+    api.after = (request) => {
+      if (request.route === CREATE) {
+        api.after = undefined;
+        throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      }
+    };
+
+    const first = await run(1, [finding(1)]);
+
+    expect(first.created).toEqual([]);
+    expect(first.errors).toEqual([`create ${finding(1).fingerprint}: ECONNRESET`]);
+    expect(api.issues).toHaveLength(1);
+
+    await expect(writesOf(() => run(1, [finding(1)]))).resolves.toEqual([]);
+    await expect(writesOf(() => run(2, [finding(2)]))).resolves.toEqual([]);
+    expect(api.issues).toHaveLength(1);
+  });
+
+  it("starts from GitHub alone when the whole state is gone", async () => {
+    await run(1, [finding(1), slow(1)]);
+    rmSync(join(dataDir, "clerk"), { recursive: true });
+
+    await expect(writesOf(() => run(1, [finding(1), slow(1)]))).resolves.toEqual([]);
+    expect(api.issues).toHaveLength(2);
+  });
+
+  it("starts from GitHub alone when the state file is broken, and says so", async () => {
+    await run(1, [finding(1)]);
+    writeFileSync(fileClerkStore(dataDir).file, '{"version":1,"tick":');
+    expect(() => fileClerkStore(dataDir).load()).toThrow(ClerkStateError);
+
+    await expect(writesOf(() => run(2, [finding(2)]))).resolves.toEqual([]);
+    expect(events("clerk.state_unreadable")).toHaveLength(1);
+    expect(fileClerkStore(dataDir).load()?.tick).toEqual({ id: "tick-2", writes: 0 });
+  });
+
+  it("posts the comment it owes, once, when the process died between the rewrite and the comment", async () => {
+    await run(1, [slow(1)]);
+    const worse = slow(2, { severity: "critical" });
+    const dying = crashingStore((state) => Object.keys(state.applied).some((key) => key.includes("tick-2/update/")));
+
+    await expect(run(2, [worse], { store: dying })).rejects.toThrow(Crash);
+
+    expect(issue(1).body).toContain("**Severity:** critical");
+    expect(issue(1).comments).toEqual([]);
+
+    await expect(writesOf(() => run(2, [worse]))).resolves.toEqual([COMMENT]);
+    expect(issue(1).comments).toHaveLength(1);
+    expect(issue(1).comments[0]).toContain("**The severity changed from warning to critical.**");
+
+    await expect(writesOf(() => run(2, [worse]))).resolves.toEqual([]);
+    await expect(writesOf(() => run(3, [slow(3, { severity: "critical" })]))).resolves.toEqual([]);
+    expect(issue(1).comments).toHaveLength(1);
+  });
+
+  it("posts the owed comment from the issue alone, with no state file left", async () => {
+    await run(1, [slow(1)]);
+    const worse = slow(2, { severity: "critical" });
+    const dying = crashingStore((state) => Object.keys(state.applied).some((key) => key.includes("tick-2/update/")));
+    await expect(run(2, [worse], { store: dying })).rejects.toThrow(Crash);
+    rmSync(join(dataDir, "clerk"), { recursive: true });
+
+    await expect(writesOf(() => run(3, [slow(3, { severity: "critical" })]))).resolves.toEqual([COMMENT]);
+    await expect(writesOf(() => run(4, [slow(4, { severity: "critical" })]))).resolves.toEqual([]);
+    expect(issue(1).comments).toHaveLength(1);
+  });
+
+  it("does not repeat a comment when the list still shows the old comment count", async () => {
+    await run(1, [slow(1)]);
+    const worse = slow(2, { severity: "critical" });
+    await run(2, [worse]);
+    expect(issue(1).comments).toHaveLength(1);
+    // A stale read: GitHub has the comment, the list does not count it yet. The ledger knows.
+    staleList([{ ...issue(1), comments: [] }]);
+
+    await expect(writesOf(() => run(2, [worse]))).resolves.toEqual([]);
+    expect(issue(1).comments).toHaveLength(1);
+  });
+
+  it("does not open the issue again when the list does not show it yet", async () => {
+    await run(1, [finding(1)]);
+    staleList([]);
+
+    const again = await run(1, [finding(1)]);
+
+    expect(again).toMatchObject({ created: [], unchanged: 1, errors: [] });
+    expect(api.writes().filter((request) => request.route === CREATE)).toHaveLength(1);
+    expect(api.issues).toHaveLength(1);
+  });
+
+  it("does not close an issue twice when the list still shows it open", async () => {
+    await run(1, [finding(1)]);
+    await run(2, []);
+    await run(3, []);
+    staleList([issue(1)]);
+    await run(4, []);
+    expect(issue(1).state).toBe("closed");
+
+    await expect(writesOf(() => run(4, []))).resolves.toEqual([]);
+    expect(issue(1).body.match(/Closed by Night Shift/g)).toHaveLength(1);
+  });
+});
+
+describe("runClerk: a problem that changes", () => {
+  it("rewrites the issue, swaps the severity label and says so in one comment", async () => {
+    await run(1, [slow(1)]);
+    api.labels.add("needs-owner");
+    issue(1).labels.push("needs-owner");
+
+    const result = await run(2, [slow(2, { severity: "critical" })]);
+
+    expect(api.writes().slice(-3).map((request) => request.route)).toEqual([LABEL, UPDATE, COMMENT]);
+    expect(issue(1).labels).toEqual(["night-shift", "severity:critical", "needs-owner"]);
+    expect(issue(1).body).toContain("**Severity:** critical");
+    expect(issue(1).comments).toHaveLength(1);
+    expect(issue(1).comments[0]).toBe(
+      [
+        "**The severity changed from warning to critical.**",
+        "",
+        "What the check sees now:",
+        "",
+        "```text",
+        "p95 latency 4200 ms over the last 20 probes (threshold 3000 ms); this probe took 4100 ms",
+        "```",
+        "",
+        `<!-- night-shift:key tick-2/comment/${slow(1).fingerprint} -->`,
+      ].join("\n"),
+    );
+    expect(result.updated.map((ref) => ref.number)).toEqual([1]);
+    expect(result.commented.map((ref) => ref.number)).toEqual([1]);
+    expect(api.issues).toHaveLength(1);
+  });
+
+  it("comments when the words of the detail change", async () => {
+    await run(1, [crashLoop(1)]);
+    const oom = "pod api-7d9f8b6c5-x2k4q: container api: CrashLoopBackOff, 14 restarts (last exit code 137, OOMKilled)";
+
+    await expect(writesOf(() => run(2, [crashLoop(2, { detail: oom })]))).resolves.toEqual([UPDATE, COMMENT]);
+
+    expect(issue(1).comments[0]).toContain("**The finding changed.** The severity is still critical.");
+    expect(issue(1).comments[0]).toContain(oom);
+    expect(issue(1).body).toContain(oom);
+  });
+
+  it("rewrites the issue without a comment when only numbers and pod names moved", async () => {
+    await run(1, [crashLoop(1), slow(1)]);
+
+    const routes = await writesOf(async () => {
+      for (let n = 2; n <= 9; n += 1) {
+        const restarts = `pod api-5c4d7f9b8-q${String(n)}z7w: container api: CrashLoopBackOff, ${String(12 + n)} restarts (last exit code 1, Error)`;
+        const latency = `p95 latency ${String(4200 + n)} ms over the last 20 probes (threshold 3000 ms); this probe took ${String(3900 + n)} ms`;
+        await run(n, [crashLoop(n, { detail: restarts }), slow(n, { detail: latency })]);
+      }
+    });
+
+    expect(routes).toEqual(Array.from({ length: 16 }, () => UPDATE));
+    expect(api.issues.flatMap((candidate) => candidate.comments)).toEqual([]);
+    expect(issue(1).body).toContain("21 restarts");
+    expect(issue(2).body).toContain("p95 latency 4209 ms");
+    expect(events("clerk.comment_added")).toEqual([]);
+  });
+
+  it("comments again when the problem goes back to what it was", async () => {
+    await run(1, [slow(1)]);
+    await run(2, [slow(2, { severity: "critical" })]);
+
+    await expect(writesOf(() => run(3, [slow(3)]))).resolves.toEqual([UPDATE, COMMENT]);
+
+    expect(issue(1).comments).toHaveLength(2);
+    expect(issue(1).comments[1]).toContain("**The severity changed from critical to warning.**");
+    expect(issue(1).labels).toEqual(["night-shift", "severity:warning"]);
+  });
+
+  it("rewrites an issue whose state line someone removed, and says nothing", async () => {
+    const node = finding(1);
+    api.seed({
+      title: "Node not Ready: node/pune-w-2 (pune)",
+      body: `Edited by hand.\r\n\r\n${fingerprintMarker(node.fingerprint)}\r\n`,
+      labels: ["night-shift", "severity:critical"],
+      created_at: at(-4),
+    });
+
+    await expect(writesOf(() => run(1, [node]))).resolves.toEqual([UPDATE]);
+
+    expect(issue(1).comments).toEqual([]);
+    expect(issue(1).body).toContain("**What is wrong:** A node is not Ready.");
+    expect(readMarkers(issue(1).body)?.marker?.since).toBe(at(-4));
+    await expect(writesOf(() => run(2, [finding(2)]))).resolves.toEqual([]);
+  });
+});
+
+describe("runClerk: a problem that goes away", () => {
+  it("closes the issue on the third tick without the fingerprint, and says why in the issue", async () => {
+    await run(1, [finding(1), slow(1)]);
+
+    await expect(writesOf(() => run(2, [slow(2)]))).resolves.toEqual([]);
+    await expect(writesOf(() => run(3, [slow(3)]))).resolves.toEqual([]);
+    expect(issue(1).state).toBe("open");
+
+    let result: ClerkResult | undefined;
+    await expect(
+      writesOf(async () => {
+        result = await run(4, [slow(4)]);
+      }),
+    ).resolves.toEqual([UPDATE]);
+
+    expect(issue(1).state).toBe("closed");
+    expect(issue(1).body.startsWith(
+      "> **Closed by Night Shift** on 19 Dec 2026, 22:00 UTC (20 Dec 2026, 03:30 IST): the problem was absent for 3 ticks in a row, so it looks fixed.",
+    )).toBe(true);
+    expect(issue(1).body).toContain(fingerprintMarker(finding(1).fingerprint));
+    expect(issue(2).state).toBe("open");
+    expect(result?.closed.map((ref) => ref.number)).toEqual([1]);
+    expect(result?.open.map((ref) => ref.number)).toEqual([2]);
+    expect(events("clerk.issue_closed")).toMatchObject([{ number: 1, reason: "absent", key: "tick-4/close/1" }]);
+    expect(fileClerkStore(dataDir).load()?.absent).toEqual({});
+  });
+
+  it("does nothing when the closing tick runs again", async () => {
+    await run(1, [finding(1)]);
+    for (let n = 2; n <= 4; n += 1) {
+      await run(n, []);
+    }
+    expect(issue(1).state).toBe("closed");
+
+    await expect(writesOf(() => run(4, []))).resolves.toEqual([]);
+    await expect(writesOf(() => run(5, []))).resolves.toEqual([]);
+  });
+
+  it("counts a tick once, however often it runs", async () => {
+    await run(1, [finding(1)]);
+
+    for (let again = 0; again < 5; again += 1) {
+      await run(2, []);
+    }
+    await run(3, []);
+
+    expect(issue(1).state).toBe("open");
+    expect(fileClerkStore(dataDir).load()?.absent).toEqual({
+      [finding(1).fingerprint]: { ticks: 2, lastTick: "tick-3" },
+    });
+
+    await run(4, []);
+    expect(issue(1).state).toBe("closed");
+  });
+
+  it("starts counting again when the problem comes back", async () => {
+    await run(1, [finding(1)]);
+    await run(2, []);
+    await run(3, []);
+    await run(4, [finding(4)]);
+    await run(5, []);
+    await run(6, []);
+
+    expect(issue(1).state).toBe("open");
+
+    await run(7, []);
+    expect(issue(1).state).toBe("closed");
+    expect(api.issues).toHaveLength(1);
+  });
+
+  it("opens a new issue when a closed problem returns", async () => {
+    await run(1, [finding(1)]);
+    for (let n = 2; n <= 4; n += 1) {
+      await run(n, []);
+    }
+
+    const result = await run(5, [finding(5)]);
+
+    expect(api.issues.map((candidate) => candidate.state)).toEqual(["closed", "open"]);
+    expect(result.created.map((ref) => ref.number)).toEqual([2]);
+    expect(readMarkers(issue(2).body)?.marker?.since).toBe(at(5));
+  });
+
+  it("does not take a cluster it cannot read for a cluster without problems", async () => {
+    const unreachable = (n: number): Finding =>
+      finding(n, {
+        kind: "cluster-unreachable",
+        subject: "cluster/pune",
+        detail: "Kubernetes API not reachable (nodes: ETIMEDOUT; pods: ETIMEDOUT)",
+      });
+    await run(1, [crashLoop(1), slow(1)]);
+
+    for (let n = 2; n <= 6; n += 1) {
+      await run(n, [unreachable(n), slow(n)]);
+    }
+
+    // Five ticks without the crash loop, and nobody could look: it stays open and uncounted.
+    expect(issue(1).state).toBe("open");
+    expect(fileClerkStore(dataDir).load()?.absent).toEqual({ [crashLoop(1).fingerprint]: { ticks: 0, lastTick: "" } });
+
+    for (let n = 7; n <= 9; n += 1) {
+      await run(n, [slow(n)]);
+    }
+    expect(issue(1).state).toBe("closed");
+  });
+
+  it("leaves the issues of a scope the tick names as unchecked", async () => {
+    await run(1, [slow(1)]);
+
+    for (let n = 2; n <= 6; n += 1) {
+      clock = T0 + n * TICK_MS;
+      await runClerk(tick(n, [], { uncheckedScopes: ["sites"] }), deps());
+    }
+
+    expect(issue(1).state).toBe("open");
+    expect(api.writes().filter((request) => request.route === UPDATE)).toEqual([]);
+  });
+
+  it("closes the newer of two issues for one fingerprint as a duplicate", async () => {
+    const node = finding(1);
+    const rendered = renderIssue(node, { since: at(1), urls: URLS });
+    api.seed({ ...rendered, labels: ["night-shift", "severity:critical"] });
+    api.seed({ ...rendered, labels: ["night-shift", "severity:critical"] });
+
+    await expect(writesOf(() => run(1, [node]))).resolves.toEqual([UPDATE]);
+
+    expect(api.issues.map((candidate) => candidate.state)).toEqual(["open", "closed"]);
+    expect(issue(2).body.startsWith("> **Closed by Night Shift:** this is a duplicate of #1,")).toBe(true);
+    await expect(writesOf(() => run(2, [finding(2)]))).resolves.toEqual([]);
+  });
+});
+
+describe("runClerk: limits", () => {
+  function many(n: number, count: number): Finding[] {
+    return Array.from({ length: count }, (_value, index) =>
+      finding(n, { subject: `node/pune-w-${String(index).padStart(2, "0")}` }),
+    );
+  }
+
+  it("never makes more than 20 writes in a tick, and leaves the rest for the next one", async () => {
+    const first = await run(1, many(1, 25));
+
+    // Two labels and eighteen issues.
+    expect(api.writes()).toHaveLength(MAX_WRITES_PER_TICK);
+    expect(first).toMatchObject({ writes: 20, stopped: "write-budget", deferred: 7 });
+    expect(first.created).toHaveLength(18);
+    expect(events("clerk.stopped")).toMatchObject([{ reason: "write-budget", deferred: 7, writes: 20 }]);
+
+    // The same tick again has no budget left, in a new process too.
+    const again = await run(1, many(1, 25));
+    expect(api.writes()).toHaveLength(20);
+    expect(again).toMatchObject({ writes: 20, stopped: "write-budget", deferred: 7, created: [] });
+
+    const second = await run(2, many(2, 25));
+    expect(second.created).toHaveLength(7);
+    expect(second).toMatchObject({ writes: 7, deferred: 0 });
+    expect(second.stopped).toBeUndefined();
+    expect(api.issues).toHaveLength(25);
+    expect(new Set(api.issues.map((candidate) => readMarkers(candidate.body)?.fingerprint)).size).toBe(25);
+  });
+
+  it("opens the critical issues first when the budget is short", async () => {
+    const findings = [slow(1), ...many(1, 3), crashLoop(1, { severity: "info" })];
+
+    const result = await run(1, findings, { maxWritesPerTick: 5 });
+
+    expect(api.issues.map((candidate) => candidate.labels[1])).toEqual([
+      "severity:critical",
+      "severity:critical",
+      "severity:critical",
+    ]);
+    expect(result).toMatchObject({ writes: 5, stopped: "write-budget", deferred: 2 });
+  });
+
+  it("cannot be given a budget over 20", async () => {
+    await run(1, many(1, 30), { maxWritesPerTick: 500 });
+
+    expect(api.writes()).toHaveLength(20);
+  });
+
+  it("stops writing when the rate limit is nearly used up, and catches up later", async () => {
+    api.remaining = 52;
+
+    const result = await run(1, [finding(1), slow(1)]);
+
+    expect(api.writes()).toEqual([]);
+    expect(result).toMatchObject({ ok: true, stopped: "rate-limit", deferred: 2, created: [] });
+    expect(events("clerk.stopped")).toMatchObject([
+      { reason: "rate-limit", deferred: 2, resetAt: new Date(T0 + TICK_MS + 3_600_000).toISOString() },
+    ]);
+
+    api.remaining = 5000;
+    const later = await run(2, [finding(2), slow(2)]);
+    expect(later.created).toHaveLength(2);
+  });
+
+  it("writes nothing when the open issues cannot be listed", async () => {
+    api.before = (request) => (request.route === "GET /repos/{repo}/issues" ? { status: 500 } : undefined);
+
+    const result = await run(1, [finding(1)]);
+
+    expect(result).toMatchObject({ ok: false, errors: ["list issues: HTTP 500"], deferred: 1, created: [] });
+    expect(api.writes()).toEqual([]);
+    expect(events("clerk.finished")).toMatchObject([{ level: "error", ok: false }]);
+  });
+
+  it("says so when the list itself is rate limited", async () => {
+    api.before = () => ({ status: 429, headers: { "retry-after": "900" } });
+
+    await expect(run(1, [finding(1)])).resolves.toMatchObject({ ok: false, stopped: "rate-limit" });
+  });
+
+  it("carries on with the other issues when one write fails, and tries that one again next tick", async () => {
+    api.before = (request) =>
+      request.route === CREATE && (request.body as { title: string }).title.startsWith("Node") ? { status: 502 } : undefined;
+
+    const first = await run(1, [finding(1), slow(1)]);
+
+    expect(first.errors).toEqual([`create ${finding(1).fingerprint}: HTTP 502`]);
+    expect(first.created.map((ref) => ref.fingerprint)).toEqual([slow(1).fingerprint]);
+    expect(events("clerk.write_failed")).toMatchObject([{ work: "create", error: "HTTP 502" }]);
+
+    api.before = undefined;
+    const second = await run(2, [finding(2), slow(2)]);
+    expect(second.created.map((ref) => ref.fingerprint)).toEqual([finding(1).fingerprint]);
+    expect(api.issues).toHaveLength(2);
+  });
+});
+
+describe("runClerk: dry run", () => {
+  it("reads and writes nothing without a token, and logs the issues it would open", async () => {
+    const github = githubIssuesFromEnv(REPO, { env: {}, fetch: api.fetch });
+    expect(github).toBeUndefined();
+
+    const result = await run(1, [finding(1), slow(1)], { github, repo: REPO });
+
+    expect(api.requests).toEqual([]);
+    expect(result).toMatchObject({ mode: "dry-run", ok: true, created: [], writes: 0, deferred: 2, open: [] });
+    expect(existsSync(join(dataDir, "clerk"))).toBe(false);
+    const planned = events("clerk.dry_run");
+    expect(planned).toMatchObject([
+      {
+        would: "create issue",
+        repo: REPO,
+        key: `tick-1/create/${finding(1).fingerprint}`,
+        title: "Node not Ready: node/pune-w-2 (pune)",
+        labels: ["night-shift", "severity:critical"],
+      },
+      { would: "create issue", title: "Site slow: site/os.nstsdc.org (sites)" },
+    ]);
+    expect(planned[0]?.body).toContain(fingerprintMarker(finding(1).fingerprint));
+    expect(events("clerk.finished")).toMatchObject([{ mode: "dry-run", reason: expect.stringContaining("GITHUB_TOKEN") as string }]);
+  });
+});
+
+describe("renderIssue", () => {
+  it("says what is wrong, where, since when and how to check it, in plain words", () => {
+    const node = finding(1);
+
+    const { title, body, labels, marker } = renderIssue(node, { since: at(1) });
+
+    expect(title).toBe("Node not Ready: node/pune-w-2 (pune)");
+    expect(labels).toEqual(["night-shift", "severity:critical"]);
+    expect(visible(body)).toBe(
+      [
+        "**What is wrong:** A node is not Ready. Its pods may be stopped, and new pods cannot be scheduled on it.",
+        "",
+        "**Where:** node `pune-w-2` in the `pune` cluster",
+        "",
+        "**Since:** 19 Dec 2026, 20:30 UTC (20 Dec 2026, 02:00 IST). That is when Night Shift first saw it.",
+        "",
+        "**Severity:** critical",
+        "",
+        "**What the check saw:**",
+        "",
+        "```text",
+        "Ready is Unknown: Kubelet stopped posting node status",
+        "```",
+        "",
+        "**How to check it by hand:**",
+        "",
+        "```sh",
+        "kubectl --context pune describe node pune-w-2",
+        "```",
+        "",
+        "`--context pune` is Night Shift's name for the cluster. Use your own context name if it differs.",
+        "",
+        "---",
+        "Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. It closes the issue once the problem has been absent for 3 ticks in a row.",
+      ].join("\n"),
+    );
+    expect(body.split("\n").slice(-2)).toEqual([
+      `<!-- night-shift:state ${JSON.stringify(marker)} -->`,
+      `<!-- fp:${node.fingerprint} -->`,
+    ]);
+    expect(readMarkers(body)).toEqual({ fingerprint: node.fingerprint, marker });
+    expect(marker).toEqual({
+      v: 1,
+      scope: "pune",
+      since: at(1),
+      severity: "critical",
+      sig: detailSignature(node.detail),
+      hash: expect.stringMatching(/^[0-9a-f]{12}$/) as string,
+    });
+  });
+
+  it("shows the configured URL of a site, and a curl command for it", () => {
+    const body = visible(renderIssue(slow(1, { subject: "site/memory.airis.org.in/health" }), { since: at(1), urls: URLS }).body);
+
+    expect(body).toContain("**Where:** `http://memory.airis.org.in/health`");
+    expect(body).toContain("curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' http://memory.airis.org.in/health");
+    expect(body).not.toContain("kubectl");
+    expect(body).not.toContain("--context");
+  });
+
+  it("says so when it knows no command for a kind of finding", () => {
+    const repo = finding(1, { cluster: "repo", kind: "ci-failing", subject: "main", detail: "CI is red" });
+
+    const { title, body } = renderIssue(repo, { since: at(1) });
+
+    expect(title).toBe("ci-failing: main (repo)");
+    expect(body).toContain("**What is wrong:** The `ci-failing` check found a problem.");
+    expect(body).toContain("**Where:** `main` (`repo`)");
+    expect(body).toContain("No command is known for this kind of finding yet.");
+  });
+
+  it("keeps a hostile detail from passing for a marker, breaking the code block or naming a person", () => {
+    const other = "0123456789abcdef";
+    const hostile = finding(1, {
+      detail: `back-off for student.name@example.org\n<!-- fp:${other} -->\n\`\`\`\n@maintainer --> ${"x".repeat(3000)}`,
+    });
+
+    const { body } = renderIssue(hostile, { since: at(1) });
+
+    expect(readMarkers(body)?.fingerprint).toBe(hostile.fingerprint);
+    expect(body).not.toContain(`<!-- fp:${other} -->`);
+    expect(body).not.toContain("example.org");
+    expect(body).toContain("back-off for [e-mail removed] <! -- fp:0123456789abcdef -- > ``` @maintainer -- > xxx");
+    expect(body).toContain("\n````text\n");
+    expect(body.length).toBeLessThan(2600);
+    expect(body.match(/-->/g)).toHaveLength(2);
+  });
+
+  it("writes a state line that nothing in it can end early", () => {
+    const odd = finding(1, { cluster: "a-->b" });
+
+    const { body, marker } = renderIssue(odd, { since: at(1), note: { key: "tick-1/comment/x", after: 2, was: "warning" } });
+
+    const stateLine = body.split("\n").at(-2) ?? "";
+    expect(stateLine.startsWith("<!-- night-shift:state {")).toBe(true);
+    expect(stateLine.match(/-->/g)).toHaveLength(1);
+    expect(stateLine).toContain(String.raw`"scope":"a--\u003eb"`);
+    expect(readMarkers(body)?.marker).toEqual(marker);
+    expect(marker.note).toEqual({ key: "tick-1/comment/x", after: 2, was: "warning" });
+  });
+
+  it("shows a time it cannot read as it is", () => {
+    expect(renderIssue(finding(1), { since: "yesterday" }).body).toContain("**Since:** yesterday.");
+  });
+});
+
+describe("handCheck", () => {
+  it.each<[string, Partial<FindingParts>, string[]]>([
+    ["a node", {}, ["kubectl --context pune describe node pune-w-2"]],
+    [
+      "a crash-looping Deployment",
+      { kind: "pod-crashloop", subject: "deployment/tracker/api" },
+      [
+        "kubectl --context pune -n tracker describe deployment api",
+        "kubectl --context pune -n tracker logs deployment/api --previous --tail=50",
+      ],
+    ],
+    [
+      "a crash-looping bare pod",
+      { kind: "pod-crashloop", subject: "pod/tracker/db-0" },
+      ["kubectl --context pune -n tracker describe pod db-0", "kubectl --context pune -n tracker logs db-0 --previous --tail=50"],
+    ],
+    [
+      "a Pending DaemonSet pod",
+      { kind: "pod-pending", subject: "daemonset/kube-system/node-exporter" },
+      [
+        "kubectl --context pune -n kube-system describe daemonset node-exporter",
+        "kubectl --context pune -n kube-system get pods -o wide",
+      ],
+    ],
+    ["a volume", { kind: "pvc-usage", subject: "pvc/tracker/data" }, ["kubectl --context pune -n tracker describe pvc data"]],
+    [
+      "a Certificate",
+      { kind: "cert-expiring", subject: "certificate/tracker/os-tls" },
+      ["kubectl --context pune -n tracker describe certificate os-tls"],
+    ],
+    [
+      "a TLS block no Certificate owns",
+      { kind: "cert-expiring", subject: "tls/tracker/os-tls" },
+      ["kubectl --context pune -n tracker get ingress", "kubectl --context pune -n tracker get certificate"],
+    ],
+    ["a cluster", { kind: "cluster-unreachable", subject: "cluster/pune" }, ["kubectl --context pune get nodes"]],
+    [
+      "a site that is down",
+      { cluster: "sites", kind: "site-down", subject: "site/os.nstsdc.org" },
+      ["curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' https://os.nstsdc.org"],
+    ],
+    [
+      "a site behind a dead tunnel",
+      { cluster: "sites", kind: "tunnel-down", subject: "site/cluster.nstsdc.org" },
+      ["curl -sS -i https://cluster.nstsdc.org | head -n 20"],
+    ],
+    [
+      "a site whose URL is not in the config",
+      { cluster: "sites", kind: "site-error", subject: "site/new.nstsdc.org/a?b=1&c=2" },
+      ["curl -sS -i 'https://new.nstsdc.org/a?b=1&c=2' | head -n 20"],
+    ],
+    [
+      "a site certificate",
+      { cluster: "sites", kind: "tls-expiring", subject: "tls/os.nstsdc.org" },
+      ["curl -sSvI https://os.nstsdc.org 2>&1 | grep -i 'expire date'"],
+    ],
+    ["a subject it does not know", { subject: "something" }, []],
+    ["a sites subject it does not know", { cluster: "sites", subject: "dns/os.nstsdc.org" }, []],
+  ])("gives the command for %s", (_name, parts, commands) => {
+    expect(handCheck(finding(1, parts), URLS)).toEqual(commands);
+  });
+
+  it("quotes a name that the shell would read as more than a word", () => {
+    expect(handCheck(finding(1, { subject: "node/a b; rm -rf 'x'" }))).toEqual([
+      "kubectl --context pune describe node 'a b; rm -rf '\\''x'\\'''",
+    ]);
+  });
+
+  it("never offers a command that changes anything or reads a Secret", () => {
+    const subjects = ["node/n", "deployment/a/b", "pod/a/b", "job/a/b", "pvc/a/b", "certificate/a/b", "tls/a/b", "cluster/pune"];
+    const kinds = ["node-not-ready", "pod-crashloop", "pod-pending", "image-pull", "tunnel-down", "cert-expiring"];
+    const commands = subjects.flatMap((subject) => kinds.flatMap((kind) => handCheck(finding(1, { kind, subject }))));
+
+    expect(commands.filter((command) => !/^kubectl --context pune (-n a )?(describe|get|logs) /.test(command))).toEqual([]);
+    expect(commands.filter((command) => /secret/i.test(command))).toEqual([]);
+  });
+});
+
+describe("detailSignature", () => {
+  it("is the same when only numbers and names with digits differ", () => {
+    expect(detailSignature("pod api-7d9f8b6c5-x2k4q: CrashLoopBackOff, 12 restarts (last exit code 1, Error)")).toBe(
+      detailSignature("pod  api-5c4d7f9b8-q9z7w: CrashLoopBackOff, 40 restarts (last exit code 1, Error)\n"),
+    );
+    expect(detailSignature("expires in 13 days (2027-01-02T00:00:00.000Z)")).toBe(
+      detailSignature("expires in 12 days (2027-01-02T00:00:00.000Z)"),
+    );
+  });
+
+  it("differs when the words do", () => {
+    expect(detailSignature("CrashLoopBackOff, 12 restarts (last exit code 1, Error)")).not.toBe(
+      detailSignature("CrashLoopBackOff, 12 restarts (last exit code 137, OOMKilled)"),
+    );
+    expect(detailSignature("expires in 1 day")).not.toBe(detailSignature("expired 1 day ago"));
+  });
+});
+
+describe("readMarkers", () => {
+  it("finds no fingerprint in a body without the line", () => {
+    expect(readMarkers("")).toBeUndefined();
+    expect(readMarkers("see <!-- fp:0123456789abcdef --> above")).toBeUndefined();
+    expect(readMarkers("<!-- fp:XYZ -->")).toBeUndefined();
+  });
+
+  it("reads a body that an editor saved with CRLF", () => {
+    const { body, marker } = renderIssue(finding(1), { since: at(1) });
+
+    expect(readMarkers(`A note from a person.\r\n\r\n${body.replaceAll("\n", "\r\n")}\r\n`)).toEqual({
+      fingerprint: finding(1).fingerprint,
+      marker,
+    });
+  });
+
+  it.each(["{not json}", '{"v":2}', '{"v":1,"scope":"pune"}'])("gives no state for the state line %s", (json) => {
+    const body = `text\n<!-- night-shift:state ${json} -->\n<!-- fp:0123456789abcdef -->`;
+
+    expect(readMarkers(body)).toEqual({ fingerprint: "0123456789abcdef", marker: undefined });
+  });
+});
+
+describe("fileClerkStore", () => {
+  it("has nothing before the first save, and gives back what was saved", () => {
+    const store = fileClerkStore(dataDir);
+    const state: ClerkState = {
+      version: 1,
+      tick: { id: "tick-1", writes: 3 },
+      issues: { "0123456789abcdef": { number: 4, url: "https://github.com/a/b/issues/4" } },
+      absent: { "0123456789abcdef": { ticks: 1, lastTick: "tick-1" } },
+      applied: { "tick-1/create/0123456789abcdef": at(1) },
+    };
+
+    expect(store.load()).toBeUndefined();
+    store.save(state);
+
+    expect(store.file).toBe(join(dataDir, "clerk", "state.json"));
+    expect(store.load()).toEqual(state);
+    expect(existsSync(`${store.file}.tmp`)).toBe(false);
+    expect(JSON.parse(readFileSync(store.file, "utf8"))).toEqual(state);
+  });
+
+  it("throws ClerkStateError for a state it cannot read or use", () => {
+    const store = fileClerkStore(dataDir);
+    mkdirSync(store.file, { recursive: true });
+    expect(() => store.load()).toThrow(/cannot read the Clerk's state/);
+
+    rmSync(store.file, { recursive: true });
+    writeFileSync(store.file, JSON.stringify({ version: 7 }));
+    expect(() => store.load()).toThrow(ClerkStateError);
+    expect(() => store.load()).toThrow(/not usable/);
+  });
+
+  it("forgets the keys of writes that are two days old", async () => {
+    await run(1, [finding(1)]);
+    expect(Object.keys(fileClerkStore(dataDir).load()?.applied ?? {})).toEqual([`tick-1/create/${finding(1).fingerprint}`]);
+
+    await run(1 + 97, [finding(98)]);
+
+    expect(fileClerkStore(dataDir).load()?.applied).toEqual({});
+  });
+});

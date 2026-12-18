@@ -1,0 +1,978 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
+import type { Finding, Severity } from "../findings.ts";
+import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
+import {
+  GitHubError,
+  GitHubRateLimitError,
+  type GitHubIssues,
+  type Issue,
+  type IssuePatch,
+  type LabelSpec,
+} from "../tools/github.ts";
+
+/**
+ * The Clerk. Once per tick it makes the open `night-shift` issues match the verified Findings:
+ * one issue per fingerprint, opened when the problem is new, rewritten when it changes, closed
+ * when it has been absent for three ticks. Plain code, no model.
+ *
+ * GitHub is the record. Each tick starts by listing the open issues, and everything the Clerk
+ * needs to know about an issue is in two hidden lines at the end of its body: the fingerprint
+ * and a small state object. So a tick that runs twice, a process killed between two writes and
+ * a lost state file all end the same way: the second look finds the work done and writes nothing.
+ * The local state file adds what GitHub cannot hold: how many ticks a problem has been absent,
+ * how many writes this tick has used, and the keys of the writes already made.
+ */
+
+export const NIGHT_SHIFT_LABEL = "night-shift";
+/** The hard ceiling on GitHub writes in one tick, re-runs of that tick included. */
+export const MAX_WRITES_PER_TICK = 20;
+export const CLOSE_AFTER_ABSENT_TICKS = 3;
+
+const SEVERITY_LABEL_PREFIX = "severity:";
+const LABELS = new Map<string, LabelSpec>(
+  [
+    { name: NIGHT_SHIFT_LABEL, color: "1d76db", description: "Filed by Night Shift: one issue per problem" },
+    { name: `${SEVERITY_LABEL_PREFIX}critical`, color: "b60205", description: "Night Shift: something is down" },
+    { name: `${SEVERITY_LABEL_PREFIX}warning`, color: "fbca04", description: "Night Shift: will become a problem" },
+    { name: `${SEVERITY_LABEL_PREFIX}info`, color: "c5def5", description: "Night Shift: worth knowing" },
+  ].map((label) => [label.name, label]),
+);
+
+/** A cluster that could not be read tells nothing about its other problems: they are unknown, not gone. */
+const BLIND_KINDS = new Set(["cluster-unreachable", "cluster-read-failed"]);
+
+const TICK_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const FINGERPRINT = /^[0-9a-f]{16}$/;
+const LEDGER_KEEP_MS = 48 * 3_600_000;
+const IST_OFFSET_MS = 330 * 60_000;
+const MAX_DETAIL_CHARS = 1500;
+const MAX_TITLE_CHARS = 200;
+const SEVERITY_ORDER: Readonly<Record<Severity, number>> = { critical: 0, warning: 1, info: 2 };
+
+// --- what goes in and comes out ---
+
+export interface ClerkTick {
+  /**
+   * Names the tick across restarts, for example its start time. A re-run after a crash must pass
+   * the same id: it is part of every idempotency key and the write budget is counted against it.
+   * Letters, digits, dot, dash, underscore and colon.
+   */
+  readonly id: string;
+  /** The time of the tick, not the wall clock: a re-run passes the same time. */
+  readonly now: Date;
+  /** The verified Findings of this tick. All of them: a fingerprint that is missing counts as absent. */
+  readonly findings: readonly Finding[];
+  /**
+   * Scopes (`Finding.cluster` values) whose check did not run or did not finish this tick. Their
+   * open issues are left alone: not counted as absent, not closed. A scope with a
+   * `cluster-unreachable` or `cluster-read-failed` Finding is treated this way without being listed.
+   */
+  readonly uncheckedScopes?: readonly string[];
+}
+
+export type ClerkLog = Pick<RunLog, "info" | "warn" | "error">;
+
+export interface ClerkDeps {
+  /** Undefined (no `GITHUB_TOKEN`) means a dry run: nothing is read or written, the plan is logged. */
+  readonly github?: GitHubIssues | undefined;
+  /** For the dry-run log line only. A live run takes the repository from `github`. */
+  readonly repo?: string;
+  /** Default: `fileClerkStore()`, under `$DATA_DIR`. */
+  readonly store?: ClerkStore;
+  /** Default: the run log. */
+  readonly log?: ClerkLog;
+  /** The configured site URLs, so a site issue shows the exact URL (a subject has no scheme). */
+  readonly urls?: readonly string[];
+  /** Default and ceiling: 20. */
+  readonly maxWritesPerTick?: number;
+  /** Default: 3. */
+  readonly closeAfterAbsentTicks?: number;
+}
+
+export interface IssueRef {
+  readonly fingerprint: string;
+  readonly number: number;
+  readonly url: string;
+}
+
+/** Plain JSON, with no token and no issue text, so it can be a workflow step's output. */
+export interface ClerkResult {
+  readonly tickId: string;
+  readonly mode: "live" | "dry-run";
+  /** False when the open issues could not be listed, so nothing was done. */
+  readonly ok: boolean;
+  readonly created: readonly IssueRef[];
+  /** Issues whose text or labels were rewritten. */
+  readonly updated: readonly IssueRef[];
+  readonly commented: readonly IssueRef[];
+  readonly closed: readonly IssueRef[];
+  /** Findings whose issue needed nothing. */
+  readonly unchanged: number;
+  /** Pieces of work left for the next tick, after the write budget or the rate limit stopped this one. */
+  readonly deferred: number;
+  /** Writes this tick has used so far, earlier runs of the same tick included. */
+  readonly writes: number;
+  readonly stopped?: "write-budget" | "rate-limit";
+  /** One line per failure, with a code and never a raw error text. */
+  readonly errors: readonly string[];
+  /** The open issue of every fingerprint, for the Reporter's links. Empty in a dry run. */
+  readonly open: readonly IssueRef[];
+}
+
+// --- local state ---
+
+const stateSchema = z.object({
+  version: z.literal(1),
+  /** The tick the write count belongs to. */
+  tick: z.object({ id: z.string(), writes: z.int().nonnegative() }),
+  /** The open issue of each fingerprint, as of the last tick. */
+  issues: z.record(z.string(), z.object({ number: z.int().positive(), url: z.string() })),
+  /** Ticks in a row a fingerprint with an open issue has been absent, and the last tick counted. */
+  absent: z.record(z.string(), z.object({ ticks: z.int().nonnegative(), lastTick: z.string() })),
+  /** The ledger: idempotency key of every write made, with the time of its tick. */
+  applied: z.record(z.string(), z.string()),
+});
+
+export type ClerkState = z.infer<typeof stateSchema>;
+
+/** Thrown by a store whose saved state is there but cannot be used. The Clerk then starts from GitHub alone. */
+export class ClerkStateError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ClerkStateError";
+  }
+}
+
+export interface ClerkStore {
+  /** The saved state, or undefined when there is none yet. */
+  load(): ClerkState | undefined;
+  /** Must be atomic: after a kill the old state or the new one is there, never half of one. */
+  save(state: ClerkState): void;
+}
+
+/** The state in `<dataDir>/clerk/state.json`, replaced in one step (write a tmp file, flush, rename). */
+export function fileClerkStore(dataDir: string = defaultDataDir()): ClerkStore & { readonly file: string } {
+  const file = join(dataDir, "clerk", "state.json");
+  return {
+    file,
+    load() {
+      let text: string;
+      try {
+        text = readFileSync(file, "utf8");
+      } catch (cause) {
+        if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+          return undefined;
+        }
+        throw new ClerkStateError(`${file}: cannot read the Clerk's state`, { cause });
+      }
+      try {
+        return stateSchema.parse(JSON.parse(text));
+      } catch (cause) {
+        throw new ClerkStateError(`${file}: the Clerk's state is not usable`, { cause });
+      }
+    },
+    save(state) {
+      mkdirSync(dirname(file), { recursive: true });
+      const tmp = `${file}.tmp`;
+      writeFileSync(tmp, JSON.stringify(state), { flush: true });
+      renameSync(tmp, file);
+    },
+  };
+}
+
+function emptyState(tickId: string): ClerkState {
+  return { version: 1, tick: { id: tickId, writes: 0 }, issues: {}, absent: {}, applied: {} };
+}
+
+// --- the hidden lines in an issue body ---
+
+const severitySchema = z.enum(["info", "warning", "critical"]);
+
+const noteSchema = z.object({
+  /** The idempotency key of the comment that tells about the last change. */
+  key: z.string(),
+  /** How many comments the issue had before that comment. More than this now: it was posted. */
+  after: z.int().nonnegative(),
+  /** The severity before the change, when the change was one of severity. */
+  was: severitySchema.optional(),
+});
+
+const markerSchema = z.object({
+  v: z.literal(1),
+  /** `Finding.cluster`. */
+  scope: z.string(),
+  /** The earliest `firstSeen` of this problem. */
+  since: z.string(),
+  severity: severitySchema,
+  /** `detailSignature` of the detail. A change here or in the severity earns a comment. */
+  sig: z.string(),
+  /** A hash of the visible text. A change here means the body has to be rewritten. */
+  hash: z.string(),
+  note: noteSchema.optional(),
+});
+
+export type IssueNote = z.infer<typeof noteSchema>;
+export type IssueMarker = z.infer<typeof markerSchema>;
+
+const FINGERPRINT_LINE = /^<!-- fp:([0-9a-f]{16}) -->[ \t\r]*$/gm;
+const STATE_LINE = /^<!-- night-shift:state (\{.*\}) -->[ \t\r]*$/gm;
+
+/** The line the Clerk finds an issue by. */
+export function fingerprintMarker(fingerprint: string): string {
+  return `<!-- fp:${fingerprint} -->`;
+}
+
+function stateMarker(marker: IssueMarker): string {
+  // No `>` and no `<` in the JSON, so nothing in it can end the comment.
+  const json = JSON.stringify(marker).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+  return `<!-- night-shift:state ${json} -->`;
+}
+
+/**
+ * The fingerprint an issue body is filed under and its state, or undefined when the body has no
+ * fingerprint line. The last such line counts. A state line that is missing or was edited into
+ * something else gives `marker: undefined`: the Clerk then rewrites the body and says nothing.
+ */
+export function readMarkers(body: string): { fingerprint: string; marker: IssueMarker | undefined } | undefined {
+  const fingerprint = [...body.matchAll(FINGERPRINT_LINE)].at(-1)?.[1];
+  if (fingerprint === undefined) {
+    return undefined;
+  }
+  const json = [...body.matchAll(STATE_LINE)].at(-1)?.[1];
+  let marker: IssueMarker | undefined;
+  if (json !== undefined) {
+    try {
+      marker = markerSchema.parse(JSON.parse(json));
+    } catch {
+      marker = undefined;
+    }
+  }
+  return { fingerprint, marker };
+}
+
+function shortHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
+/**
+ * What decides whether a changed detail is worth a comment. Every word with a digit in it counts
+ * as the same word: `12 restarts` and `13 restarts`, `Pending for 40 min` and `70 min`, a pod name
+ * with a new hash. Details carry counts and ages that move on every tick, and a comment per tick
+ * is the spam nobody reads. The issue text itself always shows the detail as it is now.
+ */
+export function detailSignature(detail: string): string {
+  const words = detail
+    .trim()
+    .split(/\s+/)
+    .map((word) => (/\d/.test(word) ? "#" : word));
+  return shortHash(words.join(" "));
+}
+
+// --- the issue text ---
+
+const WHAT_IS_WRONG = new Map<string, string>([
+  ["node-not-ready", "A node is not Ready. Its pods may be stopped, and new pods cannot be scheduled on it."],
+  ["pod-crashloop", "A container keeps crashing. Kubernetes waits longer before each restart (CrashLoopBackOff)."],
+  ["pod-restarts", "A pod restarts more often than it should."],
+  ["pod-pending", "A pod is stuck in Pending: it was not scheduled or cannot start."],
+  ["image-pull", "A pod cannot pull its container image, so it does not start."],
+  ["pvc-usage", "A volume is nearly full."],
+  ["cert-expiring", "A TLS certificate in the cluster is close to its expiry date, or past it."],
+  ["tunnel-down", "A Cloudflare tunnel is down. The sites behind it cannot be reached from outside."],
+  ["cluster-unreachable", "The Kubernetes API of this cluster does not answer. Night Shift cannot see inside it."],
+  ["cluster-read-failed", "Night Shift could not read part of this cluster, so its checks there are incomplete."],
+  ["site-down", "The site does not answer."],
+  ["site-error", "The site answers with a server error."],
+  ["no-backend", "The ingress has no ready pod to send this site's requests to."],
+  ["slow", "The site answers slowly."],
+  ["tls-expiring", "The site's TLS certificate is close to its expiry date, or past it."],
+]);
+
+const TITLES = new Map<string, string>([
+  ["node-not-ready", "Node not Ready"],
+  ["pod-crashloop", "Crash loop"],
+  ["pod-restarts", "Too many restarts"],
+  ["pod-pending", "Pod stuck in Pending"],
+  ["image-pull", "Image pull fails"],
+  ["pvc-usage", "Volume nearly full"],
+  ["cert-expiring", "Certificate expiring"],
+  ["tunnel-down", "Tunnel down"],
+  ["cluster-unreachable", "Cluster unreachable"],
+  ["cluster-read-failed", "Cluster read failed"],
+  ["site-down", "Site down"],
+  ["site-error", "Site error"],
+  ["no-backend", "No backend"],
+  ["slow", "Site slow"],
+  ["tls-expiring", "TLS certificate expiring"],
+]);
+
+const RESOURCE_NAMES = new Map<string, string>([
+  ["deployment", "Deployment"],
+  ["replicaset", "ReplicaSet"],
+  ["daemonset", "DaemonSet"],
+  ["job", "Job"],
+  ["pod", "pod"],
+  ["pvc", "PersistentVolumeClaim"],
+  ["certificate", "cert-manager Certificate"],
+  ["tls", "TLS secret"],
+]);
+
+const WORKLOADS = new Set(["deployment", "replicaset", "daemonset", "job", "pod"]);
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+
+function oneLine(text: string): string {
+  return text.replaceAll(/\s+/g, " ").trim();
+}
+
+/**
+ * A check's own words, made safe to publish: one line, no e-mail address (hard limit 4), nothing
+ * that could open or close an HTML comment and so pass for one of the hidden lines, and not too long.
+ */
+function plain(text: string): string {
+  const safe = oneLine(text).replaceAll(EMAIL, "[e-mail removed]").replaceAll("<!--", "<! --").replaceAll("-->", "-- >");
+  return safe.length > MAX_DETAIL_CHARS ? `${safe.slice(0, MAX_DETAIL_CHARS)}…` : safe;
+}
+
+/** A code block with a fence longer than any run of backticks inside, so the text cannot break out. */
+function fenced(language: string, text: string): string {
+  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}${language}\n${text}\n${fence}`;
+}
+
+function code(text: string): string {
+  return `\`${oneLine(text).replaceAll("`", "'")}\``;
+}
+
+/** One shell word, on one line. Kubernetes names and hosts pass as they are; anything else is single-quoted. */
+function sh(text: string): string {
+  const word = oneLine(text);
+  return /^[\w.,:/@%+=-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+function two(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function stamp(ms: number): string {
+  const date = new Date(ms);
+  const day = `${String(date.getUTCDate())} ${MONTHS[date.getUTCMonth()] ?? ""} ${String(date.getUTCFullYear())}`;
+  return `${day}, ${two(date.getUTCHours())}:${two(date.getUTCMinutes())}`;
+}
+
+/** `19 Dec 2026, 20:00 UTC (20 Dec 2026, 01:30 IST)`. The team reads IST, the logs are in UTC. */
+function when(iso: string): string {
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? oneLine(iso) : `${stamp(ms)} UTC (${stamp(ms + IST_OFFSET_MS)} IST)`;
+}
+
+type Target =
+  | { readonly type: "site"; readonly url: string }
+  | { readonly type: "site-tls"; readonly host: string }
+  | { readonly type: "node"; readonly name: string }
+  | { readonly type: "cluster" }
+  | { readonly type: "namespaced"; readonly resource: string; readonly namespace: string; readonly name: string }
+  | { readonly type: "other" };
+
+/** What a subject points at. The checks write `node/<name>`, `<resource>/<namespace>/<name>`, `site/<host><path>`, `tls/<host>`. */
+function targetOf(finding: Finding, urls: readonly string[]): Target {
+  const [head = "", ...rest] = finding.subject.split("/");
+  const [first, second] = rest;
+  if (finding.cluster === SITES_SCOPE) {
+    if (head === "site" && first !== undefined) {
+      const url = urls.find((candidate) => siteSubject(candidate) === finding.subject);
+      return { type: "site", url: url ?? `https://${rest.join("/")}` };
+    }
+    return head === "tls" && first !== undefined && rest.length === 1
+      ? { type: "site-tls", host: first }
+      : { type: "other" };
+  }
+  if (head === "node" && first !== undefined && rest.length === 1) {
+    return { type: "node", name: first };
+  }
+  if (head === "cluster") {
+    return { type: "cluster" };
+  }
+  return first !== undefined && second !== undefined && rest.length === 2
+    ? { type: "namespaced", resource: head, namespace: first, name: second }
+    : { type: "other" };
+}
+
+function whereOf(finding: Finding, target: Target): string {
+  const cluster = `the ${code(finding.cluster)} cluster`;
+  switch (target.type) {
+    case "site":
+      return code(target.url);
+    case "site-tls":
+      return `the certificate that ${code(target.host)} presents to visitors`;
+    case "node":
+      return `node ${code(target.name)} in ${cluster}`;
+    case "cluster":
+      return cluster;
+    case "namespaced": {
+      const resource = RESOURCE_NAMES.get(target.resource) ?? target.resource;
+      return `${resource} ${code(target.name)} in namespace ${code(target.namespace)}, ${cluster}`;
+    }
+    default:
+      return `${code(finding.subject)} (${code(finding.cluster)})`;
+  }
+}
+
+/**
+ * The commands a maintainer runs to see the problem for themselves. All of them only read.
+ * Empty for a kind of subject the Clerk does not know yet.
+ */
+export function handCheck(finding: Finding, urls: readonly string[] = []): string[] {
+  const target = targetOf(finding, urls);
+  const kubectl = `kubectl --context ${sh(finding.cluster)}`;
+  switch (target.type) {
+    case "site":
+      return finding.kind === "slow" || finding.kind === "site-down"
+        ? [`curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' ${sh(target.url)}`]
+        : [`curl -sS -i ${sh(target.url)} | head -n 20`];
+    case "site-tls":
+      return [`curl -sSvI ${sh(`https://${target.host}`)} 2>&1 | grep -i 'expire date'`];
+    case "node":
+      return [`${kubectl} describe node ${sh(target.name)}`];
+    case "cluster":
+      return [`${kubectl} get nodes`];
+    case "namespaced": {
+      const namespaced = `${kubectl} -n ${sh(target.namespace)}`;
+      if (target.resource === "tls") {
+        // The expiry is in the certificate inside the Secret, and nobody is told to read a Secret.
+        return [`${namespaced} get ingress`, `${namespaced} get certificate`];
+      }
+      const commands = [`${namespaced} describe ${sh(target.resource)} ${sh(target.name)}`];
+      if (WORKLOADS.has(target.resource)) {
+        const pods = target.resource === "pod" ? target.name : `${target.resource}/${target.name}`;
+        commands.push(
+          finding.kind === "pod-crashloop"
+            ? `${namespaced} logs ${sh(pods)} --previous --tail=50`
+            : `${namespaced} get pods -o wide`,
+        );
+      }
+      return commands;
+    }
+    default:
+      return [];
+  }
+}
+
+export interface RenderOptions {
+  /** The earliest `firstSeen` known for the problem. */
+  readonly since: string;
+  readonly note?: IssueNote | undefined;
+  readonly urls?: readonly string[];
+  readonly closeAfterAbsentTicks?: number;
+}
+
+export interface RenderedIssue {
+  readonly title: string;
+  readonly body: string;
+  readonly labels: string[];
+  readonly marker: IssueMarker;
+}
+
+/** The issue for a Finding: what is wrong, where, since when, how to check it by hand, and the two hidden lines. */
+export function renderIssue(finding: Finding, options: RenderOptions): RenderedIssue {
+  const urls = options.urls ?? [];
+  const closeAfter = options.closeAfterAbsentTicks ?? CLOSE_AFTER_ABSENT_TICKS;
+  const target = targetOf(finding, urls);
+  const commands = handCheck(finding, urls);
+  const usesKubectl = commands.some((command) => command.startsWith("kubectl"));
+
+  const check =
+    commands.length === 0
+      ? ["No command is known for this kind of finding yet. The lines above are what the check saw."]
+      : [
+          fenced("sh", commands.join("\n")),
+          ...(usesKubectl
+            ? ["", `${code(`--context ${finding.cluster}`)} is Night Shift's name for the cluster. Use your own context name if it differs.`]
+            : []),
+        ];
+
+  const visible = [
+    `**What is wrong:** ${WHAT_IS_WRONG.get(finding.kind) ?? `The ${code(finding.kind)} check found a problem.`}`,
+    "",
+    `**Where:** ${whereOf(finding, target)}`,
+    "",
+    `**Since:** ${when(options.since)}. That is when Night Shift first saw it.`,
+    "",
+    `**Severity:** ${finding.severity}`,
+    "",
+    "**What the check saw:**",
+    "",
+    fenced("text", plain(finding.detail)),
+    "",
+    "**How to check it by hand:**",
+    "",
+    ...check,
+    "",
+    "---",
+    `Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. ` +
+      `It closes the issue once the problem has been absent for ${String(closeAfter)} ticks in a row.`,
+  ].join("\n");
+
+  const marker: IssueMarker = {
+    v: 1,
+    scope: finding.cluster,
+    since: options.since,
+    severity: finding.severity,
+    sig: detailSignature(finding.detail),
+    hash: shortHash(visible),
+    ...(options.note === undefined ? {} : { note: options.note }),
+  };
+  const title = oneLine(`${TITLES.get(finding.kind) ?? finding.kind}: ${finding.subject} (${finding.cluster})`);
+  return {
+    title: title.length > MAX_TITLE_CHARS ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title,
+    body: `${visible}\n\n${stateMarker(marker)}\n${fingerprintMarker(finding.fingerprint)}`,
+    labels: [NIGHT_SHIFT_LABEL, `${SEVERITY_LABEL_PREFIX}${finding.severity}`],
+    marker,
+  };
+}
+
+function changeComment(finding: Finding, note: IssueNote): string {
+  const headline =
+    note.was === undefined || note.was === finding.severity
+      ? `**The finding changed.** The severity is still ${finding.severity}.`
+      : `**The severity changed from ${note.was} to ${finding.severity}.**`;
+  return [
+    headline,
+    "",
+    "What the check sees now:",
+    "",
+    fenced("text", plain(finding.detail)),
+    "",
+    `<!-- night-shift:key ${note.key} -->`,
+  ].join("\n");
+}
+
+// --- one tick ---
+
+type Work =
+  | { readonly type: "create"; readonly rank: number; readonly fingerprint: string; readonly finding: Finding }
+  | {
+      readonly type: "update";
+      readonly rank: number;
+      readonly fingerprint: string;
+      readonly finding: Finding;
+      readonly issue: Issue;
+      readonly patch: IssuePatch | undefined;
+      /** The comment to post, when one is due. */
+      readonly note: IssueNote | undefined;
+    }
+  | {
+      readonly type: "close";
+      readonly rank: number;
+      readonly fingerprint: string;
+      readonly issue: Issue;
+      readonly reason: "absent" | "duplicate";
+      /** The line put on top of the body, so the issue says why it was closed. */
+      readonly why: string;
+    };
+
+class WriteBudgetSpent extends Error {}
+
+interface Tally {
+  created: IssueRef[];
+  updated: IssueRef[];
+  commented: IssueRef[];
+  closed: IssueRef[];
+  unchanged: number;
+  deferred: number;
+  stopped: "write-budget" | "rate-limit" | undefined;
+  errors: string[];
+}
+
+function newTally(): Tally {
+  return { created: [], updated: [], commented: [], closed: [], unchanged: 0, deferred: 0, stopped: undefined, errors: [] };
+}
+
+function resultOf(
+  tickId: string,
+  mode: ClerkResult["mode"],
+  ok: boolean,
+  tally: Tally,
+  writes: number,
+  open: readonly IssueRef[],
+): ClerkResult {
+  const { stopped, ...rest } = tally;
+  return { tickId, mode, ok, ...rest, writes, open, ...(stopped === undefined ? {} : { stopped }) };
+}
+
+/** One Finding per fingerprint, the most severe when the Verifier let two through, critical first. */
+function distinct(findings: readonly Finding[], log: ClerkLog, tickId: string): Finding[] {
+  const byFingerprint = new Map<string, Finding>();
+  for (const finding of findings) {
+    if (!FINGERPRINT.test(finding.fingerprint)) {
+      // Its issue could never be found again, so every tick would open a new one.
+      log.error("clerk.finding_skipped", { tickId, kind: finding.kind, reason: "malformed fingerprint" });
+      continue;
+    }
+    const known = byFingerprint.get(finding.fingerprint);
+    if (known === undefined || SEVERITY_ORDER[finding.severity] < SEVERITY_ORDER[known.severity]) {
+      byFingerprint.set(finding.fingerprint, finding);
+    }
+  }
+  return [...byFingerprint.values()].sort(
+    (a, b) =>
+      SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || a.fingerprint.localeCompare(b.fingerprint),
+  );
+}
+
+function earliest(a: string, b: string): string {
+  const [timeA, timeB] = [Date.parse(a), Date.parse(b)];
+  if (Number.isNaN(timeB)) {
+    return a;
+  }
+  return Number.isNaN(timeA) || timeB < timeA ? b : a;
+}
+
+function sameLabels(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.toSorted().join("\n") === b.toSorted().join("\n");
+}
+
+/** The labels an issue should carry: whatever people put on it, ours, and the one severity that holds now. */
+function wantedLabels(current: readonly string[], severity: Severity): string[] {
+  const kept = current.filter((label) => !label.startsWith(SEVERITY_LABEL_PREFIX) && label !== NIGHT_SHIFT_LABEL);
+  return [NIGHT_SHIFT_LABEL, `${SEVERITY_LABEL_PREFIX}${severity}`, ...new Set(kept)];
+}
+
+function loadState(store: ClerkStore, tick: ClerkTick, log: ClerkLog): ClerkState {
+  let saved: ClerkState | undefined;
+  try {
+    saved = store.load();
+  } catch (error) {
+    if (!(error instanceof ClerkStateError)) {
+      throw error;
+    }
+    // GitHub is the record. What is lost is the absent counts, which start again from zero.
+    log.warn("clerk.state_unreadable", { tickId: tick.id, error: error.message });
+  }
+  const state = saved ?? emptyState(tick.id);
+  if (state.tick.id !== tick.id) {
+    state.tick = { id: tick.id, writes: 0 };
+  }
+  const cutoff = tick.now.getTime() - LEDGER_KEEP_MS;
+  state.applied = Object.fromEntries(
+    Object.entries(state.applied).filter(([, at]) => {
+      const time = Date.parse(at);
+      return Number.isNaN(time) || time >= cutoff;
+    }),
+  );
+  return state;
+}
+
+function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], log: ClerkLog): ClerkResult {
+  // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
+  for (const finding of findings) {
+    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen });
+    log.info("clerk.dry_run", {
+      tickId: tick.id,
+      would: "create issue",
+      repo: deps.repo,
+      key: `${tick.id}/create/${finding.fingerprint}`,
+      fingerprint: finding.fingerprint,
+      title: issue.title,
+      labels: issue.labels,
+      body: issue.body,
+    });
+  }
+  const result = resultOf(tick.id, "dry-run", true, { ...newTally(), deferred: findings.length }, 0, []);
+  log.info("clerk.finished", { ...result, reason: "GITHUB_TOKEN is not set: nothing was read or written" });
+  return result;
+}
+
+function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "closeAfterAbsentTicks"> {
+  return {
+    ...(deps.urls === undefined ? {} : { urls: deps.urls }),
+    ...(deps.closeAfterAbsentTicks === undefined ? {} : { closeAfterAbsentTicks: deps.closeAfterAbsentTicks }),
+  };
+}
+
+/**
+ * One tick of the Clerk. Safe to run again with the same tick: the second run reads what the first
+ * one wrote and writes nothing.
+ *
+ * It does not reject for anything GitHub does. A list that fails gives `ok: false`; a write that
+ * fails is in `errors` and is tried again by the next tick, which plans from GitHub afresh. It
+ * does reject when the local state cannot be saved, because then the write budget cannot be kept.
+ */
+export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<ClerkResult> {
+  if (!TICK_ID.test(tick.id)) {
+    throw new TypeError(`clerk: invalid tick id ${JSON.stringify(tick.id)}`);
+  }
+  const log = deps.log ?? createRunLog();
+  const findings = distinct(tick.findings, log, tick.id);
+  const { github } = deps;
+  if (github === undefined) {
+    return dryRun(tick, deps, findings, log);
+  }
+
+  const store = deps.store ?? fileClerkStore();
+  const closeAfter = deps.closeAfterAbsentTicks ?? CLOSE_AFTER_ABSENT_TICKS;
+  const maxWrites = Math.min(deps.maxWritesPerTick ?? MAX_WRITES_PER_TICK, MAX_WRITES_PER_TICK);
+  const rendering = renderDefaults(deps);
+  const at = tick.now.toISOString();
+  const state = loadState(store, tick, log);
+  const tally = newTally();
+  const base = { tickId: tick.id, repo: github.repo };
+
+  // --- read ---
+
+  let listed: Issue[];
+  try {
+    listed = await github.listIssues({ label: NIGHT_SHIFT_LABEL, state: "open" });
+  } catch (error) {
+    if (!(error instanceof GitHubError)) {
+      throw error;
+    }
+    // Without the list nothing can be told apart from a duplicate, so nothing is written.
+    tally.errors.push(`list issues: ${error.reason}`);
+    tally.deferred = findings.length;
+    if (error instanceof GitHubRateLimitError) {
+      tally.stopped = "rate-limit";
+    }
+    const result = resultOf(tick.id, "live", false, tally, state.tick.writes, []);
+    log.error("clerk.finished", { ...base, ...result });
+    return result;
+  }
+
+  /** The open issues of each fingerprint, oldest first. More than one means a duplicate got through. */
+  const tracked = new Map<string, { issue: Issue; marker: IssueMarker | undefined }[]>();
+  for (const issue of listed.toSorted((a, b) => a.number - b.number)) {
+    const markers = readMarkers(issue.body);
+    if (markers !== undefined) {
+      tracked.set(markers.fingerprint, [...(tracked.get(markers.fingerprint) ?? []), { issue, marker: markers.marker }]);
+    }
+  }
+
+  // --- plan ---
+
+  const applied = (key: string): boolean => Object.hasOwn(state.applied, key);
+  const present = new Map(findings.map((finding) => [finding.fingerprint, finding]));
+  const blind = new Set([
+    ...(tick.uncheckedScopes ?? []),
+    ...findings.filter((finding) => BLIND_KINDS.has(finding.kind)).map((finding) => finding.cluster),
+  ]);
+  const plan: Work[] = [];
+  const absent: ClerkState["absent"] = {};
+
+  for (const finding of findings) {
+    if (!tracked.has(finding.fingerprint)) {
+      plan.push({ type: "create", rank: 0, fingerprint: finding.fingerprint, finding });
+    }
+  }
+
+  for (const [fingerprint, [first, ...duplicates]] of tracked) {
+    if (first === undefined) {
+      continue;
+    }
+    const { issue, marker } = first;
+    for (const duplicate of duplicates) {
+      plan.push({
+        type: "close",
+        rank: 5,
+        fingerprint,
+        issue: duplicate.issue,
+        reason: "duplicate",
+        why: `> **Closed by Night Shift:** this is a duplicate of #${String(issue.number)}, which tracks the same problem.`,
+      });
+    }
+
+    const finding = present.get(fingerprint);
+    if (finding !== undefined) {
+      const changed =
+        marker !== undefined &&
+        (marker.severity !== finding.severity || marker.sig !== detailSignature(finding.detail));
+      const note: IssueNote | undefined = changed
+        ? {
+            key: `${tick.id}/comment/${fingerprint}`,
+            after: issue.comments,
+            ...(marker.severity === finding.severity ? {} : { was: marker.severity }),
+          }
+        : marker?.note;
+      const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
+      const rendered = renderIssue(finding, { ...rendering, since, note });
+      const labels = wantedLabels(issue.labels, finding.severity);
+      const rewrite = marker?.hash !== rendered.marker.hash;
+      const relabel = !sameLabels(labels, issue.labels);
+      const patch: IssuePatch | undefined =
+        rewrite || relabel ? { ...(rewrite ? { body: rendered.body } : {}), ...(relabel ? { labels } : {}) } : undefined;
+      // Owed: the body already tells of a change, and the comment count says nobody was told.
+      const owed = note !== undefined && (changed || issue.comments <= note.after) && !applied(note.key);
+      if (patch === undefined && !owed) {
+        tally.unchanged += 1;
+      } else {
+        const rank = changed ? 1 : owed ? 2 : 3;
+        plan.push({ type: "update", rank, fingerprint, finding, issue, patch, note: owed ? note : undefined });
+      }
+      continue;
+    }
+
+    // Absent. A re-run of the tick that already counted it does not count it twice.
+    const before = state.absent[fingerprint] ?? { ticks: 0, lastTick: "" };
+    const unknown = marker !== undefined && blind.has(marker.scope);
+    const counted =
+      unknown || before.lastTick === tick.id ? before : { ticks: before.ticks + 1, lastTick: tick.id };
+    absent[fingerprint] = counted;
+    if (counted.ticks >= closeAfter) {
+      plan.push({
+        type: "close",
+        rank: 4,
+        fingerprint,
+        issue,
+        reason: "absent",
+        why:
+          `> **Closed by Night Shift** on ${when(at)}: the problem was absent for ${String(counted.ticks)} ticks ` +
+          `in a row, so it looks fixed. If it comes back, a new issue is opened.`,
+      });
+    }
+  }
+  state.absent = absent;
+  state.issues = Object.fromEntries(
+    [...tracked].flatMap(([fingerprint, [first]]) =>
+      first === undefined ? [] : [[fingerprint, { number: first.issue.number, url: first.issue.url }]],
+    ),
+  );
+  store.save(state);
+
+  // --- write ---
+
+  /** Takes one write from the tick's budget. Saved before the call, so a kill cannot make it uncounted. */
+  const spend = (): void => {
+    if (state.tick.writes >= maxWrites) {
+      throw new WriteBudgetSpent();
+    }
+    state.tick.writes += 1;
+    store.save(state);
+  };
+  const record = (key: string): void => {
+    state.applied[key] = at;
+    store.save(state);
+  };
+  const ensured = new Set<string>();
+  const ensureLabels = async (names: readonly string[]): Promise<void> => {
+    for (const name of names) {
+      const spec = LABELS.get(name);
+      // A label a person added is theirs: it already exists, or the issue would not carry it.
+      if (spec === undefined || ensured.has(name)) {
+        continue;
+      }
+      if (state.tick.writes >= maxWrites) {
+        throw new WriteBudgetSpent();
+      }
+      const { created } = await github.ensureLabel(spec);
+      if (created) {
+        state.tick.writes += 1;
+        store.save(state);
+        log.info("clerk.label_created", { ...base, label: name });
+      }
+      ensured.add(name);
+    }
+  };
+
+  const perform = async (work: Work): Promise<void> => {
+    const { fingerprint } = work;
+    if (work.type === "create") {
+      const key = `${tick.id}/create/${fingerprint}`;
+      if (applied(key)) {
+        // This tick already opened it and the list has not caught up.
+        tally.unchanged += 1;
+        return;
+      }
+      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen });
+      await ensureLabels(rendered.labels);
+      spend();
+      const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });
+      const ref = { fingerprint, number: issue.number, url: issue.url };
+      state.issues[fingerprint] = { number: issue.number, url: issue.url };
+      record(key);
+      tally.created.push(ref);
+      log.info("clerk.issue_created", { ...base, ...ref, key, severity: work.finding.severity, title: rendered.title });
+      return;
+    }
+
+    const ref = { fingerprint, number: work.issue.number, url: work.issue.url };
+    if (work.type === "update") {
+      const key = `${tick.id}/update/${fingerprint}`;
+      if (work.patch !== undefined && !applied(key)) {
+        await ensureLabels(work.patch.labels ?? []);
+        spend();
+        await github.updateIssue(work.issue.number, work.patch);
+        record(key);
+        tally.updated.push(ref);
+        log.info("clerk.issue_updated", { ...base, ...ref, key, severity: work.finding.severity });
+      }
+      if (work.note !== undefined) {
+        // The body is rewritten first. A kill between the two leaves a comment owed, never one too many.
+        spend();
+        await github.createComment(work.issue.number, changeComment(work.finding, work.note));
+        record(work.note.key);
+        tally.commented.push(ref);
+        log.info("clerk.comment_added", { ...base, ...ref, key: work.note.key });
+      }
+      return;
+    }
+
+    const key = `${tick.id}/close/${String(work.issue.number)}`;
+    if (applied(key)) {
+      return;
+    }
+    spend();
+    // One write for the reason and the state, so an issue is never closed without saying why.
+    await github.updateIssue(work.issue.number, { state: "closed", body: `${work.why}\n\n${work.issue.body}` });
+    record(key);
+    tally.closed.push(ref);
+    log.info("clerk.issue_closed", { ...base, ...ref, key, reason: work.reason });
+  };
+
+  const ordered = plan.toSorted((a, b) => a.rank - b.rank);
+  for (const [index, work] of ordered.entries()) {
+    try {
+      await perform(work);
+    } catch (error) {
+      if (error instanceof WriteBudgetSpent || error instanceof GitHubRateLimitError) {
+        tally.stopped = error instanceof WriteBudgetSpent ? "write-budget" : "rate-limit";
+        tally.deferred = ordered.length - index;
+        const resetAt = error instanceof GitHubRateLimitError ? error.resetAt : undefined;
+        log.warn("clerk.stopped", {
+          ...base,
+          reason: tally.stopped,
+          deferred: tally.deferred,
+          writes: state.tick.writes,
+          ...(resetAt === undefined ? {} : { resetAt: new Date(resetAt).toISOString() }),
+        });
+        break;
+      }
+      if (!(error instanceof GitHubError)) {
+        throw error;
+      }
+      // The next tick lists the issues again and sees for itself whether this write happened.
+      tally.errors.push(`${work.type} ${work.fingerprint}: ${error.reason}`);
+      log.warn("clerk.write_failed", { ...base, work: work.type, fingerprint: work.fingerprint, error: error.reason });
+    }
+  }
+
+  const closedNumbers = new Set(tally.closed.map((ref) => ref.number));
+  const closedAbsent = new Set(
+    ordered.flatMap((work) =>
+      work.type === "close" && work.reason === "absent" && closedNumbers.has(work.issue.number) ? [work.fingerprint] : [],
+    ),
+  );
+  state.absent = Object.fromEntries(Object.entries(state.absent).filter(([fingerprint]) => !closedAbsent.has(fingerprint)));
+  state.issues = Object.fromEntries(Object.entries(state.issues).filter(([fingerprint]) => !closedAbsent.has(fingerprint)));
+  store.save(state);
+
+  const open = Object.entries(state.issues)
+    .map(([fingerprint, issue]) => ({ fingerprint, ...issue }))
+    .sort((a, b) => a.number - b.number);
+  const result = resultOf(tick.id, "live", true, tally, state.tick.writes, open);
+  log.info("clerk.finished", { ...base, ...result });
+  return result;
+}
