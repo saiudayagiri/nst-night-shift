@@ -7,7 +7,7 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Skeleton only (task 1 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md)): project setup, config loading and the run log.
+Tasks 1 and 2 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, and the crash-safe workflow runner (proved on a two-step spike with a fake model).
 The checks and the agents come next.
 
 ## Development
@@ -60,6 +60,23 @@ Secrets never go in the config or the repo: kubeconfigs are mounted from Kuberne
 ## Run log
 
 [src/log.ts](src/log.ts) appends one JSON line per event to `$DATA_DIR/runlog/YYYY-MM-DD.jsonl` (UTC date, `./data` when `DATA_DIR` is unset).
+
+## Crash-safe runs
+
+[src/workflow/runner.ts](src/workflow/runner.ts) runs an Omega workflow so that a killed process can continue it. It saves every checkpoint to `$DATA_DIR/checkpoints/<runId>.json` (write to a tmp file, then rename) and, when that file exists on start, resumes from it. The run log then shows `resumed from checkpoint <id> at step <name>`.
+
+`test/workflow/crash.test.ts` proves it: it starts the spike in a child process, kills it with `SIGKILL` during step 2, starts it again, and checks that step 1 did not run again and that the run finished. To try it by hand:
+
+```sh
+export DATA_DIR=/tmp/night-shift RUN_ID=demo SPIKE_HOLD_FILE=/tmp/night-shift-hold
+touch "$SPIKE_HOLD_FILE"
+node src/workflow/spike.ts &      # step 2 waits while the hold file exists
+sleep 3 && kill -9 $!
+rm "$SPIKE_HOLD_FILE"
+node src/workflow/spike.ts        # prints: resumed from checkpoint <id> at step verifier
+```
+
+What Omega 1.5.0 really does with checkpoints is written down in [docs/NOTES.md](docs/NOTES.md).
 
 ## CI
 

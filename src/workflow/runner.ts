@@ -1,0 +1,274 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  AgentWorkflowRunner,
+  type AgentWorkflow,
+  type AgentWorkflowCheckpoint,
+  type AgentWorkflowRunOutput,
+  type AgentWorkflowRunnerOptions,
+  type AgentWorkflowStreamEvent,
+  type JsonValue,
+} from "@future-agi/omega-core";
+import { z } from "zod";
+import { createRunLog, defaultDataDir, type LogLevel, type RunLog } from "../log.ts";
+
+/**
+ * Thrown when a checkpoint cannot be named or read.
+ * A step that fails is not an error here: the run comes back with status `failed`.
+ */
+export class CheckpointError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "CheckpointError";
+  }
+}
+
+/** What is in `<dataDir>/checkpoints/<runId>.json`: the newest checkpoint of the run and where it came from. */
+export interface SavedCheckpoint {
+  /** Night Shift's id for the run, which is also the file name. It stays the same across restarts. */
+  readonly runId: string;
+  readonly workflowId: string;
+  /** Omega's id of the run or resume that took the checkpoint. Every resume gets a new one. */
+  readonly workflowRunId: string;
+  readonly savedAt: string;
+  readonly checkpoint: AgentWorkflowCheckpoint;
+}
+
+/** Set on the result when the run continued from a saved checkpoint instead of starting. */
+export interface ResumedFrom {
+  readonly checkpointId: string;
+  readonly phase: AgentWorkflowCheckpoint["phase"];
+  /** The steps the resume starts with. Empty when the saved run had already finished. */
+  readonly steps: readonly string[];
+  /** The run log line: `resumed from checkpoint <id> at step <name>`. */
+  readonly message: string;
+}
+
+export interface CrashSafeRunOptions {
+  /**
+   * Names the run across restarts, for example one id per tick. The process that starts again with
+   * the same id continues the run. Letters, digits, dot, dash and underscore only.
+   */
+  readonly runId: string;
+  readonly workflow: AgentWorkflow;
+  /** The workflow input for a new run. A resumed run keeps the input its checkpoint holds. */
+  readonly input: JsonValue;
+  /**
+   * How to build the Omega runner: the runtime (models and tools) and the agents. A checkpoint holds
+   * data, not code, so this must be the same in the process that starts a run and the one that resumes it.
+   */
+  readonly runner: Omit<AgentWorkflowRunnerOptions, "onEvent">;
+  /** Defaults to `$DATA_DIR`, or `./data` when that is unset or empty. */
+  readonly dataDir?: string;
+  /** Defaults to the run log under `dataDir`. */
+  readonly log?: RunLog;
+}
+
+export interface CrashSafeRunResult {
+  readonly run: AgentWorkflowRunOutput;
+  readonly resumedFrom?: ResumedFrom;
+}
+
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Only what this module reads. Omega's `resume` checks the rest against the workflow. */
+const savedCheckpointSchema = z.object({
+  runId: z.string(),
+  workflowId: z.string(),
+  workflowRunId: z.string(),
+  savedAt: z.string(),
+  checkpoint: z.looseObject({
+    id: z.string(),
+    phase: z.enum(["after_superstep", "waiting", "failed", "finished"]),
+    completedNodeIds: z.array(z.string()),
+    scheduledNodeIds: z.array(z.string()),
+    nextNodeIds: z.array(z.string()),
+    state: z.record(z.string(), z.unknown()),
+  }),
+});
+
+function reason(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** `<dataDir>/checkpoints/<runId>.json`. Throws when the run id could not be a plain file name. */
+export function checkpointFile(dataDir: string, runId: string): string {
+  if (!RUN_ID.test(runId)) {
+    throw new CheckpointError(`invalid run id ${JSON.stringify(runId)}: use letters, digits, dot, dash and underscore`);
+  }
+  return join(dataDir, "checkpoints", `${runId}.json`);
+}
+
+/**
+ * Replaces the checkpoint file in one step: write `<file>.tmp`, flush it to disk, then rename it over
+ * the file. A kill at any point leaves either the previous checkpoint or the new one, never half of one.
+ * One process writes a run at a time, so the tmp name is fixed and a leftover is simply overwritten.
+ */
+export function saveCheckpoint(file: string, saved: SavedCheckpoint): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(saved), { flush: true });
+  renameSync(tmp, file);
+}
+
+/** The saved checkpoint, or `undefined` when the run has none yet. Throws when the file is there but unusable. */
+export function loadCheckpoint(file: string): SavedCheckpoint | undefined {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+      return undefined;
+    }
+    throw new CheckpointError(`${file}: cannot read checkpoint: ${reason(cause)}`, { cause });
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (cause) {
+    throw new CheckpointError(`${file}: cannot parse checkpoint: ${reason(cause)}`, { cause });
+  }
+  const result = savedCheckpointSchema.safeParse(raw);
+  if (!result.success) {
+    throw new CheckpointError(`${file}: not a saved checkpoint\n${z.prettifyError(result.error)}`, {
+      cause: result.error,
+    });
+  }
+  return raw as SavedCheckpoint;
+}
+
+/**
+ * The steps a resume from this checkpoint runs first. A `failed` checkpoint lists no next steps:
+ * Omega re-runs the steps that were scheduled and did not complete.
+ */
+function stepsToRun(checkpoint: AgentWorkflowCheckpoint): string[] {
+  if (checkpoint.nextNodeIds.length > 0) {
+    return [...checkpoint.nextNodeIds];
+  }
+  const completed = new Set(checkpoint.completedNodeIds);
+  return checkpoint.scheduledNodeIds.filter((id) => !completed.has(id));
+}
+
+function describeResume(checkpoint: AgentWorkflowCheckpoint): ResumedFrom {
+  const steps = stepsToRun(checkpoint);
+  const where = steps.length > 0 ? `at step ${steps.join(", ")}` : "with nothing left to run";
+  return {
+    checkpointId: checkpoint.id,
+    phase: checkpoint.phase,
+    steps,
+    message: `resumed from checkpoint ${checkpoint.id} ${where}`,
+  };
+}
+
+function finishLevel(status: AgentWorkflowRunOutput["status"]): LogLevel {
+  if (status === "succeeded") {
+    return "info";
+  }
+  return status === "waiting" ? "warn" : "error";
+}
+
+/** A failed run's output is `{ error }`. */
+function runError(output: AgentWorkflowRunOutput["output"]): string | undefined {
+  if (typeof output === "object" && output !== null && !Array.isArray(output) && typeof output.error === "string") {
+    return output.error;
+  }
+  return undefined;
+}
+
+/**
+ * Runs a workflow so that a killed process can continue it.
+ *
+ * Omega takes a checkpoint after every superstep and awaits `onEvent` before it starts the next one,
+ * so each checkpoint is on disk before the next step's side effect happens. When a checkpoint for
+ * `runId` is already there, the run continues from it with `runner.resume`: finished steps do not run
+ * again, and the step that was in flight runs again from its start (so its writes must be idempotent).
+ *
+ * Every step start and finish goes to the run log, and a resume logs
+ * `resumed from checkpoint <id> at step <name>`.
+ */
+export async function runCrashSafe(options: CrashSafeRunOptions): Promise<CrashSafeRunResult> {
+  const { runId, workflow } = options;
+  const dataDir = options.dataDir ?? defaultDataDir();
+  const log = options.log ?? createRunLog({ dataDir });
+  const file = checkpointFile(dataDir, runId);
+  const saved = loadCheckpoint(file);
+  if (saved !== undefined && saved.runId !== runId) {
+    throw new CheckpointError(`${file}: checkpoint belongs to run ${JSON.stringify(saved.runId)}`);
+  }
+
+  function persist(event: AgentWorkflowStreamEvent, checkpoint: AgentWorkflowCheckpoint): void {
+    saveCheckpoint(file, {
+      runId,
+      workflowId: event.workflowId,
+      workflowRunId: event.workflowRunId,
+      savedAt: event.timestamp,
+      checkpoint,
+    });
+    log.info("checkpoint.saved", {
+      runId,
+      workflowRunId: event.workflowRunId,
+      checkpointId: checkpoint.id,
+      phase: checkpoint.phase,
+      superstep: checkpoint.superstep,
+      next: checkpoint.nextNodeIds,
+    });
+  }
+
+  // Omega awaits this for every event. A throw here (a full disk, say) fails the run at that point,
+  // so no step ever runs ahead of a checkpoint that did not reach the disk.
+  function onEvent(event: AgentWorkflowStreamEvent): void {
+    const step = {
+      runId,
+      workflowRunId: event.workflowRunId,
+      step: event.nodeId,
+      kind: event.nodeKind,
+      superstep: event.superstep,
+      attempt: event.attempt,
+    };
+    switch (event.kind) {
+      case "workflow.checkpointed":
+        if (event.checkpoint !== undefined) {
+          persist(event, event.checkpoint);
+        }
+        break;
+      case "workflow.step.started":
+        log.info("step.started", step);
+        break;
+      case "workflow.step.finished":
+        log.info("step.finished", { ...step, status: event.step?.status });
+        break;
+      case "workflow.step.retrying":
+        log.warn("step.retrying", { ...step, error: event.error });
+        break;
+      case "workflow.step.failed":
+        log.error("step.failed", { ...step, error: event.error });
+        break;
+      default:
+        break;
+    }
+  }
+
+  const runner = new AgentWorkflowRunner({ ...options.runner, onEvent });
+  const base = { runId, workflowId: workflow.id };
+
+  let run: AgentWorkflowRunOutput;
+  let resumedFrom: ResumedFrom | undefined;
+  if (saved === undefined) {
+    log.info("run.started", base);
+    run = await runner.run(workflow, { input: options.input });
+  } else {
+    const { checkpoint } = saved;
+    resumedFrom = describeResume(checkpoint);
+    log.info("run.resumed", { ...base, ...resumedFrom });
+    run = await runner.resume(workflow, { input: checkpoint.state.input ?? options.input }, { checkpoint });
+  }
+
+  log.write(finishLevel(run.status), "run.finished", {
+    ...base,
+    workflowRunId: run.id,
+    status: run.status,
+    error: runError(run.output),
+  });
+  return resumedFrom === undefined ? { run } : { run, resumedFrom };
+}

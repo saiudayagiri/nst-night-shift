@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRunLog } from "../src/log.js";
+import { createRunLog } from "../src/log.ts";
 
 function readLines(file: string): unknown[] {
   return readFileSync(file, "utf8")

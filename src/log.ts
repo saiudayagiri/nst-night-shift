@@ -21,7 +21,8 @@ export interface RunLog {
   error(event: string, fields?: LogFields): void;
 }
 
-function defaultDataDir(): string {
+/** `$DATA_DIR`, or `data` when that is unset or empty. Run logs and checkpoints both live under it. */
+export function defaultDataDir(): string {
   const fromEnv = process.env.DATA_DIR;
   return fromEnv === undefined || fromEnv === "" ? "data" : fromEnv;
 }
