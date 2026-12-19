@@ -45,3 +45,30 @@ Read `docs/PLAN.md` first. Each task assumes that context.
 ## 9. Deploy
 
 > Add a Dockerfile (node:22-slim, non-root) and `deploy/` manifests: namespace `night-shift`, a ServiceAccount bound to the built-in `view` ClusterRole only, a 1 Gi PVC at /data, a Secret for the GitHub token and the Pune kubeconfig, and a 1-replica Deployment. Add `deploy/README.md` with the steps for the pull-the-plug demo (`kubectl delete pod` mid-tick, then show the resume line in the log and the unchanged issue count).
+
+---
+
+## 10a. Tracker diagnostics (added 19 Dec, from real incidents)
+
+What actually goes wrong with the tracker (nst-sdc/Open-Source-Tracker-NST, namespace `opensource-tracker` on the Pune cluster):
+- The Cloudflare tunnel drops: every nstsdc.org site returns 530 / error 1033.
+- The refresh cycle stops. Two triggers exist: the in-cluster CronJob `opensource-tracker-refresh` (curlimages/curl, every 15 min, POSTs http://opensource-tracker/api/refresh/incremental) and the GitHub Actions workflow "Incremental Cache Refresh" (same POST over the public URL). On 17–18 Dec the workflow failed 3× with `curl: (22) ... error: 530` (tunnel down) and the caches went 50 h stale. GitHub also runs the "*/15" schedule only every 3–6 h.
+- The tracker's GitHub token hits rate limits. The app logs "GitHub API rate limit exceeded", "Secondary rate limit ...", "GraphQL rate limit exhausted ...".
+- Store writes fail: logs "other side closed", SummaryCacheWriteError, StoreUnavailableError; pods exit 137 (OOMKilled, 768Mi limit) during heavy rebuilds.
+- Nodes n8–n11 cannot pull from Docker Hub, so pods scheduled there sit in ImagePullBackOff.
+
+> Read docs/PLAN.md, docs/TIRION_TASKS.md (incl. this section) and docs/NOTES.md. Do Task 10a only.
+> 1. Cluster Scout additions (still read-only; the `view` role allows these GETs): CronJobs (batch/v1): `refresh-cycle-stopped` when a configured CronJob is suspended, or its status.lastSuccessfulTime is older than `cronStaleMinutes` (default 60), with the reason from its newest Job's pod (ImagePullBackOff, Error + exit code, Pending reason). Deployments: `deployment-degraded` when available < desired. Pods: `oom-killed` when a container's lastState.terminated.reason is OOMKilled or exit code 137 within the last 6 h.
+> 2. Log signals: read the last 30 min (tailLines ≤ 2000) of logs from pods matching configured selectors (default: namespace opensource-tracker, app=opensource-tracker) with readNamespacedPodLog (GET). Count lines matching named patterns, configurable in config with defaults for the messages above: `github-rate-limited`, `store-write-failing`. Findings carry only the pattern name, count and first/last time — NEVER raw log lines (they contain student logins). Update the read-only guard test to allow exactly this one extra GET.
+> 3. Refresh workflow diagnosis (read-only GitHub client, new GET routes for jobs of a run and a job's log): for the configured workflow name, `refresh-trigger-failing` when the latest run failed, with the cause classified from the failed job log: curl 530 / 1033 → tunnel down; 401/403 → CRON_SECRET or auth; other 5xx → app error; else unknown. Only the classification and HTTP code go in the Finding, never the log text (it may hold URLs). Also `refresh-schedule-gap` (info severity) when the last successful scheduled run is older than 2 h, noting that GitHub delays scheduled workflows and the in-cluster CronJob is the reliable trigger.
+> Keep lint, typecheck and npm test green (fixtures for every new rule). Do not commit. Summarize.
+
+## 10b. Why and what to do: root cause + runbooks
+
+> Read the docs. Do Task 10b only.
+> 1. `src/agents/diagnostician.ts`, plain code rules (no model): link findings of one tick into cause chains, with this order of blame: cluster-unreachable > tunnel-down > node NotReady > deployment-degraded / crash-loop / oom-killed / image-pull > github-rate-limited / store-write-failing > refresh-trigger-failing / refresh-cycle-stopped > tracker-stale / site errors. Examples: tunnel-down + site 530s + refresh-trigger-failing(tunnel) + tracker-stale → one root (tunnel-down). refresh-cycle-stopped(ImagePullBackOff) + tracker-stale → root is the CronJob. Each finding gets `rootCause` (fingerprint of its root) and a one-line `why` in plain words. The model triage from Task 7 may add its guess, but the code chain wins.
+> 2. Runbooks: `runbooks/<kind>.md` for every Finding kind: "What it means", "Check" (exact commands for our setup: `ssh nst-cluster`, `sudo kubectl -n opensource-tracker ...`, cloudflared status, `gh run list ...`, `curl .../api/refresh?period=all`), "Fix" (safe steps first; for a stale cache: rebuild from the admin panel, never POST /api/refresh?period=<dated period> because it takes the pod down). A test fails if any kind has no runbook.
+> 3. The Clerk: issue body gets "Why" (the chain), "What to do" (the runbook's Check and Fix), and child issues say "Caused by #N" and link the root issue instead of repeating its steps. The morning report groups needs-a-human by root cause.
+> 4. Services: besides config URLs, discover hosts from Ingress rules in each cluster (read-only) and probe them too, with a config `ignoreHosts` list. A host that appears or disappears is reported in the morning report, not as an issue.
+> 5. `issuesRepo` can be `nst-sdc/Open-Source-Tracker-NST` (label `night-shift`); document in README the token needed (fine-grained, owner nst-sdc, that repo, Issues read/write; the org may need to approve it).
+> Keep lint, typecheck and npm test green. Do not commit. Summarize.
