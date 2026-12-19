@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { makeFinding, type Finding } from "./findings.ts";
 import { siteSubject, SITES_SCOPE } from "./checks/sites.ts";
 import type { RunLog } from "./log.ts";
+import type { JourneyConfig } from "./config.ts";
+import { HostGate, sampleJourney, type JourneyFetch, type JourneySample } from "./journeys.ts";
 
 /**
  * The pulse: a light loop in the same process. Every `pulseSeconds` it sends one GET to each pulse
@@ -37,6 +39,9 @@ export interface PulseOptions {
   readonly fetch?: PulseFetch;
   readonly timeoutMs?: number;
   readonly clock?: () => number;
+  /** The user journeys (Task 10e) timed by the same loop. Their samples go to the same file. */
+  readonly journeys?: readonly JourneyConfig[];
+  readonly journeyFetch?: JourneyFetch;
 }
 
 export interface Pulse {
@@ -65,17 +70,18 @@ export async function samplePulse(url: string, options: Pick<PulseOptions, "fetc
   }
 }
 
-/** Starts the loop. The first round runs at once. `stop` ends it; a round in flight is not written. */
+/**
+ * Starts the loop. The first round runs at once. `stop` ends it; a round in flight is not written.
+ * The journeys have a loop each, every `everySeconds`. All requests to one host, pulse and journeys,
+ * go one at a time through a gate: never a parallel burst on the same host.
+ */
 export function startPulse(options: PulseOptions): Pulse {
   const clock = options.clock ?? Date.now;
+  const gate = new HostGate();
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
 
-  const round = async (): Promise<void> => {
-    const samples = await Promise.all(options.urls.map((url) => samplePulse(url, options)));
-    if (stopped) {
-      return;
-    }
+  const append = (samples: readonly (PulseSample | JourneySample)[]): void => {
     try {
       mkdirSync(join(options.dataDir, "pulse"), { recursive: true });
       appendFileSync(pulseFile(options.dataDir, dayOf(clock())), samples.map((sample) => `${JSON.stringify(sample)}\n`).join(""));
@@ -83,17 +89,44 @@ export function startPulse(options: PulseOptions): Pulse {
       options.log.warn("pulse.write_failed", { error: error instanceof Error ? error.name : "error" });
     }
   };
-  const loop = async (): Promise<void> => {
-    await round();
-    if (!stopped) {
-      timer = setTimeout(() => void loop(), options.intervalMs);
-    }
+  /** Runs `round` now and again after `everyMs`, until stopped. */
+  const every = (everyMs: number, round: () => Promise<void>): void => {
+    const loop = async (): Promise<void> => {
+      await round();
+      if (!stopped) {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          void loop();
+        }, everyMs);
+        timers.add(timer);
+      }
+    };
+    void loop();
   };
-  void loop();
+
+  if (options.urls.length > 0) {
+    every(options.intervalMs, async () => {
+      const samples = await Promise.all(options.urls.map((url) => gate.run(url, () => samplePulse(url, options))));
+      if (!stopped) {
+        append(samples);
+      }
+    });
+  }
+  for (const journey of options.journeys ?? []) {
+    every(journey.everySeconds * 1000, async () => {
+      const sample = await gate.run(journey.url, () => sampleJourney(journey, { ...(options.journeyFetch === undefined ? {} : { fetch: options.journeyFetch }), clock }));
+      if (!stopped) {
+        append([sample]);
+      }
+    });
+  }
   return {
     stop() {
       stopped = true;
-      clearTimeout(timer);
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
     },
   };
 }

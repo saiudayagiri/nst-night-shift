@@ -409,6 +409,73 @@ describe("clusterReaderOver", () => {
     await expect(clusterReaderOver(apis).listFleet?.()).rejects.toBeInstanceOf(ClusterUnreachableError);
   });
 
+  it("lists the pods' CPU and memory use from the metrics API as numbers, and nothing else", async () => {
+    const { apis, calls } = fakeApis();
+    (calls.listClusterCustomObject as unknown as { mockImplementation(fn: (request: { plural: string }) => Promise<unknown>): void }).mockImplementation(() =>
+      Promise.resolve({
+        items: [
+          {
+            metadata: { name: "tracker-a", namespace: "opensource-tracker", labels: { secret: "x" } },
+            containers: [
+              { name: "tracker", usage: { cpu: "250m", memory: "128Mi" } },
+              { name: "sidecar", usage: { cpu: "12345678n", memory: "1Gi" } },
+              { name: "odd", usage: { cpu: "lots", memory: "2" } },
+            ],
+          },
+          { metadata: { name: "no-namespace" }, containers: [] },
+        ],
+      }),
+    );
+
+    const usage = await clusterReaderOver(apis).listPodMetrics?.();
+
+    expect(usage).toEqual([
+      {
+        namespace: "opensource-tracker",
+        name: "tracker-a",
+        containers: [
+          { name: "tracker", cpuMillis: 250, memoryBytes: 128 * 1024 ** 2 },
+          { name: "sidecar", cpuMillis: expect.closeTo(12.345678, 5) as unknown, memoryBytes: 1024 ** 3 },
+          { name: "odd", memoryBytes: 2 },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(usage)).not.toContain("secret");
+    expect((calls.listClusterCustomObject.mock.calls as unknown[][]).map(([request]) => request)).toEqual([
+      { group: "metrics.k8s.io", version: "v1beta1", plural: "pods" },
+    ]);
+  });
+
+  it("has no usage, and no failure, when metrics-server is missing or may not be read", async () => {
+    for (const status of [403, 404]) {
+      const { apis, calls } = fakeApis();
+      calls.listClusterCustomObject.mockImplementation(() => Promise.reject(Object.assign(new Error("nope"), { code: status })));
+
+      await expect(clusterReaderOver(apis).listPodMetrics?.()).resolves.toEqual([]);
+    }
+    const { apis, calls } = fakeApis();
+    calls.listClusterCustomObject.mockImplementation(() => Promise.reject(Object.assign(new Error("down"), { code: 503 })));
+    await expect(clusterReaderOver(apis).listPodMetrics?.()).rejects.toBeInstanceOf(ClusterUnreachableError);
+  });
+
+  it("keeps each container's CPU and memory limits and nothing else of its resources", async () => {
+    const { apis } = fakeApis({
+      pods: () =>
+        Promise.resolve({
+          items: [
+            {
+              metadata: { name: "p", namespace: "n" },
+              spec: { containers: [{ name: "c", image: "i:1", env: [{ name: "X", value: "secret-value" }], resources: { limits: { cpu: "500m", memory: "256Mi", "nvidia.com/gpu": "1" }, requests: { cpu: "1" } } }] },
+              status: {},
+            },
+          ],
+        }),
+    });
+    const pods = await clusterReaderOver(apis).listPods();
+
+    expect(pods[0]?.spec?.containers).toEqual([{ name: "c", image: "i:1", limits: { cpu: "500m", memory: "256Mi" } }]);
+  });
+
   it("lists Deployments, CronJobs and Jobs with only their counts, times, conditions and owners", async () => {
     const reader = clusterReaderOver(fakeApis().apis);
     const read = [await reader.listDeployments(), await reader.listCronJobs(), await reader.listJobs()];
@@ -985,6 +1052,8 @@ describe("read-only guard on src/tools/k8s.ts", () => {
     // Every call the module makes, in the order of the source. A new one has to be added here by hand.
     expect(calls).toEqual([
       "customObjects.listClusterCustomObject",
+      "customObjects.listClusterCustomObject",
+      // The metrics API's PodMetrics (Task 10e): metrics.k8s.io, a list.
       "customObjects.listClusterCustomObject",
       "core.listNode",
       "core.listPodForAllNamespaces",

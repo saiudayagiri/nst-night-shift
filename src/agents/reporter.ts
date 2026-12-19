@@ -4,6 +4,7 @@ import { z } from "zod";
 import { p95 } from "../checks/sites.ts";
 import type { Config } from "../config.ts";
 import { deploysBetween, type DeployLine } from "../deploy-state.ts";
+import { journeyLines, readJourneys, slowestHour, type JourneyLine, type SlowestHour } from "../journeys.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
@@ -165,6 +166,10 @@ export interface NightFacts {
   readonly caches: readonly CacheStat[];
   /** Deploys whose roll-out commit is in the window, oldest first, clean ones too. */
   readonly deploys: readonly DeployLine[];
+  /** The timed user journeys that have samples in the window (Task 10e). */
+  readonly slowRequests: readonly JourneyLine[];
+  /** The hour of the window in which a journey was slowest. */
+  readonly slowestHour?: SlowestHour | undefined;
   readonly run: NightRun;
 }
 
@@ -443,6 +448,7 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const state = run.dryRun ? undefined : loadClerkState(sources.clerkStore ?? fileClerkStore(dataDir), log);
   const needsHuman = (state === undefined ? problemsFromLog(night) : problemsFromState(state, from.getTime())).sort(bySeverityThenAge);
 
+  const journeySamples = readJourneys(dataDir, from, to);
   const measured = history.sitesBetween(from, to);
   const sites = config.urls.map((url): SiteStat => {
     const probes = measured.filter((measurement) => measurement.url === url);
@@ -489,6 +495,8 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     clusters,
     caches,
     deploys: deploysBetween(dataDir, from, to),
+    slowRequests: journeyLines(journeySamples, config.journeys),
+    slowestHour: slowestHour(journeySamples, config.journeys, from),
     run,
   };
 }
@@ -796,6 +804,24 @@ function deployLines(facts: NightFacts): string[] {
   return [...shownDeploys.map(line), ...(more > 0 ? [`- and ${String(more)} more`] : [])];
 }
 
+/** A table of the journeys' times, and the slowest hour. Only journeys with samples are in it. */
+function slowRequestLines(facts: NightFacts): string[] {
+  const { timeZone } = facts;
+  const ms = (value: number): string => `${String(Math.round(value))} ms`;
+  const rows = facts.slowRequests.map(
+    ({ name, stats, warnMs }) => `| ${code(shown(name))} | ${ms(stats.p50)} | ${ms(stats.p95)} | ${ms(stats.max)} | ${String(stats.over)} of ${String(stats.samples)} (over ${ms(warnMs)}) |`,
+  );
+  const hour = facts.slowestHour;
+  const slowest =
+    hour === undefined
+      ? []
+      : [
+          "",
+          `Slowest hour of the night: ${localTime(hour.start, timeZone).clock} to ${localTime(Date.parse(hour.start) + 3_600_000, timeZone).clock} ${zoneName(timeZone)}, ${code(shown(hour.name))} at p95 ${ms(hour.p95)} (${String(hour.samples)} samples).`,
+        ];
+  return ["| Journey | p50 | p95 | Max | Samples over the limit |", "|---|---|---|---|---|", ...rows, ...slowest];
+}
+
 function statsTable(facts: NightFacts): string[] {
   const { timeZone } = facts;
   const zone = zoneName(timeZone);
@@ -874,6 +900,7 @@ export function renderReport(facts: NightFacts, summary: string): string {
     ...fixedLines(facts),
     "",
     ...(facts.deploys.length === 0 ? [] : ["## Deploys", "", ...deployLines(facts), ""]),
+    ...(facts.slowRequests.length === 0 ? [] : ["## Slow requests", "", ...slowRequestLines(facts), ""]),
     "## Quiet stats",
     "",
     ...statsTable(facts),

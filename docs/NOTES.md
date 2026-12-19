@@ -27,6 +27,12 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - User runs (`src/checks/user-runs.ts`): per cluster `userNamespacePrefix` (default `s-`, `null` = off). `scoutCluster` strips those namespaces from every other rule and makes `user-run-stopped` (warning) / `user-run-waiting` (info) Findings with counts only, subject `user-runs/<cluster>`. Window = `tickMinutes`.
 - PRIVACY: the namespaced `UserRun`s go only to `private/user-runs-<day>.jsonl` and the optional `USER_RUN_WEBHOOK_URL` (POST `{runs}`; failure is logged as a code). Guard: `test/user-runs-privacy.test.ts` scans issues, comments, report, model prompts and Clerk state for any `s-` name.
 
+## Slow requests (Task 10e)
+- Journeys (`src/journeys.ts`, config `journeys`, default six: tracker home, leaderboard API, organizations, contributors, two dashboards; `[]` = off) run inside the pulse loop (`startPulse`), every `everySeconds`; GET only, `User-Agent: nst-night-shift`, one request at a time per host (`HostGate`, shared with the pulse URLs). Samples `{journey, ts, status, ms, ttfbMs, timedOut?}` go to the same `pulse/<day>.jsonl`; `readPulse` skips them (no `url`), `readJourneys` reads them. A request is cut at `critMs`.
+- The site-prober step (and the Verifier's second look at scope `sites`) files `slow-request` (subject `journey/<name>`): p95 > `warnMs` or >=3 samples over -> warning; p95 > `critMs` or any timeout -> critical. Nearest-rank p95, so with 30 samples one slow one is not enough.
+- Diagnostician (`diagnoseSlow`, order): deploy within 45 min -> serving pod >= 85% of a CPU/memory limit -> same-cluster findings (OOM, pod-restarts, node, rate limit, store write) -> "Cause unknown, see the p95 trend". The Clerk step calls `checks.slowContext`, which only when a slow-request exists reads `listPodMetrics` (metrics.k8s.io, `view` role) and the pods of the deploy target on the journey's host (`src/checks/pod-pressure.ts`). Not readable -> note in the `why` and `slow.usage_unavailable` in the log.
+- Report: "Slow requests" table (p50, p95, max, samples over) and the slowest hour; no section without samples.
+
 ## State (`$DATA_DIR`)
 - `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`, `pulse/`, `private/`.
 
@@ -42,7 +48,7 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - `--report-now --dry-run`: no lock, no tick, never posts or writes a file.
 
 ## Read-only guards and allowed calls
-- k8s (`src/tools/k8s.ts`, guarded by `test/tools/k8s.test.ts`): eleven client calls, all `list…` except one `core.readNamespacedPodLog` (no `follow`/`previous`, `sinceSeconds` 1800, `tailLines` <=2000, <=20 containers per selector). No word starting create/patch/replace/delete/exec/connect/attach/portforward/evict (even `Map.delete`, comments), no Secret reads. No log text leaves k8s.ts (counts only).
+- k8s (`src/tools/k8s.ts`, guarded by `test/tools/k8s.test.ts`): twelve client calls (the new one: PodMetrics list, `metrics.k8s.io`), all `list…` except one `core.readNamespacedPodLog` (no `follow`/`previous`, `sinceSeconds` 1800, `tailLines` <=2000, <=20 containers per selector). No word starting create/patch/replace/delete/exec/connect/attach/portforward/evict (even `Map.delete`, comments), no Secret reads. No log text leaves k8s.ts (counts only).
 - GitHub reader (`github-read.ts`, `test/tools/github-read.test.ts`): six GET routes: pulls, pulls/{n}/reviews, actions/runs, dependabot/alerts, run jobs, and `/repos/{owner}/{repo}/actions/jobs/{number}/logs` (only `/logs` path allowed). `getOnly` rejects non-GET. Tokens: `GITHUB_READ_TOKEN` else `GITHUB_TOKEN`.
 
 ## Privacy and hard limits

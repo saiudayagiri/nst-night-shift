@@ -236,7 +236,7 @@ async function runLoop(loop: Loop): Promise<number> {
 }
 
 function defaultPulse(config: Config, { dataDir, log }: { readonly dataDir: string; readonly log: RunLog }): Pulse {
-  return startPulse({ urls: config.pulseUrls, intervalMs: config.pulseSeconds * 1000, dataDir, log });
+  return startPulse({ urls: config.pulseUrls, intervalMs: config.pulseSeconds * 1000, dataDir, log, journeys: config.journeys });
 }
 
 /** Returns the process exit code. */
@@ -326,7 +326,7 @@ export async function main(options: MainOptions = {}): Promise<number> {
   let pulse: Pulse | undefined;
   try {
     const crew = (options.crew ?? crewFromEnv)(config, { dryRun, dataDir, log, env });
-    if (!once && config.pulseUrls.length > 0 && options.pulse !== null) {
+    if (!once && (config.pulseUrls.length > 0 || config.journeys.length > 0) && options.pulse !== null) {
       pulse = (options.pulse ?? defaultPulse)(config, { dataDir, log });
     }
     log.info("loop.started", { pid: process.pid, once, dryRun, tickMinutes: config.schedule.tickMinutes, dataDir });

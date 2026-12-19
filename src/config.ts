@@ -194,6 +194,24 @@ const scheduleSchema = z.strictObject({
 
 const httpUrl = z.url({ protocol: /^https?$/, error: "expected an http(s) URL" });
 
+/**
+ * A user journey: one GET that a visitor makes, timed (docs/TIRION_TASKS.md, 10e). The pulse loop
+ * sends it every `everySeconds` and a tick turns the samples into `slow-request` findings.
+ */
+const journeySchema = z
+  .strictObject({
+    name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes"),
+    url: httpUrl,
+    /** The cluster that serves it, by its name in `clusters`. */
+    cluster: clusterName.optional(),
+    everySeconds: z.number().min(5).default(60),
+    /** Over this many milliseconds a request is slow. */
+    warnMs: z.number().positive().default(3000),
+    /** Over this, or timed out at this, it is critical. */
+    critMs: z.number().positive().default(10_000),
+  })
+  .refine((journey) => journey.critMs > journey.warnMs, { error: "critMs must be above warnMs", path: ["critMs"] });
+
 const DEFAULT_PULSE_URLS = ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"];
 
 const configShape = z.strictObject({
@@ -212,6 +230,11 @@ const configShape = z.strictObject({
   pulseSeconds: z.number().min(5).default(30),
   /** The URLs the pulse probes. `[]` switches the pulse off. */
   pulseUrls: z.array(httpUrl).refine((urls) => !hasDuplicates(urls), { error: "pulse URLs must be unique" }).default(DEFAULT_PULSE_URLS),
+  /**
+   * The user journeys that are timed (Task 10e). Without this key: the tracker's home page, leaderboard
+   * API, organizations and contributors pages, and the two cluster dashboards. `[]` switches them off.
+   */
+  journeys: z.array(journeySchema).refine((journeys) => !hasDuplicates(journeys.map((journey) => journey.name)), { error: "journey names must be unique" }).optional(),
   /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
   urlClusters: z.record(z.string(), clusterName).optional(),
   /** The tracker repo to watch, as `owner/name`. */
@@ -252,6 +275,22 @@ function defaultDeployTargets(config: { clusters: { name: string }[]; repo: stri
   ];
 }
 
+/** The journeys of a config without `journeys`. A cluster that the config does not read is left off. */
+function defaultJourneys(config: { clusters: { name: string }[]; tracker: { cluster?: string | undefined } }): z.infer<typeof journeySchema>[] {
+  const known = new Set(config.clusters.map((cluster) => cluster.name));
+  const on = (name: string | undefined): { cluster?: string } => (name !== undefined && known.has(name) ? { cluster: name } : {});
+  const tracker = on(config.tracker.cluster ?? "pune");
+  const defaults = { everySeconds: 60, warnMs: 3000, critMs: 10_000 };
+  return [
+    { name: "tracker-home", url: "https://os.nstsdc.org/", ...tracker, ...defaults },
+    { name: "tracker-leaderboard-api", url: "https://os.nstsdc.org/api/leaderboard", ...tracker, ...defaults },
+    { name: "tracker-organizations", url: "https://os.nstsdc.org/organizations", ...tracker, ...defaults },
+    { name: "tracker-contributors", url: "https://os.nstsdc.org/contributors", ...tracker, ...defaults },
+    { name: "pune-dashboard", url: "https://cluster.nstsdc.org", ...on("pune"), ...defaults },
+    { name: "rishihood-dashboard", url: "https://cluster.airis.org.in", ...on("rishihood"), ...defaults },
+  ];
+}
+
 /** A diagnostic that names a cluster must name one that is read, or it would never be looked at. */
 const configSchema = configShape.superRefine((config, context) => {
   const known = new Set(config.clusters.map((cluster) => cluster.name));
@@ -266,6 +305,7 @@ const configSchema = configShape.superRefine((config, context) => {
     { cluster: config.tracker.cluster, path: ["tracker", "cluster"] },
     { cluster: config.diagnostics.cluster, path: ["diagnostics", "cluster"] },
     ...(config.deployTargets ?? []).map((entry, index) => ({ cluster: entry.cluster, path: ["deployTargets", index, "cluster"] })),
+    ...(config.journeys ?? []).map((entry, index) => ({ cluster: entry.cluster, path: ["journeys", index, "cluster"] })),
   );
   for (const { cluster, path } of named) {
     if (cluster !== undefined && !known.has(cluster)) {
@@ -275,6 +315,7 @@ const configSchema = configShape.superRefine((config, context) => {
 }).transform((config) => ({
   ...config,
   deployTargets: config.deployTargets ?? defaultDeployTargets(config),
+  journeys: config.journeys ?? defaultJourneys(config),
   urls: config.urls.map((entry) => (typeof entry === "string" ? entry : entry.url)),
   /** The cluster that serves a URL, for the URLs that say so. */
   urlClusters: { ...config.urlClusters, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.cluster !== undefined ? [[entry.url, entry.cluster]] : []))) },
@@ -287,6 +328,7 @@ export type Diagnostics = Config["diagnostics"];
 export type TrackerConfig = Config["tracker"];
 export type Schedule = Config["schedule"];
 export type DeployTarget = Config["deployTargets"][number];
+export type JourneyConfig = Config["journeys"][number];
 
 const parsers = new Map<string, (text: string) => unknown>([
   [".json", (text) => JSON.parse(text) as unknown],

@@ -47,6 +47,8 @@ const trackerDeploy = {
 const defaultPulse = {
   pulseSeconds: 30,
   pulseUrls: ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"],
+  // The defaults have their own test below.
+  journeys: expect.any(Array) as unknown,
 };
 const userPrefix = { userNamespacePrefix: "s-" };
 const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
@@ -85,6 +87,35 @@ describe("parseConfig", () => {
     const off = parseConfig({ ...valid, diagnostics: { cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null } }).diagnostics;
 
     expect(off).toEqual({ cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null });
+  });
+
+  it("times six user journeys by default, with a cluster only where the config reads it", () => {
+    const journeys = parseConfig(valid).journeys;
+
+    expect(journeys.map(({ name, url }) => [name, url])).toEqual([
+      ["tracker-home", "https://os.nstsdc.org/"],
+      ["tracker-leaderboard-api", "https://os.nstsdc.org/api/leaderboard"],
+      ["tracker-organizations", "https://os.nstsdc.org/organizations"],
+      ["tracker-contributors", "https://os.nstsdc.org/contributors"],
+      ["pune-dashboard", "https://cluster.nstsdc.org"],
+      ["rishihood-dashboard", "https://cluster.airis.org.in"],
+    ]);
+    expect(journeys.every((journey) => journey.everySeconds === 60 && journey.warnMs === 3000 && journey.critMs === 10_000)).toBe(true);
+    expect(journeys.map((journey) => journey.cluster)).toEqual(["pune", "pune", "pune", "pune", "pune", undefined]);
+    const both = parseConfig({ ...valid, clusters: [...valid.clusters, { name: "rishihood", kubeconfig: "/secrets/r.kubeconfig" }] }).journeys;
+    expect(both.at(-1)?.cluster).toBe("rishihood");
+  });
+
+  it("takes the journeys from the config, checks them, and switches them off with an empty list", () => {
+    const journey = { name: "home", url: "https://os.nstsdc.org/", cluster: "pune" };
+
+    expect(parseConfig({ ...valid, journeys: [journey] }).journeys).toEqual([{ ...journey, everySeconds: 60, warnMs: 3000, critMs: 10_000 }]);
+    expect(parseConfig({ ...valid, journeys: [] }).journeys).toEqual([]);
+    expect(() => parseConfig({ ...valid, journeys: [{ ...journey, cluster: "nowhere" }] })).toThrow(/nowhere is not in clusters/);
+    expect(() => parseConfig({ ...valid, journeys: [journey, journey] })).toThrow(/unique/);
+    expect(() => parseConfig({ ...valid, journeys: [{ ...journey, warnMs: 5000, critMs: 4000 }] })).toThrow(/critMs/);
+    expect(() => parseConfig({ ...valid, journeys: [{ ...journey, url: "ftp://x" }] })).toThrow(/http/);
+    expect(() => parseConfig({ ...valid, journeys: [{ ...journey, everySeconds: 1 }] })).toThrow();
   });
 
   it("watches the tracker's own deploy by default, in the cluster the tracker runs in", () => {

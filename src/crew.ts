@@ -21,7 +21,7 @@ import {
   type ToolDefinition,
 } from "@future-agi/omega-core";
 import { z } from "zod";
-import { diagnose, locatorFromConfig } from "./agents/diagnostician.ts";
+import { diagnose, locatorFromConfig, type SlowContext } from "./agents/diagnostician.ts";
 import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
@@ -30,6 +30,8 @@ import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier
 import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/cluster.ts";
 import { checkDeployTarget, DEPLOYS_SCOPE } from "./checks/deploys.ts";
 import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
+import { podPressure, type PodPressure } from "./checks/pod-pressure.ts";
+import { readJourneys, slowRequestFindings } from "./journeys.ts";
 import { flappingFindings, readPulse } from "./pulse.ts";
 import { fileUserRunSink, type UserRunSink, type WebhookFetch } from "./user-run-sink.ts";
 import type { UserRun } from "./checks/user-runs.ts";
@@ -494,7 +496,12 @@ export function buildCrew(options: CrewOptions): Crew {
       const nodes = clerkInputSchema.parse(input);
       const tick = nodes[INPUT];
       const verified = nodes[STEPS.verifier].content;
-      const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(new Date(tick.now)));
+      const now = new Date(tick.now);
+      const slow = await checks.slowContext(verified.findings);
+      if (slow.usageNote !== undefined) {
+        log.warn("slow.usage_unavailable", { tickId: tick.id, note: slow.usageNote });
+      }
+      const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
         { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls },
@@ -515,9 +522,10 @@ export function buildCrew(options: CrewOptions): Crew {
     verified: VerifierOutput,
     answer: string | undefined,
     deploys: readonly DeployRef[],
+    slow: SlowContext,
   ): { findings: Finding[]; triage: TriageSummary } {
     const untriaged = (status: TriageSummary["status"], reason: string): { findings: Finding[]; triage: TriageSummary } => ({
-      findings: diagnose(verified.findings, locator, deploys),
+      findings: diagnose(verified.findings, locator, deploys, slow),
       triage: { status, reason, severityChanges: 0, causes: 0 },
     });
     if (!verified.askModel) {
@@ -537,7 +545,7 @@ export function buildCrew(options: CrewOptions): Crew {
     }
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
     return {
-      findings: diagnose(outcome.findings, locator, deploys),
+      findings: diagnose(outcome.findings, locator, deploys, slow),
       triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
     };
   }
@@ -694,6 +702,12 @@ interface Checks {
   deploys(now: Date, save: boolean): Promise<{ findings: Finding[]; notes: string[]; complete: boolean }>;
   /** The deploys that are at most 45 minutes past their roll-out commit, for the Diagnostician. */
   recentDeploys(now: Date): DeployRef[];
+  /**
+   * What the Diagnostician needs for the `slow-request` findings among `findings`: the journeys, and
+   * the pods that serve them when they are near a CPU or memory limit (metrics API, GET list only).
+   * Reads nothing when no finding is a slow request.
+   */
+  slowContext(findings: readonly Finding[]): Promise<SlowContext>;
   tracker(now: Date, save: boolean): ReturnType<typeof checkTracker>;
   /** The Verifier's second look at a scope. It reads the same history as the first and saves nothing. */
   recheck(now: Date): Recheck;
@@ -756,6 +770,46 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     );
   }
 
+  async function slowContext(findings: readonly Finding[]): Promise<SlowContext> {
+    const journeys = config.journeys.map(({ name, url }) => ({ name, url }));
+    const slow = findings.filter((finding) => finding.kind === "slow-request");
+    if (slow.length === 0) {
+      return { journeys, pressure: [] };
+    }
+    // The pods that serve a journey: the Deployment of the deploy target whose URL is on the same host.
+    const hosts = new Set(
+      slow.flatMap((finding) => {
+        const url = config.journeys.find((journey) => finding.subject === `journey/${journey.name}`)?.url;
+        return url !== undefined && URL.canParse(url) ? [new URL(url).host] : [];
+      }),
+    );
+    const serving = config.deployTargets.flatMap((target) =>
+      target.url !== undefined && URL.canParse(target.url) && hosts.has(new URL(target.url).host)
+        ? [{ cluster: target.cluster, serves: new URL(target.url).host, namespace: target.namespace, deployment: target.deployment }]
+        : [],
+    );
+    const pressure: PodPressure[] = [];
+    const notes = new Set<string>();
+    for (const target of serving) {
+      const owner = config.clusters.find((candidate) => candidate.name === target.cluster);
+      const reader = owner === undefined ? undefined : readerOf(owner);
+      if (reader?.listPodMetrics === undefined) {
+        notes.add("this cluster has no metrics reader");
+        continue;
+      }
+      try {
+        const [usage, pods] = await Promise.all([reader.listPodMetrics(), reader.listPods()]);
+        if (usage.length === 0) {
+          notes.add("the metrics API is not installed or not readable");
+        }
+        pressure.push(...podPressure(target, pods, usage));
+      } catch {
+        notes.add("the metrics API could not be read");
+      }
+    }
+    return { journeys, pressure, ...(notes.size === 0 ? {} : { usageNote: [...notes].join("; ") }) };
+  }
+
   async function cluster(target: ClusterConfig, now: Date, save: boolean): Promise<SecondLook> {
     const reader = readerOf(target);
     const seen: { pods?: RawPod[] } = {};
@@ -808,9 +862,12 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     }
     // The pulse since the last tick: the same samples for the first look and the second.
     const intervalMs = config.pulseSeconds * 1000;
+    const since = new Date(now.getTime() - config.schedule.tickMinutes * 60_000);
     if (config.pulseUrls.length > 0) {
-      const since = new Date(now.getTime() - config.schedule.tickMinutes * 60_000);
       findings.push(...flappingFindings(readPulse(where.dataDir, since, now), intervalMs, now));
+    }
+    if (config.journeys.length > 0) {
+      findings.push(...slowRequestFindings(readJourneys(where.dataDir, since, now), config.journeys, now));
     }
     return { findings, complete: true };
   }
@@ -863,7 +920,7 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     };
   }
 
-  return { cluster, sites, repo, deploys, recentDeploys, tracker, recheck };
+  return { cluster, sites, repo, deploys, recentDeploys, slowContext, tracker, recheck };
 }
 
 /**

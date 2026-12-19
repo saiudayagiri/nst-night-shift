@@ -1009,6 +1009,48 @@ describe("the Deploys section", () => {
     expect(own).not.toContain("`PR #188`");
   });
 
+  describe("slow requests", () => {
+    /** One sample a minute for each hour of the night, the 01:00 hour slow for the home page. */
+    function journeyNight(): void {
+      mkdirSync(join(dataDir, "pulse"), { recursive: true });
+      const lines: string[] = [];
+      for (let minute = 0; minute < 9 * 60; minute += 1) {
+        const ts = new Date(Date.parse(NIGHT.from) + minute * MINUTE_MS + 1000).toISOString();
+        const slowHour = minute >= 3 * 60 && minute < 4 * 60;
+        const ms = slowHour ? 4500 : 200;
+        lines.push(JSON.stringify({ journey: "tracker-home", ts, status: 200, ms, ttfbMs: 100 }));
+      }
+      // IST 22:00 is 16:30 UTC: the night is on two UTC days.
+      const byDay = new Map<string, string[]>();
+      for (const line of lines) {
+        const day = (JSON.parse(line) as { ts: string }).ts.slice(0, 10);
+        byDay.set(day, [...(byDay.get(day) ?? []), line]);
+      }
+      for (const [day, list] of byDay) {
+        writeFileSync(join(dataDir, "pulse", `${day}.jsonl`), `${list.join("\n")}\n`);
+      }
+    }
+
+    it("has a table with p50, p95, max and the samples over the limit for each timed journey, and the slowest hour", () => {
+      tick("22:30");
+      journeyNight();
+      const text = renderReport(facts(), "A summary.");
+
+      expect(text).toContain("## Slow requests");
+      expect(text).toContain("| Journey | p50 | p95 | Max | Samples over the limit |");
+      expect(text).toContain("| `tracker-home` | 200 ms | 4500 ms | 4500 ms | 60 of 540 (over 3000 ms) |");
+      expect(text).not.toContain("tracker-leaderboard-api");
+      expect(text).toContain("Slowest hour of the night: 01:00 to 02:00 IST, `tracker-home` at p95 4500 ms (60 samples).");
+      expect(text.indexOf("## Slow requests")).toBeLessThan(text.indexOf("## Quiet stats"));
+    });
+
+    it("has no Slow requests section on a night without journey samples", () => {
+      tick("22:30");
+
+      expect(renderReport(facts(), "A summary.")).not.toContain("## Slow requests");
+    });
+  });
+
   it("has no Deploys section on a night without deploys", () => {
     tick("22:30");
 

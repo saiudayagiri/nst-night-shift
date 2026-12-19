@@ -3,6 +3,7 @@ import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE } from "../checks/sites.ts";
 import { TRACKER_SCOPE } from "../checks/tracker.ts";
 import type { DeployRef } from "../deploy-state.ts";
+import type { PodPressure } from "../checks/pod-pressure.ts";
 import type { Finding } from "../findings.ts";
 
 /**
@@ -43,6 +44,9 @@ const RANK = new Map<string, number>([
   ["no-backend", 7],
   ["slow", 7],
   ["site-flapping", 7],
+  ["slow-request", 7],
+  // Only a possible cause of slow-request: it has no causes of its own here.
+  ["pod-restarts", 4],
 ]);
 
 const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regressed"];
@@ -86,6 +90,7 @@ const CAUSES = new Map<string, readonly string[]>([
   ["no-backend", SITE_CAUSES],
   ["slow", SITE_CAUSES],
   ["site-flapping", SITE_CAUSES],
+  ["slow-request", [...SITE_CAUSES, "pod-restarts", "github-rate-limited", "store-write-failing"]],
 ]);
 
 /** Kinds that are a fact about one cluster: they are only blamed for what runs in that cluster. */
@@ -97,6 +102,7 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
   "oom-killed",
   "pod-crashloop",
   "image-pull",
+  "pod-restarts",
   ...DEPLOY_ROLLOUT,
 ]);
 
@@ -131,6 +137,8 @@ const PHRASE = new Map<string, string>([
   ["no-backend", "a site has no backend"],
   ["slow", "a site is slow"],
   ["site-flapping", "a site keeps dropping for short periods"],
+  ["slow-request", "a user request is slow"],
+  ["pod-restarts", "a pod keeps restarting"],
   ["user-run-stopped", "user runs stopped"],
   ["user-run-waiting", "user runs are waiting"],
 ]);
@@ -231,10 +239,8 @@ function hostOf(finding: Finding): string | undefined {
 }
 
 /** The deploy rolled out at most 45 minutes before the finding, to its cluster or host. The newest such. */
-function deployBefore(finding: Finding, deploys: readonly DeployRef[], clusterOf: ClusterLocator): DeployRef | undefined {
+function deployBefore(finding: Finding, deploys: readonly DeployRef[], cluster: string | undefined, host: string | undefined): DeployRef | undefined {
   const seen = Date.parse(finding.firstSeen);
-  const host = hostOf(finding);
-  const cluster = clusterOf(finding);
   return deploys
     .filter((deploy) => {
       const at = Date.parse(deploy.rolloutAt);
@@ -249,9 +255,66 @@ function deployName(deploy: DeployRef): string {
   return `${pull} (tag ${deploy.tag})`;
 }
 
+/** What the Diagnostician knows about slow requests beyond the findings: the journeys, and the serving pods near their limits. */
+export interface SlowContext {
+  readonly journeys: readonly { readonly name: string; readonly url: string }[];
+  /** Pods that are at or over 85% of a limit, with the host they serve. */
+  readonly pressure: readonly PodPressure[];
+  /** Why pod usage was not read (no metrics API, no right to read it), when that is so. */
+  readonly usageNote?: string | undefined;
+}
+
+/**
+ * `slow-request`, in this order: a deploy rolled out within 45 minutes (blame the deploy); a serving
+ * pod near its CPU or memory limit; the other findings of the tick (OOM kills, restarts, a node,
+ * GitHub rate limits, store writes); else unknown.
+ */
+function diagnoseSlow(finding: Finding, all: readonly Finding[], clusterOf: ClusterLocator, deploys: readonly DeployRef[], slow: SlowContext): Finding {
+  const name = finding.subject.replace(/^journey\//, "");
+  const url = slow.journeys.find((journey) => journey.name === name)?.url;
+  const host = url !== undefined && URL.canParse(url) ? new URL(url).host : undefined;
+  const own = PHRASE.get(finding.kind) ?? "a user request is slow";
+
+  const deploy = deployBefore(finding, deploys, clusterOf(finding), host);
+  if (deploy !== undefined) {
+    const minutes = Math.max(0, Math.floor((Date.parse(finding.firstSeen) - Date.parse(deploy.rolloutAt)) / MINUTE_MS));
+    const cause = all.find((other) => other.cluster === DEPLOYS_SCOPE && other.subject === deploy.subject && DEPLOY_ROLLOUT.includes(other.kind));
+    return {
+      ...finding,
+      rootCause: cause === undefined ? finding.fingerprint : rootOf(cause, all, clusterOf).fingerprint,
+      why: `Started ${String(minutes)} min after ${deployName(deploy)} was rolled out, so ${own}, likely because of that deploy.`,
+    };
+  }
+
+  const pressed = host === undefined ? undefined : slow.pressure.find((entry) => entry.serves === host);
+  if (pressed !== undefined) {
+    const what = pressed.resource === "cpu" ? "CPU" : "memory";
+    return {
+      ...finding,
+      rootCause: finding.fingerprint,
+      why: `Likely cause: the serving pod ${pressed.pod} (container ${pressed.container}) uses ${String(pressed.percent)}% of its ${what} limit, so ${own}.`,
+    };
+  }
+
+  const root = rootOf(finding, all, clusterOf);
+  if (root.fingerprint !== finding.fingerprint) {
+    return { ...finding, rootCause: root.fingerprint, why: whyLine(finding, root) };
+  }
+  const note = slow.usageNote === undefined ? "" : ` Pod usage was not read: ${slow.usageNote}.`;
+  return { ...finding, rootCause: finding.fingerprint, why: `Cause unknown, see the p95 trend of this journey.${note}` };
+}
+
 /** Gives every finding its `rootCause` and `why`. The order and the other fields are kept. */
-export function diagnose(findings: readonly Finding[], clusterOf: ClusterLocator = defaultLocator, deploys: readonly DeployRef[] = []): Finding[] {
+export function diagnose(
+  findings: readonly Finding[],
+  clusterOf: ClusterLocator = defaultLocator,
+  deploys: readonly DeployRef[] = [],
+  slow: SlowContext = { journeys: [], pressure: [] },
+): Finding[] {
   return findings.map((finding) => {
+    if (finding.kind === "slow-request") {
+      return diagnoseSlow(finding, findings, clusterOf, deploys, slow);
+    }
     const loss = internetLoss(finding, findings, clusterOf);
     if (loss !== undefined) {
       const why = `Likely cause: the control machine is losing internet: cloudflared or coredns restarted in the same period, so ${PHRASE.get(finding.kind) ?? finding.kind}.`;
@@ -259,7 +322,7 @@ export function diagnose(findings: readonly Finding[], clusterOf: ClusterLocator
     }
     const root = rootOf(finding, findings, clusterOf);
     if (root.fingerprint === finding.fingerprint && DEPLOY_EFFECTS.has(finding.kind)) {
-      const deploy = deployBefore(finding, deploys, clusterOf);
+      const deploy = deployBefore(finding, deploys, clusterOf(finding), hostOf(finding));
       if (deploy !== undefined) {
         const minutes = Math.max(0, Math.floor((Date.parse(finding.firstSeen) - Date.parse(deploy.rolloutAt)) / MINUTE_MS));
         const cause = findings.find((other) => other.cluster === DEPLOYS_SCOPE && other.subject === deploy.subject && DEPLOY_ROLLOUT.includes(other.kind));
@@ -289,6 +352,8 @@ export interface Placement {
   readonly diagnostics: { readonly cluster?: string | undefined };
   /** The deploy targets: a deploy finding's subject starts with `deploy/<repo>/`. */
   readonly deployTargets?: readonly { readonly repo: string; readonly cluster: string }[];
+  /** The journeys: a `slow-request` finding's subject is `journey/<name>`. */
+  readonly journeys?: readonly { readonly name: string; readonly cluster?: string | undefined }[];
 }
 
 /** Finds a finding's cluster: its own scope, else the config's cluster for its site, the tracker or the refresh. */
@@ -303,6 +368,9 @@ export function locatorFromConfig(config: Placement): ClusterLocator {
   return (finding) => {
     switch (finding.cluster) {
       case SITES_SCOPE: {
+        if (finding.subject.startsWith("journey/")) {
+          return config.journeys?.find((journey) => finding.subject === `journey/${journey.name}`)?.cluster;
+        }
         // Subjects are `site/<host><path>` and `tls/<host>`.
         const host = /^(?:site|tls)\/([^/]+)/.exec(finding.subject)?.[1];
         return host === undefined ? undefined : byHost.get(host);

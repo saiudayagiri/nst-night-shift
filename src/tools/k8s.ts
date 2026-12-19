@@ -71,7 +71,8 @@ export interface RawContainerStatus {
 
 export interface RawPod {
   metadata?: RawObjectMeta;
-  spec?: { containers?: { name?: string; image?: string }[] };
+  /** Each container's name, image and resource limits (`cpu`, `memory` as Kubernetes writes them). Nothing else of it. */
+  spec?: { containers?: { name?: string; image?: string; limits?: { cpu?: string; memory?: string } }[] };
   status?: {
     phase?: string;
     reason?: string;
@@ -156,6 +157,13 @@ export interface RawFleetObject {
   readonly message?: string;
 }
 
+/** What one pod uses right now, from the metrics API (`metrics.k8s.io` PodMetrics). Numbers only. */
+export interface RawPodUsage {
+  readonly namespace: string;
+  readonly name: string;
+  readonly containers: readonly { readonly name: string; readonly cpuMillis?: number; readonly memoryBytes?: number }[];
+}
+
 /** A signal to count in pod logs: a line counts when it holds one of the pieces of text, whatever the case. */
 export interface LogPattern {
   readonly name: string;
@@ -231,6 +239,12 @@ export interface ClusterReader {
    */
   listFleet?(): Promise<RawFleetObject[]>;
   /**
+   * The pods' CPU and memory use from the metrics API, cluster wide. Empty when metrics-server is
+   * not installed or the role may not read it: the caller then goes without usage. A reader without
+   * this method has none either.
+   */
+  listPodMetrics?(): Promise<RawPodUsage[]>;
+  /**
    * Reads the newest log lines of the pods a selector matches and counts the lines that hold a
    * pattern. The lines are counted inside the reader and dropped: they can name people.
    */
@@ -302,6 +316,62 @@ const KEPT_LABELS = ["app", "app.kubernetes.io/name", "k8s-app", "pod-template-h
 const CERTIFICATES = { group: "cert-manager.io", version: "v1", plural: "certificates" };
 const FLEET = { group: "fleet.cattle.io", version: "v1alpha1" };
 const MAX_FLEET_MESSAGE_CHARS = 300;
+const POD_METRICS = { group: "metrics.k8s.io", version: "v1beta1", plural: "pods" };
+
+const QUANTITY_UNITS = new Map<string, number>([
+  ["n", 1e-9],
+  ["u", 1e-6],
+  ["m", 1e-3],
+  ["", 1],
+  ["k", 1e3],
+  ["K", 1e3],
+  ["M", 1e6],
+  ["G", 1e9],
+  ["T", 1e12],
+  ["P", 1e15],
+  ["E", 1e18],
+  ["Ki", 1024],
+  ["Mi", 1024 ** 2],
+  ["Gi", 1024 ** 3],
+  ["Ti", 1024 ** 4],
+  ["Pi", 1024 ** 5],
+  ["Ei", 1024 ** 6],
+]);
+
+/** A Kubernetes quantity (`250m`, `128Mi`, `3`) as a plain number: cores, or bytes. Undefined for anything else. */
+export function parseQuantity(value: unknown): number | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const letters = value.search(/[a-zA-Z]/);
+  const digits = letters === -1 ? value : value.slice(0, letters);
+  const unit = value.slice(digits.length);
+  const factor = QUANTITY_UNITS.get(unit);
+  return factor === undefined || !/^\d+(?:\.\d+)?$/.test(digits) ? undefined : Number(digits) * factor;
+}
+
+/** The metrics API's PodMetrics list, as numbers: millicores and bytes per container. */
+function pickPodMetrics(list: unknown): RawPodUsage[] {
+  const items: unknown[] = isRecord(list) && Array.isArray(list.items) ? list.items : [];
+  return items.filter(isRecord).flatMap((item): RawPodUsage[] => {
+    const meta = isRecord(item.metadata) ? item.metadata : {};
+    const name = text(meta.name);
+    const namespace = text(meta.namespace);
+    if (name === undefined || namespace === undefined) {
+      return [];
+    }
+    const containers = (Array.isArray(item.containers) ? item.containers : []).filter(isRecord).flatMap((container) => {
+      const containerName = text(container.name);
+      const usage = isRecord(container.usage) ? container.usage : {};
+      const cpu = parseQuantity(usage.cpu);
+      const memory = parseQuantity(usage.memory);
+      return containerName === undefined
+        ? []
+        : [{ name: containerName, ...(cpu === undefined ? {} : { cpuMillis: cpu * 1000 }), ...(memory === undefined ? {} : { memoryBytes: memory }) }];
+    });
+    return [{ namespace, name, containers }];
+  });
+}
 
 /** The log window: the last 30 minutes, which is one tick. */
 export const LOG_WINDOW_SECONDS = 1800;
@@ -423,7 +493,13 @@ function pickNode(node: V1Node) {
 function pickPod(pod: V1Pod) {
   return {
     metadata: pickMeta(pod.metadata),
-    spec: { containers: pod.spec?.containers.map(({ name, image }) => ({ name, image })) },
+    spec: {
+      containers: pod.spec?.containers.map(({ name, image, resources }) => ({
+        name,
+        image,
+        limits: resources?.limits === undefined ? undefined : { cpu: resources.limits.cpu, memory: resources.limits.memory },
+      })),
+    },
     status: {
       phase: pod.status?.phase,
       reason: pod.status?.reason,
@@ -735,6 +811,18 @@ export function clusterReaderOver(
     }
   }
 
+  /** No metrics-server (404) or no right to read it (403) is not a failure: there is just no usage. */
+  async function podMetrics(): Promise<unknown> {
+    try {
+      return await call("list pod metrics", (loaded) => loaded.customObjects.listClusterCustomObject(POD_METRICS));
+    } catch (error) {
+      if (error instanceof ClusterReadError && (error.status === 403 || error.status === 404)) {
+        return { items: [] };
+      }
+      throw error;
+    }
+  }
+
   return {
     async listNodes() {
       const list = await call("list nodes", (loaded) => loaded.core.listNode());
@@ -774,6 +862,9 @@ export function clusterReaderOver(
     async listFleet() {
       const [bundles, deployments] = await Promise.all([fleet("bundles"), fleet("bundledeployments")]);
       return [...pickFleet("Bundle", bundles), ...pickFleet("BundleDeployment", deployments)];
+    },
+    async listPodMetrics() {
+      return pickPodMetrics(await podMetrics());
     },
     async readLogSignals(request) {
       const { namespace, labelSelector, patterns } = request;

@@ -29,6 +29,18 @@ pulseUrls:
   - https://cluster.nstsdc.org
   - https://os.nstsdc.org/api/health
 
+# Optional. User journeys: one timed GET each, from the pulse loop, never two at once to a host. A tick files
+# `slow-request` when the p95 is over warnMs (or 3 samples are), critical over critMs or on a timeout.
+# `cluster` says which cluster serves it. `journeys: []` switches them off. Without the key, these are the defaults
+# (the cluster is left out when it is not in `clusters`):
+# journeys:
+#   - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 60, warnMs: 3000, critMs: 10000 }
+#   - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune }
+#   - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune }
+#   - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune }
+#   - { name: pune-dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
+#   - { name: rishihood-dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
+
 # Tracker repo to watch (read-only).
 repo: nst-sdc/Open-Source-Tracker-NST
 
