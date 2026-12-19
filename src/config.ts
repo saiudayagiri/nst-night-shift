@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { extname, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -353,14 +353,18 @@ export function parseConfig(raw: unknown, source = "config"): Config {
 
 /** Reads and validates a config file. The extension picks the format: .yaml, .yml or .json. */
 export async function loadConfig(path: string): Promise<Config> {
-  const parse = parsers.get(extname(path).toLowerCase());
+  if (path.includes("\0")) {
+    throw new ConfigError("config path contains a NUL character");
+  }
+  const resolved = resolve(path);
+  const parse = parsers.get(extname(resolved).toLowerCase());
   if (parse === undefined) {
     throw new ConfigError(`${path}: unsupported config format, use .yaml, .yml or .json`);
   }
 
   let text: string;
   try {
-    text = await readFile(path, "utf8");
+    text = await readFile(resolved, "utf8");
   } catch (cause) {
     throw new ConfigError(`${path}: cannot read config file: ${reason(cause)}`, { cause });
   }

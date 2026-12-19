@@ -195,7 +195,10 @@ export function githubTransport<Route extends string>(
     throw new TypeError("github: the token is empty");
   }
   const [owner = "", name = ""] = repo.split("/");
-  const baseUrl = (options.baseUrl ?? GITHUB_API).replace(/\/+$/, "");
+  let baseUrl = options.baseUrl ?? GITHUB_API;
+  while (baseUrl.endsWith("/")) {
+    baseUrl = baseUrl.slice(0, -1);
+  }
   const doFetch: GitHubFetch = options.fetch ?? globalThis.fetch;
   const sleep = options.sleep ?? realSleep;
   const now = options.now ?? Date.now;

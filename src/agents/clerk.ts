@@ -444,7 +444,7 @@ const RESOURCE_NAMES = new Map<string, string>([
 const WORKLOADS = new Set(["deployment", "replicaset", "daemonset", "job", "pod"]);
 const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+const EMAIL = /[\w.+-]{1,256}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,16}/g;
 
 function oneLine(text: string): string {
   return text.replaceAll(/\s+/g, " ").trim();
@@ -998,8 +998,12 @@ function earliest(a: string, b: string): string {
   return Number.isNaN(timeA) || timeB < timeA ? b : a;
 }
 
+function byCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function sameLabels(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.toSorted().join("\n") === b.toSorted().join("\n");
+  return a.length === b.length && a.toSorted(byCodeUnit).join("\n") === b.toSorted(byCodeUnit).join("\n");
 }
 
 /** The labels an issue should carry: whatever people put on it, ours, and the one severity that holds now. */

@@ -24,7 +24,7 @@ export const MAX_CAUSE_CHARS = 200;
 
 const MAX_PROMPT_DETAIL_CHARS = 400;
 const PULL_SUBJECT = /^pr\/([\w.-]+\/[\w.-]+)\/(\d+)$/;
-const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+const EMAIL = /[\w.+-]{1,256}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,16}/g;
 
 function plural(count: number, noun: string): string {
   return `${String(count)} ${noun}${count === 1 ? "" : "s"}`;
@@ -52,11 +52,11 @@ function digestFinding(repo: string, pulls: readonly WaitingPull[]): Finding {
   return makeFinding({
     cluster: REPO_SCOPE,
     kind: PR_REVIEW_DIGEST,
-    severity: pulls.map(({ finding }) => finding.severity).reduce(worse),
+    severity: pulls.map(({ finding }) => finding.severity).reduce<Severity>((acc, severity) => worse(acc, severity), "info"),
     // The repo and nothing else: the fingerprint stays the same while pull requests come and go.
     subject: repo,
     detail: lines.join("\n"),
-    firstSeen: pulls.map(({ finding }) => finding.firstSeen).reduce((a, b) => (Date.parse(b) < Date.parse(a) ? b : a)),
+    firstSeen: pulls.map(({ finding }) => finding.firstSeen).reduce((a, b) => (Date.parse(b) < Date.parse(a) ? b : a), pulls[0]?.finding.firstSeen ?? ""),
   });
 }
 
@@ -231,7 +231,7 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
       severityChanges.push({ fingerprint: finding.fingerprint, from: finding.severity, to: severity });
     }
     const likelyCause = causeOf(entry?.likelyCause);
-    const related = [...(links.get(finding.fingerprint) ?? [])].sort();
+    const related = [...(links.get(finding.fingerprint) ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const { fingerprint, cluster, kind, subject, detail, firstSeen } = finding;
     return {
       fingerprint,

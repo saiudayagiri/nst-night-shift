@@ -111,7 +111,7 @@ export function fileHistory(options: HistoryOptions = {}): History {
     try {
       return readdirSync(join(dir, series))
         .filter((name) => DAY_FILE.test(name))
-        .sort();
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     } catch {
       return [];
     }

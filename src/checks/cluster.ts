@@ -509,7 +509,11 @@ export function checkOomKills(pods: readonly RawPod[], context: ClusterCheckCont
   }
   const findings: Finding[] = [];
   for (const [subject, kills] of groups) {
-    const newest = kills.reduce((latest, kill) => (kill.at > latest.at ? kill : latest));
+    const [head, ...tail] = kills;
+    if (head === undefined) {
+      continue;
+    }
+    const newest = tail.reduce((latest, kill) => (kill.at > latest.at ? kill : latest), head);
     const others = new Set(kills.map((kill) => kill.pod)).size - 1;
     const exit = newest.termination.exitCode === undefined ? "" : ` (exit code ${String(newest.termination.exitCode)})`;
     const more = others > 0 ? ` (and ${plural(others, "more pod")})` : "";

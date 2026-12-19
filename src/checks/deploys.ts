@@ -38,7 +38,7 @@ const MAX_TITLE_CHARS = 120;
 const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 const ROLLOUT_COMMIT = /^chore\(deploy\): roll out ([0-9a-f]{7,40})\b/i;
 const MERGE_COMMIT = /^Merge pull request #(\d+) from /;
-const SQUASH_COMMIT = /^(.*?)\s*\(#(\d+)\)\s*$/;
+const SQUASH_SUFFIX = /\(#(\d+)\)$/;
 
 export interface DeployCheckDeps {
   /** The reader of `target.repo`. Undefined (no token): nothing is checked. */
@@ -135,7 +135,7 @@ export function pinnedTag(manifest: string, target: Pick<DeployTarget, "deployme
   } catch {
     // Fall through to the plain look at the text.
   }
-  return imageTag(/^\s*-?\s*image:\s*["']?([^\s"']+)/m.exec(manifest)?.[1]);
+  return imageTag(/^[ \t]*-?[ \t]*image:[ \t]*["']?([^\s"']+)/m.exec(manifest)?.[1]);
 }
 
 /** The pull request a commit on main came from: a merge commit, or a squash commit ending in `(#123)`. */
@@ -147,9 +147,9 @@ export function pullOf(message: string, fallbackTitle?: string): { number: numbe
     const title = lines.slice(1).find((line) => line !== "");
     return { number: Number(merged[1]), title: title === undefined ? undefined : oneLine(title) };
   }
-  const squashed = SQUASH_COMMIT.exec(first);
+  const squashed = SQUASH_SUFFIX.exec(first);
   if (squashed !== null) {
-    return { number: Number(squashed[2]), title: oneLine(squashed[1] ?? "") };
+    return { number: Number(squashed[1]), title: oneLine(first.slice(0, squashed.index).trimEnd()) };
   }
   const titled = fallbackTitle === undefined ? null : MERGE_COMMIT.exec(fallbackTitle);
   return { number: titled === null ? undefined : Number(titled[1]), title: undefined };
@@ -313,7 +313,11 @@ function brokenPods(pods: readonly RawPod[], rolloutAt: number): { crashing: num
 }
 
 function normalUrl(url: string): string {
-  return url.replace(/\/+$/, "");
+  let end = url.length;
+  while (end > 0 && url[end - 1] === "/") {
+    end -= 1;
+  }
+  return url.slice(0, end);
 }
 
 /**

@@ -56,7 +56,7 @@ export function readRunLog(dataDir: string, from: Date, to: Date): RunLogLine[] 
   const first = new Date(from.getTime() - DAY_MS).toISOString().slice(0, 10);
   const last = new Date(to.getTime() + DAY_MS).toISOString().slice(0, 10);
   const lines: RunLogLine[] = [];
-  for (const name of names.sort()) {
+  for (const name of names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
     const day = DAY_FILE.exec(name)?.[1];
     if (day === undefined || day < first || day > last) {
       continue;
