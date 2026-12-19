@@ -3,7 +3,7 @@ The pulse probe (a GET every 30 s) saw a site drop at least twice since the last
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 ping -c 20 1.1.1.1                          # packet loss or gaps?
 sudo journalctl -u cloudflared --since "1 hour ago" | grep -i -E "connection|retry|lost"
 sudo kubectl -n kube-system get pods -l k8s-app=kube-dns      # restarts?

@@ -4,7 +4,7 @@ The site answers, but slowly.
 ## Check
 ```sh
 curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\n' <url>
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker top pod
 sudo kubectl top node
 ```

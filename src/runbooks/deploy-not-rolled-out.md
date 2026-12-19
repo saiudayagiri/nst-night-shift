@@ -3,7 +3,7 @@ A deploy was built and the roll-out commit ("chore(deploy): roll out <sha> [skip
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get deployment opensource-tracker -o jsonpath='{.spec.template.spec.containers[*].image}{"\n"}'
 sudo kubectl -n fleet-default get bundle,bundledeployment | grep opensource-tracker
 sudo kubectl -n fleet-default describe bundle <bundle>   # Conditions: the message

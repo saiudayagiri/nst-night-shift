@@ -4,7 +4,7 @@ The Kubernetes API of this cluster does not answer. Night Shift cannot see insid
 ## Check
 ```sh
 ping -c 3 <control node>
-ssh nst-cluster
+# <access for this cluster>
 sudo systemctl status k3s
 sudo kubectl get nodes
 ```

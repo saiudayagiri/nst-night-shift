@@ -5,7 +5,7 @@ The site does not answer (connection refused, DNS failure or timeout).
 ```sh
 curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\n' <url>
 dig +short <host>
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods,ingress
 ```
 

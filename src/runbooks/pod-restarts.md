@@ -3,7 +3,7 @@ A pod restarts more often than it should. It may still be running, but something
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods
 sudo kubectl -n opensource-tracker describe pod <pod>   # Last State, Reason, Exit Code
 sudo kubectl -n opensource-tracker logs <pod> --previous --tail=100

@@ -831,6 +831,16 @@ describe("runClerk: dry run", () => {
 });
 
 describe("renderIssue", () => {
+  it("shows the cluster's own access in the check steps, and a generic line when none is configured", () => {
+    const withAccess = renderIssue(finding(1), { since: at(1), access: { pune: "ssh nst-cluster, then sudo kubectl", rishihood: "ssh nst-rn1" } }).body;
+    expect(withAccess).toContain("# ssh nst-cluster, then sudo kubectl");
+    expect(withAccess).not.toContain("<access for this cluster>");
+    expect(withAccess).not.toContain("ssh nst-rn1");
+    const without = renderIssue(finding(1), { since: at(1) }).body;
+    expect(without).toContain("# get a shell with kubectl on this cluster");
+    expect(without).not.toContain("<access for this cluster>");
+  });
+
   it("says what is wrong, where, since when and how to check it, in plain words", () => {
     const node = finding(1);
 

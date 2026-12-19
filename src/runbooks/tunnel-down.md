@@ -3,7 +3,7 @@ A Cloudflare tunnel is down. Sites behind it fail from outside with 530 or 1033,
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo systemctl status cloudflared          # if it runs on the host
 sudo kubectl -n cloudflare get pods        # if it runs in the cluster (namespace may differ)
 ping -c 3 1.1.1.1                          # does the machine have internet?

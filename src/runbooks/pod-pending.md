@@ -3,7 +3,7 @@ A pod is stuck in Pending: it was not scheduled, or it cannot start.
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker describe pod <pod>   # Events at the bottom say why
 sudo kubectl get nodes
 sudo kubectl -n opensource-tracker get pvc

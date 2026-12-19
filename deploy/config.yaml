@@ -14,6 +14,10 @@ data:
       # pune is not read yet. Its read-only kubeconfig will be a Secret mounted at /etc/night-shift/kube/pune
       # (see deploy/README.md); then add: - { name: pune, kubeconfig: /etc/night-shift/kube/pune/kubeconfig }
       # The URLs, journeys and tracker below already name pune, so its problems are blamed on the right sites later.
+    # How a person gets a shell with kubectl on each cluster (shown in the issues' check steps).
+    access:
+      pune: "ssh nst-cluster, then sudo kubectl"
+      rishihood: "ssh nst-rn1, then sudo -n k3s kubectl"
     urls:
       - { url: https://os.nstsdc.org, cluster: pune }
       - { url: https://cluster.nstsdc.org, cluster: pune }

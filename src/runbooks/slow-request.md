@@ -4,7 +4,7 @@ A request that visitors make (a page or an API call that Night Shift times every
 ## Check
 ```sh
 curl -sS -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} first-byte %{time_starttransfer} total %{time_total}\n' <url>
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl top pods -n opensource-tracker
 sudo kubectl -n opensource-tracker get pods
 sudo kubectl -n opensource-tracker logs deploy/opensource-tracker --tail=100

@@ -3,7 +3,7 @@ The ingress has no ready pod to send this site's requests to.
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get ingress,svc,endpoints
 sudo kubectl -n opensource-tracker get pods -o wide
 ```

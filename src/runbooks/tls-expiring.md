@@ -4,7 +4,7 @@ The site's TLS certificate is close to its expiry date, or past it.
 ## Check
 ```sh
 curl -sSvI https://<host> 2>&1 | grep -i 'expire date'
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get certificate,ingress
 ```
 

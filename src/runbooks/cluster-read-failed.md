@@ -3,7 +3,7 @@ Night Shift could not read part of this cluster (often a permission or a timeout
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl auth can-i list pods -A --as=<night-shift user>
 sudo kubectl get --raw /readyz?verbose | tail -n 20
 ```

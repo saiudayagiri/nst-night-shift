@@ -3,7 +3,7 @@ The CronJob that refreshes the tracker's caches is suspended or has no recent su
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get cronjob
 sudo kubectl -n opensource-tracker get jobs,pods -o wide
 sudo kubectl -n opensource-tracker describe pod <newest job pod>   # the reason it fails

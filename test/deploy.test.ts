@@ -36,15 +36,22 @@ describe("deploy manifests", () => {
     expect(all.find(({ doc }) => doc.kind === "Namespace")?.doc.metadata.name).toBe("night-shift");
   });
 
-  it("binds only the built-in view ClusterRole to the night-shift ServiceAccount, and has no other RBAC", () => {
+  it("binds only view and night-shift-read-nodes to the night-shift ServiceAccount, and the latter reads nodes only", () => {
     const kinds = all.map(({ doc }) => doc.kind);
-    expect(kinds.filter((kind) => /^(Cluster)?Role(Binding)?$/.test(kind))).toEqual(["ClusterRoleBinding"]);
-    const binding = all.find(({ doc }) => doc.kind === "ClusterRoleBinding")?.doc as unknown as {
-      roleRef: { kind: string; name: string };
-      subjects: { kind: string; name: string; namespace: string }[];
-    };
-    expect(binding.roleRef).toMatchObject({ kind: "ClusterRole", name: "view" });
-    expect(binding.subjects).toEqual([{ kind: "ServiceAccount", name: "night-shift", namespace: "night-shift" }]);
+    expect(kinds.filter((kind) => /^(Cluster)?Role(Binding)?$/.test(kind)).sort()).toEqual(["ClusterRole", "ClusterRoleBinding", "ClusterRoleBinding"]);
+    const bindings = all.filter(({ doc }) => doc.kind === "ClusterRoleBinding").map(
+      ({ doc }) => doc as unknown as { roleRef: { kind: string; name: string }; subjects: unknown[] },
+    );
+    expect(bindings.map((binding) => binding.roleRef).sort((x, y) => x.name.localeCompare(y.name))).toEqual([
+      { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "night-shift-read-nodes" },
+      { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "view" },
+    ]);
+    for (const binding of bindings) {
+      expect(binding.subjects).toEqual([{ kind: "ServiceAccount", name: "night-shift", namespace: "night-shift" }]);
+    }
+    const role = all.find(({ doc }) => doc.kind === "ClusterRole")?.doc as unknown as { metadata: { name: string }; rules: unknown[] };
+    expect(role.metadata.name).toBe("night-shift-read-nodes");
+    expect(role.rules).toEqual([{ apiGroups: [""], resources: ["nodes"], verbs: ["get", "list", "watch"] }]);
   });
 
   it("has no Secret object and no secret value, and wires the optional keys as optional", () => {
@@ -107,6 +114,7 @@ describe("deploy manifests", () => {
     expect(config.clusters.map((cluster) => [cluster.name, cluster.kubeconfig])).toEqual([["rishihood", "in-cluster"]]);
     expect(config.repo).toBe("nst-sdc/Open-Source-Tracker-NST");
     expect(config.issuesRepo).toBe("saiudayagiri/nst-night-shift");
+    expect(config.access).toEqual({ pune: "ssh nst-cluster, then sudo kubectl", rishihood: "ssh nst-rn1, then sudo -n k3s kubectl" });
     expect(config.urls).toHaveLength(4);
     expect(config.urlClusters["https://os.nstsdc.org"]).toBe("pune");
     expect(config.urlClusters["https://memory.airis.org.in"]).toBe("rishihood");

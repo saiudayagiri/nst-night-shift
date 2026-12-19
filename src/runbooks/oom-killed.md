@@ -3,7 +3,7 @@ A container was killed for using more memory than its limit (OOMKilled, exit cod
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker describe pod <pod>   # Last State: OOMKilled
 sudo kubectl -n opensource-tracker top pod
 ```

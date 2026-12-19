@@ -3,7 +3,7 @@ The tracker's logs show GitHub turning its requests down for the rate limit, so 
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker logs -l app=opensource-tracker --since=30m --tail=2000 | grep -ci 'rate limit'
 gh api rate_limit --jq .resources   # with the token the tracker uses
 ```

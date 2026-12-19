@@ -4,7 +4,7 @@ The site answers with a server error (5xx).
 ## Check
 ```sh
 curl -sS -i <url> | head -n 20
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods
 sudo kubectl -n opensource-tracker logs deploy/opensource-tracker --tail=100
 ```

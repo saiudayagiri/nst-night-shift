@@ -3,7 +3,7 @@ A container keeps crashing. Kubernetes waits longer before each restart (CrashLo
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods -o wide
 sudo kubectl -n opensource-tracker logs <pod> --previous --tail=100
 sudo kubectl -n opensource-tracker describe pod <pod>   # last state, exit code

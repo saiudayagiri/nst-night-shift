@@ -3,7 +3,7 @@ A volume is nearly full. When it is full, writes fail.
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pvc
 sudo kubectl -n opensource-tracker exec <pod> -- df -h   # run by a human, not by Night Shift
 ```

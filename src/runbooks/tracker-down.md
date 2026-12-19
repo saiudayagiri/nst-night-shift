@@ -4,7 +4,7 @@ The tracker's server does not pass its own health check.
 ## Check
 ```sh
 curl -sS -i https://os.nstsdc.org/api/health
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods
 sudo kubectl -n opensource-tracker logs deploy/opensource-tracker --tail=100
 ```

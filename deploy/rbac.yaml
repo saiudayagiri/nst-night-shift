@@ -1,4 +1,4 @@
-# Night Shift reads clusters and nothing else: the built-in `view` ClusterRole, no other RBAC.
+# Night Shift reads clusters and nothing else: the built-in `view` ClusterRole plus read-only access to nodes.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -14,6 +14,29 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: view
+subjects:
+  - kind: ServiceAccount
+    name: night-shift
+    namespace: night-shift
+---
+# `view` does not cover cluster-scoped nodes: this role adds exactly that, read only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: night-shift-read-nodes
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: night-shift-read-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: night-shift-read-nodes
 subjects:
   - kind: ServiceAccount
     name: night-shift

@@ -240,6 +240,11 @@ const configShape = z.strictObject({
   journeys: z.array(journeySchema).refine((journeys) => !hasDuplicates(journeys.map((journey) => journey.name)), { error: "journey names must be unique" }).optional(),
   /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
   urlClusters: z.record(z.string(), clusterName).optional(),
+  /**
+   * How a person gets a shell with kubectl on each cluster, by cluster name (it may name a cluster that is not read).
+   * Shown in an issue's check steps, where the runbooks say `<access for this cluster>`.
+   */
+  access: z.record(clusterName, z.string().min(1, "access must not be empty").max(300)).optional(),
   /** The tracker repo to watch, as `owner/name`. */
   repo: z.string().regex(REPO, "expected owner/name"),
   /**

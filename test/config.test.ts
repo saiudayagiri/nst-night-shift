@@ -195,6 +195,7 @@ describe("parseConfig", () => {
       { ...valid, clusters: [...valid.clusters, ...valid.clusters] },
       /cluster names must be unique/,
     ],
+    ["an empty access string", { ...valid, access: { pune: "" } }, /access/],
     ["an empty kubeconfig", { ...valid, clusters: [{ name: "pune", kubeconfig: "" }] }, /kubeconfig/],
     ["an upper-case cluster name", { ...valid, clusters: [{ ...valid.clusters[0], name: "Pune" }] }, /lowercase/],
     ["a cluster named like another check's scope", { ...valid, clusters: [{ ...valid.clusters[0], name: "sites" }] }, /taken by the other checks/],
@@ -288,6 +289,7 @@ describe("loadConfig", () => {
     const example = fileURLToPath(new URL("../config/example.yaml", import.meta.url));
 
     await expect(loadConfig(example)).resolves.toEqual({
+      access: { pune: "ssh nst-cluster, then sudo kubectl", rishihood: "ssh nst-rn1, then sudo -n k3s kubectl" },
       clusters: [
         { name: "pune", kubeconfig: "/secrets/pune.kubeconfig", ...userPrefix },
         { name: "rishihood", kubeconfig: "/secrets/rishihood.kubeconfig", ...userPrefix },

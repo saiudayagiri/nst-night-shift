@@ -3,7 +3,7 @@ The tracker's logs show writes to its store failing, so a refresh cannot save wh
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker logs -l app=opensource-tracker --since=30m --tail=200 | grep -iE 'StoreUnavailable|CacheWrite|closed'
 sudo kubectl -n opensource-tracker get pods,pvc
 ```

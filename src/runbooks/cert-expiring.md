@@ -3,7 +3,7 @@ A TLS certificate in the cluster is close to its expiry date, or past it. cert-m
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get certificate,ingress
 sudo kubectl -n opensource-tracker describe certificate <name>   # Events: renewal errors
 sudo kubectl -n cert-manager logs deploy/cert-manager --tail=100

@@ -3,7 +3,7 @@ A pod cannot pull its container image, so it does not start (ImagePullBackOff).
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker describe pod <pod>   # Events: the pull error
 sudo kubectl -n opensource-tracker get pod <pod> -o wide   # which node
 ```

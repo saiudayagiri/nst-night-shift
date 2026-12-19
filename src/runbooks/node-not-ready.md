@@ -3,7 +3,7 @@ A node is not Ready. Its pods may be stopped and nothing new is scheduled on it.
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl get nodes -o wide
 sudo kubectl describe node <node>   # Conditions and Events
 ```

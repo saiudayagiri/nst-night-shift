@@ -4,7 +4,7 @@ The leaderboard cache of one period holds clearly fewer entries than one tick ea
 ## Check
 ```sh
 curl -sS https://os.nstsdc.org/api/refresh?period=all   # GET: count and age
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker logs deploy/opensource-tracker --since=2h --tail=200
 ```
 

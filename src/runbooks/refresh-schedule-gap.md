@@ -4,7 +4,7 @@ No scheduled run of the refresh workflow has succeeded for a while. GitHub often
 ## Check
 ```sh
 gh run list --repo nst-sdc/Open-Source-Tracker-NST --workflow <name> --event schedule --limit 10
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get cronjob
 ```
 

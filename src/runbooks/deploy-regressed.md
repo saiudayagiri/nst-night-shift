@@ -3,7 +3,7 @@ Within 45 minutes of a deploy the new pods crash-loop or are killed for memory, 
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get pods -o wide
 sudo kubectl -n opensource-tracker logs deployment/opensource-tracker --previous --tail=50
 curl -sS -i https://os.nstsdc.org/api/health

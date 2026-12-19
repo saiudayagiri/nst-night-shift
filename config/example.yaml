@@ -1,6 +1,12 @@
 # Night Shift example config. Copy it, adjust the paths, and pass the copy to loadConfig().
 # No secrets belong here: kubeconfigs are mounted from Kubernetes Secrets, tokens come from env.
 
+# How a person gets a shell with kubectl on each cluster (shown in the issues' check steps). Optional; the
+# names need not be clusters that are read.
+access:
+  pune: "ssh nst-cluster, then sudo kubectl"
+  rishihood: "ssh nst-rn1, then sudo -n k3s kubectl"
+
 # Clusters to read. Each kubeconfig must be read-only (bound to the built-in `view` ClusterRole).
 clusters:
   - name: pune

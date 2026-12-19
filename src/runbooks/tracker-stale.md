@@ -4,7 +4,7 @@ The tracker has not rebuilt the leaderboard cache of one period for too long, so
 ## Check
 ```sh
 curl -sS https://os.nstsdc.org/api/refresh?period=all   # GET reads the cache age and count only
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get cronjob,jobs
 gh run list --repo nst-sdc/Open-Source-Tracker-NST --limit 10
 ```

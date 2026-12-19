@@ -99,6 +99,8 @@ export interface ClerkDeps {
   readonly log?: ClerkLog;
   /** The configured site URLs, so a site issue shows the exact URL (a subject has no scheme). */
   readonly urls?: readonly string[];
+  /** How to get a shell with kubectl, by cluster name (config `access`). */
+  readonly access?: Readonly<Record<string, string>> | undefined;
   /** Default and ceiling: 20. */
   readonly maxWritesPerTick?: number;
   /** Default: 3. */
@@ -486,7 +488,7 @@ export function runbookOf(kind: string): string | undefined {
 }
 
 /** The "Check" and "Fix" sections of the runbook, as issue Markdown (headings become bold lines). */
-export function runbookSteps(kind: string): string | undefined {
+export function runbookSteps(kind: string, access?: string): string | undefined {
   const sections = (runbookOf(kind) ?? "").split(/^## /m).slice(1);
   const wanted = sections.filter((section) => /^(Check|Fix)\b/.test(section));
   if (wanted.length === 0) {
@@ -498,8 +500,12 @@ export function runbookSteps(kind: string): string | undefined {
       return `**${title}**\n${rest.join("\n")}`;
     })
     .join("\n\n")
-    .replaceAll("<!--", "<! --");
+    .replaceAll("<!--", "<! --")
+    .replaceAll(ACCESS_PLACEHOLDER, access === undefined ? "get a shell with kubectl on this cluster" : oneLine(access).replaceAll("`", "'"));
 }
+
+/** What the runbooks write where a person needs a shell with kubectl; each cluster's config `access` replaces it. */
+const ACCESS_PLACEHOLDER = "<access for this cluster>";
 
 function code(text: string): string {
   return `\`${oneLine(text).replaceAll("`", "'")}\``;
@@ -755,6 +761,8 @@ export interface RenderOptions {
   /** The root of the finding's cause chain when it is another finding: this issue then says "Caused by" and leaves the steps to the root's issue. */
   readonly cause?: RelatedIssue | undefined;
   readonly urls?: readonly string[];
+  /** How to get a shell with kubectl, by cluster name. */
+  readonly access?: Readonly<Record<string, string>> | undefined;
   /** The repo the issues go to. A deploy of this same repo names its pull request as `#12`, which GitHub links. */
   readonly issuesRepo?: string | undefined;
   readonly closeAfterAbsentTicks?: number;
@@ -821,12 +829,12 @@ function whyLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
 }
 
 /** The runbook's Check and Fix. A finding caused by another one points at the root's issue instead of repeating the steps. */
-function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
+function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined): string[] {
   if (cause !== undefined) {
     const where = cause.number === undefined ? `the issue ${code(cause.title)}` : `#${String(cause.number)}`;
     return ["", "**What to do:** fix the root cause first. The steps are in " + where + "; this problem should clear with it."];
   }
-  const steps = runbookSteps(finding.kind);
+  const steps = runbookSteps(finding.kind, access);
   return steps === undefined ? [] : ["", "**What to do:**", "", steps];
 }
 
@@ -877,7 +885,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "**How to check it by hand:**",
     "",
     ...check,
-    ...whatToDoLines(finding, options.cause),
+    ...whatToDoLines(finding, options.cause, options.access?.[finding.cluster]),
     "",
     "---",
     `Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. ` +
@@ -1085,9 +1093,10 @@ function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], 
   return result;
 }
 
-function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "closeAfterAbsentTicks" | "issuesRepo"> {
+function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "access" | "closeAfterAbsentTicks" | "issuesRepo"> {
   return {
     issuesRepo: deps.repo,
+    ...(deps.access === undefined ? {} : { access: deps.access }),
     ...(deps.urls === undefined ? {} : { urls: deps.urls }),
     ...(deps.closeAfterAbsentTicks === undefined ? {} : { closeAfterAbsentTicks: deps.closeAfterAbsentTicks }),
   };

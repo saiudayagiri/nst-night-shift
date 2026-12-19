@@ -3,7 +3,7 @@ A Deployment has fewer replicas available than it asks for.
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker get deploy,pods -o wide
 sudo kubectl -n opensource-tracker describe deploy <name>   # Conditions, Events
 sudo kubectl -n opensource-tracker rollout status deploy/<name> --timeout=10s

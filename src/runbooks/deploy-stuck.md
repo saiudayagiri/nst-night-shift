@@ -3,7 +3,7 @@ The new image tag is in the Deployment, but 15 minutes later the rollout is not 
 
 ## Check
 ```sh
-ssh nst-cluster
+# <access for this cluster>
 sudo kubectl -n opensource-tracker rollout status deployment/opensource-tracker --timeout=10s
 sudo kubectl -n opensource-tracker get pods -o wide   # new pods: status and node
 sudo kubectl -n opensource-tracker describe pod <new pod>   # Events: the pull error
