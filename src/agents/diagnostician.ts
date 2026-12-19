@@ -42,6 +42,7 @@ const RANK = new Map<string, number>([
   ["site-error", 7],
   ["no-backend", 7],
   ["slow", 7],
+  ["site-flapping", 7],
 ]);
 
 const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regressed"];
@@ -84,6 +85,7 @@ const CAUSES = new Map<string, readonly string[]>([
   ["site-error", SITE_CAUSES],
   ["no-backend", SITE_CAUSES],
   ["slow", SITE_CAUSES],
+  ["site-flapping", SITE_CAUSES],
 ]);
 
 /** Kinds that are a fact about one cluster: they are only blamed for what runs in that cluster. */
@@ -128,7 +130,30 @@ const PHRASE = new Map<string, string>([
   ["site-error", "a site answers with errors"],
   ["no-backend", "a site has no backend"],
   ["slow", "a site is slow"],
+  ["site-flapping", "a site keeps dropping for short periods"],
+  ["user-run-stopped", "user runs stopped"],
+  ["user-run-waiting", "user runs are waiting"],
 ]);
+
+const TUNNEL_PODS = /cloudflared|coredns/i;
+
+/**
+ * A flapping site while cloudflared or coredns restarted or went down in the same tick (same
+ * cluster when it is known): the machine that runs them has lost its internet. The tick's findings
+ * carry no restart times, so "at the same times" is the tick's window.
+ */
+function internetLoss(finding: Finding, all: readonly Finding[], clusterOf: ClusterLocator): Finding | undefined {
+  if (finding.kind !== "site-flapping") {
+    return undefined;
+  }
+  const cluster = clusterOf(finding);
+  return all.find(
+    (other) =>
+      ["pod-restarts", "pod-crashloop", "tunnel-down"].includes(other.kind) &&
+      TUNNEL_PODS.test(other.subject) &&
+      (cluster === undefined || clusterOf(other) === cluster),
+  );
+}
 
 function refreshCauseOf(finding: Finding): "tunnel" | "auth" | "app" | "unknown" {
   if (/tunnel down/i.test(finding.detail)) {
@@ -227,6 +252,11 @@ function deployName(deploy: DeployRef): string {
 /** Gives every finding its `rootCause` and `why`. The order and the other fields are kept. */
 export function diagnose(findings: readonly Finding[], clusterOf: ClusterLocator = defaultLocator, deploys: readonly DeployRef[] = []): Finding[] {
   return findings.map((finding) => {
+    const loss = internetLoss(finding, findings, clusterOf);
+    if (loss !== undefined) {
+      const why = `Likely cause: the control machine is losing internet: cloudflared or coredns restarted in the same period, so ${PHRASE.get(finding.kind) ?? finding.kind}.`;
+      return { ...finding, rootCause: rootOf(loss, findings, clusterOf).fingerprint, why };
+    }
     const root = rootOf(finding, findings, clusterOf);
     if (root.fingerprint === finding.fingerprint && DEPLOY_EFFECTS.has(finding.kind)) {
       const deploy = deployBefore(finding, deploys, clusterOf);

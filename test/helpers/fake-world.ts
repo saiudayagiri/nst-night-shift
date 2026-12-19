@@ -11,6 +11,7 @@ import {
   type LogSignals,
   type RawCronJob,
   type RawDeployment,
+  type RawEvent,
   type RawJob,
   type RawNode,
   type RawPod,
@@ -72,6 +73,7 @@ export interface SiteAnswer {
 export interface FakeCluster {
   nodes: RawNode[];
   pods: RawPod[];
+  events: RawEvent[];
   deployments: RawDeployment[];
   cronJobs: RawCronJob[];
   jobs: RawJob[];
@@ -166,6 +168,7 @@ export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): F
       },
     ],
     pods: [],
+    events: [],
     deployments: [],
     cronJobs: [],
     jobs: [],
@@ -183,7 +186,7 @@ export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): F
       cluster.podLists += 1;
       return read("list pods", () => cluster.pods);
     },
-    listEvents: () => read("list events", () => []),
+    listEvents: () => read("list events", () => cluster.events),
     listPVCs: () => read("list pvcs", () => []),
     listIngressTLS: () => read("list ingresses", () => []),
     listDeployments: () => read("list deployments", () => cluster.deployments),

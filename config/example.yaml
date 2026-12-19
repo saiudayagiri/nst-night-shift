@@ -7,6 +7,9 @@ clusters:
     kubeconfig: /secrets/pune.kubeconfig
   - name: rishihood
     kubeconfig: /secrets/rishihood.kubeconfig
+    # Optional. Namespaces that start with this are students' (default s-; null switches it off). Their runs
+    # are reported as counts only; the per-namespace detail goes to $DATA_DIR/private and USER_RUN_WEBHOOK_URL.
+    userNamespacePrefix: s-
 
 # Sites to probe. An entry is a URL, or { url, cluster } to say which cluster serves it. A cluster problem
 # (node not ready, tunnel down, ...) is only blamed for the sites of that cluster; a site with no cluster is never blamed on one.
@@ -17,6 +20,14 @@ urls:
     cluster: pune
   - url: https://memory.airis.org.in
     cluster: rishihood
+
+# Optional. The pulse: one GET per URL every pulseSeconds (min 5, default 30), 5 s timeout, to catch tunnel drops
+# a 30-minute tick misses. [] switches it off. These are the defaults.
+pulseSeconds: 30
+pulseUrls:
+  - https://cluster.airis.org.in
+  - https://cluster.nstsdc.org
+  - https://os.nstsdc.org/api/health
 
 # Tracker repo to watch (read-only).
 repo: nst-sdc/Open-Source-Tracker-NST

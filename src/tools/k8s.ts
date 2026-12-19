@@ -46,6 +46,7 @@ export interface RawCondition {
   status?: string;
   reason?: string;
   message?: string;
+  lastTransitionTime?: string;
 }
 
 export interface RawNode {
@@ -386,8 +387,8 @@ function pickMeta(meta: V1ObjectMeta | undefined) {
   };
 }
 
-function pickConditions(conditions: RawCondition[] | undefined) {
-  return conditions?.map(({ type, status, reason, message }) => ({ type, status, reason, message }));
+function pickConditions(conditions: readonly (Omit<RawCondition, "lastTransitionTime"> & { lastTransitionTime?: Date | string })[] | undefined) {
+  return conditions?.map(({ type, status, reason, message, lastTransitionTime }) => ({ type, status, reason, message, lastTransitionTime }));
 }
 
 function pickTermination(terminated: V1ContainerStateTerminated | undefined) {

@@ -44,12 +44,19 @@ const trackerDeploy = {
   deployment: "opensource-tracker",
   url: "https://os.nstsdc.org",
 };
+const defaultPulse = {
+  pulseSeconds: 30,
+  pulseUrls: ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"],
+};
+const userPrefix = { userNamespacePrefix: "s-" };
 const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
 
 describe("parseConfig", () => {
   it("fills in the default thresholds, the default issues repo, the default tracker, the default diagnostics and the default schedule", () => {
     expect(parseConfig(valid)).toEqual({
       ...valid,
+      clusters: [{ ...valid.clusters[0], ...userPrefix }],
+      ...defaultPulse,
       urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,
@@ -111,6 +118,20 @@ describe("parseConfig", () => {
       url: "https://os.nstsdc.org",
       periods: ["week", "2026-12"],
     });
+  });
+
+  it("defaults the user namespace prefix and the pulse, and takes them from the config", () => {
+    const config = parseConfig({
+      ...valid,
+      clusters: [{ ...valid.clusters[0], userNamespacePrefix: "u-" }, { name: "pune2", kubeconfig: "/k", userNamespacePrefix: null }, { name: "pune3", kubeconfig: "/k" }],
+      pulseSeconds: 10,
+      pulseUrls: [],
+    });
+    expect(config.clusters.map((cluster) => cluster.userNamespacePrefix)).toEqual(["u-", null, "s-"]);
+    expect(config.pulseSeconds).toBe(10);
+    expect(config.pulseUrls).toEqual([]);
+    expect(() => parseConfig({ ...valid, pulseSeconds: 1 })).toThrow(/pulseSeconds/);
+    expect(() => parseConfig({ ...valid, pulseUrls: ["ftp://x.example"] })).toThrow(/pulseUrls/);
   });
 
   it("takes the issues repo from the config", () => {
@@ -232,9 +253,10 @@ describe("loadConfig", () => {
 
     await expect(loadConfig(example)).resolves.toEqual({
       clusters: [
-        { name: "pune", kubeconfig: "/secrets/pune.kubeconfig" },
-        { name: "rishihood", kubeconfig: "/secrets/rishihood.kubeconfig" },
+        { name: "pune", kubeconfig: "/secrets/pune.kubeconfig", ...userPrefix },
+        { name: "rishihood", kubeconfig: "/secrets/rishihood.kubeconfig", ...userPrefix },
       ],
+      ...defaultPulse,
       urls: ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"],
       repo: "nst-sdc/Open-Source-Tracker-NST",
       urlClusters: {
@@ -262,6 +284,8 @@ describe("loadConfig", () => {
 
     await expect(loadConfig(path)).resolves.toEqual({
       ...valid,
+      clusters: [{ ...valid.clusters[0], ...userPrefix }],
+      ...defaultPulse,
       urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,
@@ -285,6 +309,8 @@ describe("loadConfig", () => {
 
     await expect(loadConfig(path)).resolves.toEqual({
       ...valid,
+      clusters: [{ ...valid.clusters[0], ...userPrefix }],
+      ...defaultPulse,
       urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,

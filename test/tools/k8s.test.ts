@@ -442,7 +442,7 @@ describe("clusterReaderOver", () => {
             labels: {},
             ownerReferences: [{ kind: "CronJob", name: "opensource-tracker-refresh" }],
           },
-          status: { startTime: "2026-12-19T19:45:00.000Z", failed: 4, conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded" }] },
+          status: { startTime: "2026-12-19T19:45:00.000Z", failed: 4, conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded", lastTransitionTime: "2026-12-19T19:50:00.000Z" }] },
         },
       ],
     ]);

@@ -19,6 +19,7 @@ import {
   type RawPVC,
   type RawTermination,
 } from "../tools/k8s.ts";
+import { userRunFindings, userRunsOf, withoutUserNamespaces, type UserRun } from "./user-runs.ts";
 
 /**
  * The Cluster Scout's rules. Plain code turns what a ClusterReader returned into Findings;
@@ -36,6 +37,8 @@ export type ClusterFindingKind =
   | "tunnel-down"
   | "deployment-degraded"
   | "oom-killed"
+  | "user-run-stopped"
+  | "user-run-waiting"
   | "refresh-cycle-stopped"
   | "cluster-unreachable"
   | "cluster-read-failed";
@@ -85,6 +88,16 @@ export interface ClusterCheckContext {
   readonly cronJobs?: readonly WatchedCronJob[];
   /** The log signals to count in this cluster. None: no pod log is read. */
   readonly logSignals?: LogSignalWatch;
+  /**
+   * Namespaces that start with this are students' (`s-`). Their objects are kept out of every other
+   * rule and become `user-run-stopped` / `user-run-waiting` Findings that hold counts only.
+   * Without it nothing is treated as a user namespace.
+   */
+  readonly userNamespacePrefix?: string;
+  /** How far back a stopped user run counts: one tick interval. Default: 30 minutes. */
+  readonly userRunWindowMs?: number;
+  /** Gets the user runs, with their namespaces. It is for `$DATA_DIR/private` and the webhook, never for a Finding. */
+  readonly onUserRuns?: (runs: readonly UserRun[]) => void;
 }
 
 /** What one tick read from a cluster. A list that could not be read is left out. */
@@ -818,6 +831,7 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     wanted ? read(what, look) : Promise.resolve([]);
 
   const watchesCronJobs = (context.cronJobs ?? []).length > 0;
+  const prefix = context.userNamespacePrefix === "" ? undefined : context.userNamespacePrefix;
   const patterns = context.logSignals?.patterns ?? [];
   const selectors = patterns.length > 0 ? (context.logSignals?.selectors ?? []) : [];
 
@@ -829,7 +843,7 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     read("ingress TLS", () => reader.listIngressTLS()),
     read("deployments", () => reader.listDeployments()),
     readIf(watchesCronJobs, "cronjobs", () => reader.listCronJobs()),
-    readIf(watchesCronJobs, "jobs", () => reader.listJobs()),
+    readIf(watchesCronJobs || prefix !== undefined, "jobs", () => reader.listJobs()),
     Promise.all(
       selectors.map(async ({ namespace, labelSelector }): Promise<LogSignalReading | undefined> => {
         const result = await read(`logs of ${namespace}/${labelSelector}`, () => reader.readLogSignals({ namespace, labelSelector, patterns }));
@@ -853,7 +867,14 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     ];
   }
 
-  const findings = clusterFindings({ nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logSignals }, context);
+  const snapshot = { nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logSignals };
+  let userFindings: Finding[] = [];
+  if (prefix !== undefined) {
+    const runs = userRunsOf(snapshot, { cluster: context.cluster, prefix, now: context.now, windowMs: context.userRunWindowMs ?? 30 * MINUTE_MS });
+    context.onUserRuns?.(runs);
+    userFindings = userRunFindings(runs, context);
+  }
+  const findings = [...clusterFindings(prefix === undefined ? snapshot : withoutUserNamespaces(snapshot, prefix), context), ...userFindings];
   if (failures.length > 0) {
     findings.unshift(
       finding(

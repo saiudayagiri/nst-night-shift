@@ -22,8 +22,13 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - Runbooks: `src/runbooks/<kind>.md` (copied to dist by `npm run build`); a test fails if a kind in the Clerk's TITLES has none. Issues show Check and Fix; a child issue says "Caused by #N" instead.
 - Later task: discover hosts from cluster Ingress rules and probe them (`ignoreHosts`; appear/disappear in the morning report). Not done.
 
+## Pulse and user runs (Task 10d)
+- Pulse (`src/pulse.ts`, started by `main` unless `--once`): GET every `pulseSeconds` on `pulseUrls`, 5 s, appends `pulse/<utc day>.jsonl`. The site-prober step reads the last tick interval and files `site-flapping` (>=2 outages or >=2 min down); the Verifier's second look reads the same samples. With cloudflared/coredns restarting in the same tick the Diagnostician says "control machine losing internet". Pulse files are not pruned yet.
+- User runs (`src/checks/user-runs.ts`): per cluster `userNamespacePrefix` (default `s-`, `null` = off). `scoutCluster` strips those namespaces from every other rule and makes `user-run-stopped` (warning) / `user-run-waiting` (info) Findings with counts only, subject `user-runs/<cluster>`. Window = `tickMinutes`.
+- PRIVACY: the namespaced `UserRun`s go only to `private/user-runs-<day>.jsonl` and the optional `USER_RUN_WEBHOOK_URL` (POST `{runs}`; failure is logged as a code). Guard: `test/user-runs-privacy.test.ts` scans issues, comments, report, model prompts and Clerk state for any `s-` name.
+
 ## State (`$DATA_DIR`)
-- `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`.
+- `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`, `pulse/`, `private/`.
 
 ## Clerk idempotency
 - GitHub is the record: open `night-shift` issues listed first; body ends with `<!-- night-shift:state {...} -->` and `<!-- fp:<fingerprint> -->`. Create skipped if an open issue has the fp line; rewrite skipped if hash equals; duplicate fp -> newer closed.

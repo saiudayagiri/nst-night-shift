@@ -27,6 +27,15 @@ const clusterSchema = z.strictObject({
     .refine((name) => !RESERVED_SCOPES.has(name), { error: "sites, repo, tracker and deploys are taken by the other checks" }),
   /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
   kubeconfig: z.string().min(1, "kubeconfig path must not be empty"),
+  /**
+   * Namespaces that start with this are students' (`s-<name>`). Their runs are reported as counts
+   * only, and the detail goes to `$DATA_DIR/private` and the user-run webhook. `null` switches it off.
+   */
+  userNamespacePrefix: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes")
+    .nullable()
+    .default("s-"),
 });
 
 /** Defaults come from docs/PLAN.md. */
@@ -185,6 +194,8 @@ const scheduleSchema = z.strictObject({
 
 const httpUrl = z.url({ protocol: /^https?$/, error: "expected an http(s) URL" });
 
+const DEFAULT_PULSE_URLS = ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"];
+
 const configShape = z.strictObject({
   clusters: z
     .array(clusterSchema)
@@ -197,6 +208,10 @@ const configShape = z.strictObject({
     .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional() })]))
     .min(1, "list at least one URL")
     .refine((urls) => !hasDuplicates(urls.map((entry) => (typeof entry === "string" ? entry : entry.url))), { error: "URLs must be unique" }),
+  /** Seconds between two pulse probes (a light GET loop that catches 30-second tunnel drops). */
+  pulseSeconds: z.number().min(5).default(30),
+  /** The URLs the pulse probes. `[]` switches the pulse off. */
+  pulseUrls: z.array(httpUrl).refine((urls) => !hasDuplicates(urls), { error: "pulse URLs must be unique" }).default(DEFAULT_PULSE_URLS),
   /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
   urlClusters: z.record(z.string(), clusterName).optional(),
   /** The tracker repo to watch, as `owner/name`. */

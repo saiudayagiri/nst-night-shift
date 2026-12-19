@@ -6,6 +6,7 @@ import { ConfigError, loadConfig, type Config } from "./config.ts";
 import { crewFromEnv, type Crew, type TickResult } from "./crew.ts";
 import { createRunLog, type RunLog } from "./log.ts";
 import { acquireLock, LOCK_FILE, LockHeldError, type FileLock, type LockOptions } from "./lock.ts";
+import { startPulse, type Pulse } from "./pulse.ts";
 import { nextSlotStart, reportDue, slotOf, tickIntervalMs } from "./schedule.ts";
 import { fileTickStore, pickTick, type TickStore } from "./ticks.ts";
 
@@ -65,6 +66,8 @@ export interface MainOptions {
   readonly clock?: () => number;
   /** Waits between ticks. It must return early when the signal aborts. Default: a timer. */
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Starts the pulse loop (not with `--once`). Default: `startPulse`. `null`: no pulse. */
+  readonly pulse?: ((config: Config, options: { readonly dataDir: string; readonly log: RunLog }) => Pulse) | null;
   /** Passed to the file lock. */
   readonly lock?: Omit<LockOptions, "onLost">;
 }
@@ -232,6 +235,10 @@ async function runLoop(loop: Loop): Promise<number> {
   }
 }
 
+function defaultPulse(config: Config, { dataDir, log }: { readonly dataDir: string; readonly log: RunLog }): Pulse {
+  return startPulse({ urls: config.pulseUrls, intervalMs: config.pulseSeconds * 1000, dataDir, log });
+}
+
 /** Returns the process exit code. */
 export async function main(options: MainOptions = {}): Promise<number> {
   const env = options.env ?? process.env;
@@ -316,8 +323,12 @@ export async function main(options: MainOptions = {}): Promise<number> {
     return 1;
   }
 
+  let pulse: Pulse | undefined;
   try {
     const crew = (options.crew ?? crewFromEnv)(config, { dryRun, dataDir, log, env });
+    if (!once && config.pulseUrls.length > 0 && options.pulse !== null) {
+      pulse = (options.pulse ?? defaultPulse)(config, { dataDir, log });
+    }
     log.info("loop.started", { pid: process.pid, once, dryRun, tickMinutes: config.schedule.tickMinutes, dataDir });
     const code = await runLoop({
       config,
@@ -334,6 +345,7 @@ export async function main(options: MainOptions = {}): Promise<number> {
     log.info("loop.stopped", { pid: process.pid, code });
     return lockState.lost ? 1 : code;
   } finally {
+    pulse?.stop();
     lock.release();
   }
 }

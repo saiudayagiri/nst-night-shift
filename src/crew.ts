@@ -30,6 +30,9 @@ import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier
 import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/cluster.ts";
 import { checkDeployTarget, DEPLOYS_SCOPE } from "./checks/deploys.ts";
 import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
+import { flappingFindings, readPulse } from "./pulse.ts";
+import { fileUserRunSink, type UserRunSink, type WebhookFetch } from "./user-run-sink.ts";
+import type { UserRun } from "./checks/user-runs.ts";
 import { probeSites, siteSubject, SITES_SCOPE, type SiteProbeOptions } from "./checks/sites.ts";
 import { checkTracker, TRACKER_SCOPE, type TrackerFetch } from "./checks/tracker.ts";
 import type { ClusterConfig, Config, Diagnostics } from "./config.ts";
@@ -292,6 +295,10 @@ export interface CrewOptions {
    * reader from the environment's token for any other repo.
    */
   readonly deployReader?: (repo: string) => RepoReader | undefined;
+  /** Where the per-namespace detail of user runs is posted (`USER_RUN_WEBHOOK_URL`). Undefined: off. */
+  readonly userRunWebhook?: string | undefined;
+  /** Default: the global `fetch`. */
+  readonly userRunFetch?: WebhookFetch;
 }
 
 export interface TickResult {
@@ -334,6 +341,7 @@ export function crewFromEnv(
     model: modelFromEnv(env),
     modelTimeoutMs: modelTimeoutMs(env),
     repoReader: githubReaderFromEnv(config.repo, { env }),
+    userRunWebhook: setting(env.USER_RUN_WEBHOOK_URL),
     // A dry run has no client for the issues, whatever the environment holds.
     github: options.dryRun === true ? undefined : githubIssuesFromEnv(config.issuesRepo, { env }),
     ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
@@ -352,7 +360,13 @@ export function buildCrew(options: CrewOptions): Crew {
   const history = fileHistory({ dataDir, log });
   const clerkStore = options.clerkStore ?? fileClerkStore(dataDir);
   const timeoutMs = options.modelTimeoutMs ?? DEFAULT_MODEL_TIMEOUT_SECONDS * 1000;
-  const checks = createChecks(options, history, options.deployStore ?? fileDeployStore(dataDir));
+  const userRuns = fileUserRunSink({
+    dataDir,
+    log,
+    webhookUrl: options.userRunWebhook,
+    ...(options.userRunFetch === undefined ? {} : { fetch: options.userRunFetch }),
+  });
+  const checks = createChecks(options, history, options.deployStore ?? fileDeployStore(dataDir), { dataDir, userRuns });
 
   /** A check never fails its step: whatever goes wrong, the scope is unread and the tick goes on. */
   async function guarded(step: string, tickId: string, scopes: readonly string[], look: () => Promise<CheckOutput>): Promise<JsonValue> {
@@ -685,7 +699,7 @@ interface Checks {
   recheck(now: Date): Recheck;
 }
 
-function createChecks(options: CrewOptions, history: History, deployStore: DeployStore): Checks {
+function createChecks(options: CrewOptions, history: History, deployStore: DeployStore, where: { dataDir: string; userRuns: UserRunSink }): Checks {
   const { config } = options;
   const readers = new Map<string, ClusterReader>();
   function readerOf(cluster: ClusterConfig): ClusterReader {
@@ -762,13 +776,24 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
       readLogSignals: (request) => reader.readLogSignals(request),
     };
     const anHourAgo = history.restartsAnHourAgo(now, target.name);
+    const runs: UserRun[] = [];
     const findings = await scoutCluster(watching, {
       cluster: target.name,
       now,
       thresholds: config.thresholds,
       ...(anHourAgo === undefined ? {} : { restartsAnHourAgo: anHourAgo.counts }),
       ...diagnosticsOf(config.diagnostics, target.name),
+      ...(target.userNamespacePrefix === null
+        ? {}
+        : {
+            userNamespacePrefix: target.userNamespacePrefix,
+            userRunWindowMs: config.schedule.tickMinutes * 60_000,
+            onUserRuns: (found: readonly UserRun[]) => void runs.push(...found),
+          }),
     });
+    if (save) {
+      await where.userRuns.record(runs, now);
+    }
     if (save && seen.pods !== undefined) {
       history.saveRestarts(now, target.name, restartCounts(seen.pods));
     }
@@ -780,6 +805,12 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     const { findings, measurements } = await probeSites(urls, context, options.siteProbe);
     if (save) {
       history.saveSites(now, measurements);
+    }
+    // The pulse since the last tick: the same samples for the first look and the second.
+    const intervalMs = config.pulseSeconds * 1000;
+    if (config.pulseUrls.length > 0) {
+      const since = new Date(now.getTime() - config.schedule.tickMinutes * 60_000);
+      findings.push(...flappingFindings(readPulse(where.dataDir, since, now), intervalMs, now));
     }
     return { findings, complete: true };
   }
