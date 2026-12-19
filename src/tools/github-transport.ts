@@ -23,7 +23,7 @@ export type GitHubMethod = "GET" | "POST" | "PATCH";
 /** One endpoint a client may call. `write` routes are spaced out by `writeDelayMs`. */
 export interface GitHubRouteSpec {
   readonly method: GitHubMethod;
-  /** With `{owner}` and `{repo}`, and at most one of `{number}` and `{name}`. */
+  /** With `{owner}` and `{repo}`, and at most one of `{number}`, `{name}` and `{path}`. A `{path}` keeps its slashes. */
   readonly path: string;
   readonly write: boolean;
 }
@@ -118,7 +118,7 @@ export interface GitHubAnswer {
 }
 
 export interface GitHubCall {
-  /** Fills `{number}` or `{name}` in the route's path. */
+  /** Fills `{number}`, `{name}` or `{path}` in the route's path. */
   readonly param?: string;
   readonly query?: Readonly<Record<string, string>>;
   readonly body?: Readonly<Record<string, unknown>>;
@@ -218,7 +218,8 @@ export function githubTransport<Route extends string>(
     const path = routes[route].path
       .replace("{owner}", encodeURIComponent(owner))
       .replace("{repo}", encodeURIComponent(name))
-      .replace(/\{(?:number|name)\}/, encodeURIComponent(call.param ?? ""));
+      .replace(/\{(?:number|name)\}/, encodeURIComponent(call.param ?? ""))
+      .replace("{path}", (call.param ?? "").split("/").map(encodeURIComponent).join("/"));
     const query = new URLSearchParams(call.query).toString();
     return `${baseUrl}${path}${query === "" ? "" : `?${query}`}`;
   }

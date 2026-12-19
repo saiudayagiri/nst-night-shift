@@ -400,6 +400,8 @@ describe("checkRepo: reads that fail", () => {
       listRunJobs: () => Promise.reject(new Error("boom")),
       readJobLog: () => Promise.reject(new Error("boom")),
       listDependabotAlerts: () => Promise.reject(new Error("boom")),
+      getCommit: () => Promise.reject(new Error("boom")),
+      readFile: () => Promise.reject(new Error("boom")),
       rateLimit: () => undefined,
     };
 

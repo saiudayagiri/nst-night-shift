@@ -360,6 +360,55 @@ describe("clusterReaderOver", () => {
     await expect(clusterReaderOver(apis).listIngressTLS()).rejects.toBeInstanceOf(ClusterUnreachableError);
   });
 
+  it("lists Fleet's Bundles and BundleDeployments with their state and the first message that is not well, and nothing else", async () => {
+    const { apis, calls } = fakeApis();
+    (calls.listClusterCustomObject as unknown as { mockImplementation(fn: (request: { plural: string }) => Promise<unknown>): void }).mockImplementation(({ plural }) =>
+      Promise.resolve(
+        plural === "bundles"
+          ? {
+              items: [
+                {
+                  metadata: { name: "tracker-k8s", namespace: "fleet-default", annotations: { secret: "x" } },
+                  spec: { options: { defaultNamespace: "opensource-tracker" }, resources: [{ content: "do-not-keep" }] },
+                  status: {
+                    display: { state: "ErrApplied" },
+                    conditions: [
+                      { type: "Ready", status: "False", message: "not ready: cannot apply" },
+                      { type: "Processed", status: "False", message: "invalid ownership metadata;\n label validation error" },
+                    ],
+                  },
+                },
+              ],
+            }
+          : { items: [{ metadata: { name: "tracker-k8s", namespace: "cluster-fleet-default-pune" }, status: { conditions: [{ type: "Ready", status: "True" }] } }] },
+      ),
+    );
+
+    const fleet = await clusterReaderOver(apis).listFleet?.();
+
+    expect(fleet).toEqual([
+      { kind: "Bundle", name: "tracker-k8s", namespace: "fleet-default", targetNamespace: "opensource-tracker", state: "ErrApplied", ready: false, message: "not ready: cannot apply" },
+      { kind: "BundleDeployment", name: "tracker-k8s", namespace: "cluster-fleet-default-pune", ready: true },
+    ]);
+    expect(JSON.stringify(fleet)).not.toContain("do-not-keep");
+    expect((calls.listClusterCustomObject.mock.calls as unknown[][]).map(([request]) => request)).toEqual([
+      { group: "fleet.cattle.io", version: "v1alpha1", plural: "bundles" },
+      { group: "fleet.cattle.io", version: "v1alpha1", plural: "bundledeployments" },
+    ]);
+  });
+
+  it("has no Fleet view, and no failure, when Fleet is not installed or may not be read", async () => {
+    for (const status of [403, 404]) {
+      const { apis, calls } = fakeApis();
+      calls.listClusterCustomObject.mockImplementation(() => Promise.reject(Object.assign(new Error("nope"), { code: status })));
+
+      await expect(clusterReaderOver(apis).listFleet?.()).resolves.toEqual([]);
+    }
+    const { apis, calls } = fakeApis();
+    calls.listClusterCustomObject.mockImplementation(() => Promise.reject(Object.assign(new Error("down"), { code: 503 })));
+    await expect(clusterReaderOver(apis).listFleet?.()).rejects.toBeInstanceOf(ClusterUnreachableError);
+  });
+
   it("lists Deployments, CronJobs and Jobs with only their counts, times, conditions and owners", async () => {
     const reader = clusterReaderOver(fakeApis().apis);
     const read = [await reader.listDeployments(), await reader.listCronJobs(), await reader.listJobs()];
@@ -368,7 +417,7 @@ describe("clusterReaderOver", () => {
       [
         {
           metadata: { name: "opensource-tracker", namespace: "opensource-tracker", labels: {} },
-          spec: { replicas: 2 },
+          spec: { replicas: 2, containers: [{ name: "tracker", image: "tracker:1" }] },
           status: {
             replicas: 2,
             readyReplicas: 1,
@@ -793,7 +842,7 @@ describe("clusterReaderFromKubeconfig", () => {
     expect(await reader.listDeployments()).toEqual([
       {
         metadata: { name: "opensource-tracker", namespace: "opensource-tracker", labels: {} },
-        spec: { replicas: 2 },
+        spec: { replicas: 2, containers: [{ name: "tracker", image: "tracker:1" }] },
         status: { replicas: 2, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 2 },
       },
     ]);
@@ -935,6 +984,7 @@ describe("read-only guard on src/tools/k8s.ts", () => {
 
     // Every call the module makes, in the order of the source. A new one has to be added here by hand.
     expect(calls).toEqual([
+      "customObjects.listClusterCustomObject",
       "customObjects.listClusterCustomObject",
       "core.listNode",
       "core.listPodForAllNamespaces",

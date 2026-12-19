@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { p95 } from "../checks/sites.ts";
 import type { Config } from "../config.ts";
+import { deploysBetween, type DeployLine } from "../deploy-state.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
@@ -153,6 +154,8 @@ export interface NightFacts {
   readonly from: string;
   readonly to: string;
   readonly timeZone: string;
+  /** The repo the report is posted in. A deploy of this repo names its pull request as `#12`, which GitHub links. */
+  readonly issuesRepo?: string | undefined;
   /** Open critical and warning issues, critical first, then the oldest first. */
   readonly needsHuman: readonly OpenProblem[];
   /** Issues that were opened and closed again inside the window. */
@@ -160,6 +163,8 @@ export interface NightFacts {
   readonly sites: readonly SiteStat[];
   readonly clusters: readonly ClusterStat[];
   readonly caches: readonly CacheStat[];
+  /** Deploys whose roll-out commit is in the window, oldest first, clean ones too. */
+  readonly deploys: readonly DeployLine[];
   readonly run: NightRun;
 }
 
@@ -477,11 +482,13 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     from: from.toISOString(),
     to: to.toISOString(),
     timeZone: config.schedule.timeZone,
+    issuesRepo: config.issuesRepo,
     needsHuman,
     fixedItself: fixedProblems(night),
     sites,
     clusters,
     caches,
+    deploys: deploysBetween(dataDir, from, to),
     run,
   };
 }
@@ -764,6 +771,31 @@ function fixedLines(facts: NightFacts): string[] {
   return [...lines, ...(more > 0 ? [`- and ${String(more)} more`] : [])];
 }
 
+/** One line per deploy. The pull request is a plain `#12` (linked by GitHub) only when the deploy's repo is the one the report goes to; otherwise it is code, so it is not a link to an unrelated issue. */
+function deployLines(facts: NightFacts): string[] {
+  const { timeZone } = facts;
+  const zone = zoneName(timeZone);
+  const line = (deploy: DeployLine): string => {
+    const ref = deploy.prNumber === undefined ? "" : `#${String(deploy.prNumber)}`;
+    const pull = deploy.prNumber === undefined ? "a deploy" : deploy.repo === facts.issuesRepo ? `PR ${ref}` : code(`PR ${ref}`);
+    const title = deploy.prTitle === undefined ? "" : ` ${shown(deploy.prTitle)}`;
+    const tag = deploy.tag === undefined ? "" : `, tag ${code(shown(deploy.tag))}`;
+    const at = `, rolled out by commit at ${localTime(deploy.rolloutAt, timeZone).clock} ${zone}`;
+    const took = deploy.rolloutMinutes === undefined ? "roll-out time not seen" : `took ${String(deploy.rolloutMinutes)} min to roll out`;
+    const ending = {
+      following: "still being followed",
+      clean: `${took}, no problems in the 45 minutes after`,
+      flagged: `${took}; it had problems, see the issues`,
+      superseded: `${took}; replaced by a newer deploy within 45 minutes`,
+      unwatched: "not followed (no roll-out commit found, or no tick ran in its 45 minutes)",
+    }[deploy.outcome];
+    return `- ${pull}${title}${tag}${at}: ${ending}`;
+  };
+  const shownDeploys = facts.deploys.slice(0, MAX_LISTED);
+  const more = facts.deploys.length - shownDeploys.length;
+  return [...shownDeploys.map(line), ...(more > 0 ? [`- and ${String(more)} more`] : [])];
+}
+
 function statsTable(facts: NightFacts): string[] {
   const { timeZone } = facts;
   const zone = zoneName(timeZone);
@@ -841,6 +873,7 @@ export function renderReport(facts: NightFacts, summary: string): string {
     "",
     ...fixedLines(facts),
     "",
+    ...(facts.deploys.length === 0 ? [] : ["## Deploys", "", ...deployLines(facts), ""]),
     "## Quiet stats",
     "",
     ...statsTable(facts),

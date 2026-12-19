@@ -35,6 +35,15 @@ const defaultDiagnostics = {
   logs: { selectors: [{ namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }], patterns: defaultPatterns },
   refreshWorkflow: "Incremental Cache Refresh",
 };
+const trackerDeploy = {
+  repo: "nst-sdc/Open-Source-Tracker-NST",
+  workflow: "Build, push and roll out",
+  manifestPath: "k8s/02-deployment.yaml",
+  cluster: "pune",
+  namespace: "opensource-tracker",
+  deployment: "opensource-tracker",
+  url: "https://os.nstsdc.org",
+};
 const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
 
 describe("parseConfig", () => {
@@ -45,6 +54,7 @@ describe("parseConfig", () => {
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
+      deployTargets: [trackerDeploy],
       schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });
@@ -68,6 +78,28 @@ describe("parseConfig", () => {
     const off = parseConfig({ ...valid, diagnostics: { cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null } }).diagnostics;
 
     expect(off).toEqual({ cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null });
+  });
+
+  it("watches the tracker's own deploy by default, in the cluster the tracker runs in", () => {
+    expect(parseConfig(valid).deployTargets).toEqual([trackerDeploy]);
+    expect(parseConfig({ ...valid, repo: "acme/tracker", tracker: { url: "https://t.example.org" } }).deployTargets).toEqual([
+      { ...trackerDeploy, repo: "acme/tracker", url: "https://t.example.org" },
+    ]);
+    const two = { clusters: [{ name: "a", kubeconfig: "/a" }, { name: "b", kubeconfig: "/b" }], urls: valid.urls, repo: valid.repo };
+    expect(parseConfig({ ...two, tracker: { cluster: "b" } }).deployTargets).toEqual([{ ...trackerDeploy, cluster: "b" }]);
+    // No cluster named pune and none named for the tracker: there is nowhere to look, so no default target.
+    expect(parseConfig(two).deployTargets).toEqual([]);
+  });
+
+  it("takes deploy targets from the config, and [] turns the check off", () => {
+    const target = { repo: "acme/app", workflow: "Release", manifestPath: "deploy/app.yaml", cluster: "pune", namespace: "app", deployment: "web", containerName: "web", url: "https://app.example.org" };
+
+    expect(parseConfig({ ...valid, deployTargets: [target] }).deployTargets).toEqual([target]);
+    expect(parseConfig({ ...valid, deployTargets: [] }).deployTargets).toEqual([]);
+    expect(() => parseConfig({ ...valid, deployTargets: [{ ...target, cluster: "nowhere" }] })).toThrow(/nowhere is not in clusters/);
+    expect(() => parseConfig({ ...valid, deployTargets: [{ ...target, manifestPath: "../secret.yaml" }] })).toThrow(/directory/);
+    expect(() => parseConfig({ ...valid, deployTargets: [{ ...target, workflow: " " }] })).toThrow(/workflow/);
+    expect(() => parseConfig({ ...valid, deployTargets: [{ ...target, extra: 1 }] })).toThrow();
   });
 
   it("takes the tracker's URL and periods from the config, and defaults the one that is missing", () => {
@@ -219,6 +251,7 @@ describe("loadConfig", () => {
         logs: { selectors: [{ cluster: "pune", namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }], patterns: defaultPatterns },
         refreshWorkflow: "Incremental Cache Refresh",
       },
+      deployTargets: [trackerDeploy],
       schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });
@@ -233,6 +266,7 @@ describe("loadConfig", () => {
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
+      deployTargets: [trackerDeploy],
       schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });
@@ -255,6 +289,7 @@ describe("loadConfig", () => {
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
+      deployTargets: [trackerDeploy],
       schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });

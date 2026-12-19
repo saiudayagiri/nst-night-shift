@@ -26,6 +26,7 @@ import {
 } from "../../src/agents/reporter.ts";
 import type { SiteMeasurement } from "../../src/checks/sites.ts";
 import { parseConfig } from "../../src/config.ts";
+import { fileDeployStore, type TrackedDeploy } from "../../src/deploy-state.ts";
 import { fileHistory } from "../../src/history.ts";
 import { createRunLog, type RunLog } from "../../src/log.ts";
 import { githubIssues } from "../../src/tools/github.ts";
@@ -965,5 +966,52 @@ describe("which report is due", () => {
     rmSync(store.file, { recursive: true });
     expect(store.load()).toBeUndefined();
     expect(logged("reporter.state_unreadable")).toHaveLength(3);
+  });
+});
+
+describe("the Deploys section", () => {
+  const DEPLOY_REPO = "nst-sdc/Open-Source-Tracker-NST";
+  const tracked = (parts: Partial<TrackedDeploy> & Pick<TrackedDeploy, "runId" | "outcome">): TrackedDeploy => ({ runAt: ist("23:00"), sha: "4f9c2d1", ...parts });
+
+  function deployNight(): void {
+    tick("22:30");
+    fileDeployStore(dataDir).save("tracker", {
+      repo: DEPLOY_REPO,
+      workflow: "Build, push and roll out",
+      deploys: [
+        tracked({ runId: 188, outcome: "clean", prNumber: 188, prTitle: "Fix the leaderboard", tag: "b7e3a90", rolloutAt: ist("23:10"), rolledOutAt: ist("23:14") }),
+        tracked({ runId: 189, outcome: "flagged", prNumber: 189, prTitle: "Add the programs page", tag: "4f9c2d1", rolloutAt: ist("02:00"), rolledOutAt: ist("02:06"), flagged: true }),
+        tracked({ runId: 150, outcome: "clean", prNumber: 150, tag: "old", rolloutAt: ist("20:00") }),
+      ],
+    });
+    clerkState({
+      dddddddddddddddd: { number: 7, url: issueUrl(7), title: "Deploy regressed: deploy/nst-sdc/Open-Source-Tracker-NST/189 (deploys)", severity: "critical", since: ist("02:30") },
+    });
+  }
+
+  it("lists the deploys of the night with the time to roll out, and the regressed one under Needs a human", () => {
+    deployNight();
+    const text = renderReport(facts(), "A summary.");
+
+    expect(text).toContain("## Deploys");
+    expect(text).toContain("- `PR #188` Fix the leaderboard, tag `b7e3a90`, rolled out by commit at 23:10 IST: took 4 min to roll out, no problems in the 45 minutes after");
+    expect(text).toContain("`PR #189` Add the programs page, tag `4f9c2d1`, rolled out by commit at 02:00 IST: took 6 min to roll out; it had problems, see the issues");
+    expect(text).not.toContain("PR #150");
+    const needs = text.slice(text.indexOf("## Needs a human"), text.indexOf("## Deploys"));
+    expect(needs).toContain("`Deploy regressed: deploy/nst-sdc/Open-Source-Tracker-NST/189 (deploys)`");
+  });
+
+  it("names the pull request as a plain #n, which GitHub links, only when the report goes to the deploy's own repo", () => {
+    deployNight();
+    const own = renderReport({ ...facts(), issuesRepo: DEPLOY_REPO }, "A summary.");
+
+    expect(own).toContain("- PR #188 Fix the leaderboard");
+    expect(own).not.toContain("`PR #188`");
+  });
+
+  it("has no Deploys section on a night without deploys", () => {
+    tick("22:30");
+
+    expect(renderReport(facts(), "A summary.")).not.toContain("## Deploys");
   });
 });

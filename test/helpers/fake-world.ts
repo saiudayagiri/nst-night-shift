@@ -3,7 +3,7 @@ import type { TrackerFetch } from "../../src/checks/tracker.ts";
 import { parseConfig, type Config } from "../../src/config.ts";
 import type { CrewOptions } from "../../src/crew.ts";
 import { githubIssues } from "../../src/tools/github.ts";
-import type { DependabotAnswer, JobLogAnswer, PullRequest, RepoReader, Review, WorkflowJob, WorkflowRun } from "../../src/tools/github-read.ts";
+import type { CommitInfo, DependabotAnswer, JobLogAnswer, PullRequest, RepoReader, Review, WorkflowJob, WorkflowRun } from "../../src/tools/github-read.ts";
 import {
   ClusterUnreachableError,
   type ClusterReader,
@@ -104,6 +104,11 @@ export interface FakeRepo {
   /** What each job's log shows, by the job's id. None: the log cannot be read (HTTP 404). */
   readonly jobLogs: Map<number, JobLogAnswer>;
   alerts: DependabotAnswer;
+  /** Commits by sha; `main` is `tip`. None by default: no deploy can be traced. */
+  readonly commits: Map<string, CommitInfo>;
+  tip: string | undefined;
+  /** File contents by `<ref>:<path>`. */
+  readonly files: Map<string, string>;
   /** How often the open pull requests were listed: once per look. */
   pullLists: number;
   /** Runs before the pull requests are listed, with the number of the listing, from 1. */
@@ -226,6 +231,9 @@ export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): F
     jobs: new Map(),
     jobLogs: new Map(),
     alerts: { readable: false, reason: "HTTP 403" },
+    commits: new Map(),
+    tip: undefined,
+    files: new Map(),
     pullLists: 0,
     beforePulls: undefined,
   };
@@ -241,6 +249,8 @@ export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): F
     listRunJobs: (runId) => Promise.resolve(repo.jobs.get(runId) ?? []),
     readJobLog: (jobId) => Promise.resolve(repo.jobLogs.get(jobId) ?? { readable: false, reason: "HTTP 404" }),
     listDependabotAlerts: () => Promise.resolve(repo.alerts),
+    getCommit: (ref) => Promise.resolve(repo.commits.get(ref === "main" ? (repo.tip ?? "") : ref)),
+    readFile: (path, ref) => Promise.resolve(repo.files.get(`${ref}:${path}`)),
     rateLimit: () => undefined,
   };
 

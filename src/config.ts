@@ -18,13 +18,13 @@ function hasDuplicates(values: readonly string[]): boolean {
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
 /** The scopes of the checks that are not about a cluster. A Finding's scope must say which check it came from. */
-const RESERVED_SCOPES = new Set(["sites", "repo", "tracker"]);
+const RESERVED_SCOPES = new Set(["sites", "repo", "tracker", "deploys"]);
 
 const clusterSchema = z.strictObject({
   name: z
     .string()
     .regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes")
-    .refine((name) => !RESERVED_SCOPES.has(name), { error: "sites, repo and tracker are taken by the other checks" }),
+    .refine((name) => !RESERVED_SCOPES.has(name), { error: "sites, repo, tracker and deploys are taken by the other checks" }),
   /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
   kubeconfig: z.string().min(1, "kubeconfig path must not be empty"),
 });
@@ -131,6 +131,32 @@ const diagnosticsSchema = z.strictObject({
   refreshWorkflow: z.string().trim().min(1, "the workflow name must not be empty").max(200).nullable().default("Incremental Cache Refresh"),
 });
 
+const MANIFEST_PATH = /^[\w.-]+(?:\/[\w.-]+)*$/;
+
+/**
+ * A deploy to watch: a GitHub Actions workflow that builds an image and pins its tag in a manifest,
+ * and the Deployment that should then run that tag. Night Shift only reads all of it.
+ */
+const deployTargetSchema = z.strictObject({
+  /** The repo whose workflow runs are read, as `owner/name`. */
+  repo: z.string().regex(REPO, "expected owner/name"),
+  /** The workflow's name as GitHub shows it, for example `Build, push and roll out`. */
+  workflow: z.string().trim().min(1, "the workflow name must not be empty").max(200),
+  /** The file in `repo` where the roll-out commit pins the image tag. */
+  manifestPath: z
+    .string()
+    .regex(MANIFEST_PATH, "expected a path such as k8s/02-deployment.yaml")
+    .refine((path) => !path.split("/").includes(".."), { error: "the path must not go up a directory" }),
+  /** The cluster the Deployment runs in, by its name in `clusters`. */
+  cluster: clusterName,
+  namespace: namespaceName,
+  deployment: z.string().regex(K8S_NAME, "expected a Kubernetes object name"),
+  /** The container whose image carries the tag. Default: the first container. */
+  containerName: z.string().regex(K8S_NAME, "expected a Kubernetes object name").optional(),
+  /** The address that must stay healthy after a deploy: a configured site URL, which the site probes measure. */
+  url: z.url({ protocol: /^https?$/, error: "expected an http(s) URL" }).optional(),
+});
+
 const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 function isTimeZone(value: string): boolean {
@@ -182,9 +208,34 @@ const configShape = z.strictObject({
   issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
   tracker: trackerSchema.prefault({}),
   diagnostics: diagnosticsSchema.prefault({}),
+  /**
+   * The deploys to watch. Without this key the tracker's own deploy is watched (when its cluster is
+   * known: `tracker.cluster`, else `diagnostics.cluster`, else a cluster named `pune`). `[]` turns it off.
+   */
+  deployTargets: z.array(deployTargetSchema).optional(),
   schedule: scheduleSchema.prefault({}),
   thresholds: thresholdsSchema.prefault({}),
 });
+
+/** The tracker's own deploy: the default of `deployTargets`, when the cluster it runs in is known. */
+function defaultDeployTargets(config: { clusters: { name: string }[]; repo: string; tracker: { url: string; cluster?: string | undefined }; diagnostics: { cluster?: string | undefined } }): z.infer<typeof deployTargetSchema>[] {
+  const known = new Set(config.clusters.map((cluster) => cluster.name));
+  const cluster = [config.tracker.cluster, config.diagnostics.cluster, "pune"].find((name) => name !== undefined && known.has(name));
+  if (cluster === undefined) {
+    return [];
+  }
+  return [
+    {
+      repo: config.repo,
+      workflow: "Build, push and roll out",
+      manifestPath: "k8s/02-deployment.yaml",
+      cluster,
+      namespace: "opensource-tracker",
+      deployment: "opensource-tracker",
+      url: config.tracker.url,
+    },
+  ];
+}
 
 /** A diagnostic that names a cluster must name one that is read, or it would never be looked at. */
 const configSchema = configShape.superRefine((config, context) => {
@@ -199,6 +250,7 @@ const configSchema = configShape.superRefine((config, context) => {
   named.push(
     { cluster: config.tracker.cluster, path: ["tracker", "cluster"] },
     { cluster: config.diagnostics.cluster, path: ["diagnostics", "cluster"] },
+    ...(config.deployTargets ?? []).map((entry, index) => ({ cluster: entry.cluster, path: ["deployTargets", index, "cluster"] })),
   );
   for (const { cluster, path } of named) {
     if (cluster !== undefined && !known.has(cluster)) {
@@ -207,6 +259,7 @@ const configSchema = configShape.superRefine((config, context) => {
   }
 }).transform((config) => ({
   ...config,
+  deployTargets: config.deployTargets ?? defaultDeployTargets(config),
   urls: config.urls.map((entry) => (typeof entry === "string" ? entry : entry.url)),
   /** The cluster that serves a URL, for the URLs that say so. */
   urlClusters: { ...config.urlClusters, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.cluster !== undefined ? [[entry.url, entry.cluster]] : []))) },
@@ -218,6 +271,7 @@ export type Thresholds = Config["thresholds"];
 export type Diagnostics = Config["diagnostics"];
 export type TrackerConfig = Config["tracker"];
 export type Schedule = Config["schedule"];
+export type DeployTarget = Config["deployTargets"][number];
 
 const parsers = new Map<string, (text: string) => unknown>([
   [".json", (text) => JSON.parse(text) as unknown],

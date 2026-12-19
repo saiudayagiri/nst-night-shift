@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opensource-tracker-config
+  namespace: opensource-tracker
+data:
+  NODE_ENV: production
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opensource-tracker
+  namespace: opensource-tracker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opensource-tracker
+  template:
+    metadata:
+      labels:
+        app: opensource-tracker
+    spec:
+      containers:
+        - name: opensource-tracker
+          image: docker.io/nstsdc/opensource-tracker:__TAG__
+          ports:
+            - containerPort: 3000

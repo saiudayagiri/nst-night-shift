@@ -104,8 +104,8 @@ export interface RawPVC {
 
 export interface RawDeployment {
   metadata?: RawObjectMeta;
-  /** The replicas asked for. */
-  spec?: { replicas?: number };
+  /** The replicas asked for, and the containers of its pod template (name and image only). */
+  spec?: { replicas?: number; containers?: { name?: string; image?: string }[] };
   status?: {
     replicas?: number;
     readyReplicas?: number;
@@ -137,6 +137,22 @@ export interface RawJob {
     failed?: number;
     conditions?: RawCondition[];
   };
+}
+
+/**
+ * What Rancher Fleet says about a deployment: a Bundle (`fleet.cattle.io`), or the BundleDeployment
+ * that applies it to one cluster. Only names, the state and the first message that is not "all well".
+ */
+export interface RawFleetObject {
+  readonly kind: "Bundle" | "BundleDeployment";
+  readonly name: string;
+  readonly namespace: string;
+  /** The namespace its objects go to, when it says so. */
+  readonly targetNamespace?: string;
+  /** `Ready`, `NotReady`, `ErrApplied`, … as Fleet shows it. */
+  readonly state?: string;
+  readonly ready?: boolean;
+  readonly message?: string;
 }
 
 /** A signal to count in pod logs: a line counts when it holds one of the pieces of text, whatever the case. */
@@ -208,6 +224,12 @@ export interface ClusterReader {
   listCronJobs(): Promise<RawCronJob[]>;
   listJobs(): Promise<RawJob[]>;
   /**
+   * Fleet's Bundles and BundleDeployments, cluster wide. Empty when Fleet is not installed or the
+   * role may not read them: a deploy check then goes without Fleet's view. A reader without this
+   * method (a test double) has no Fleet view either.
+   */
+  listFleet?(): Promise<RawFleetObject[]>;
+  /**
    * Reads the newest log lines of the pods a selector matches and counts the lines that hold a
    * pattern. The lines are counted inside the reader and dropped: they can name people.
    */
@@ -277,6 +299,8 @@ const GATEWAY_STATUSES = new Set([502, 503, 504]);
 const KEPT_LABELS = ["app", "app.kubernetes.io/name", "k8s-app", "pod-template-hash"];
 
 const CERTIFICATES = { group: "cert-manager.io", version: "v1", plural: "certificates" };
+const FLEET = { group: "fleet.cattle.io", version: "v1alpha1" };
+const MAX_FLEET_MESSAGE_CHARS = 300;
 
 /** The log window: the last 30 minutes, which is one tick. */
 export const LOG_WINDOW_SECONDS = 1800;
@@ -441,7 +465,10 @@ function pickDeployment(deployment: V1Deployment) {
   const status = deployment.status;
   return {
     metadata: pickMeta(deployment.metadata),
-    spec: { replicas: deployment.spec?.replicas },
+    spec: {
+      replicas: deployment.spec?.replicas,
+      containers: deployment.spec?.template.spec?.containers.map(({ name, image }) => ({ name, image })),
+    },
     status: {
       replicas: status?.replicas,
       readyReplicas: status?.readyReplicas,
@@ -570,6 +597,44 @@ function pickCertificates(list: unknown): RawCertificate[] {
   return plain(items.filter(isRecord).map((item) => pickCertificate(item))) as RawCertificate[];
 }
 
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+/** Fleet's objects are untyped JSON: keep the few fields that say where it applies and whether it is well. */
+function pickFleet(kind: RawFleetObject["kind"], list: unknown): RawFleetObject[] {
+  const items: unknown[] = isRecord(list) && Array.isArray(list.items) ? list.items : [];
+  return items.filter(isRecord).flatMap((item): RawFleetObject[] => {
+    const meta = isRecord(item.metadata) ? item.metadata : {};
+    const spec = isRecord(item.spec) ? item.spec : {};
+    const options = isRecord(spec.options) ? spec.options : {};
+    const status = isRecord(item.status) ? item.status : {};
+    const display = isRecord(status.display) ? status.display : {};
+    const conditions = (Array.isArray(status.conditions) ? status.conditions : []).filter(isRecord);
+    const name = text(meta.name);
+    const namespace = text(meta.namespace);
+    if (name === undefined || namespace === undefined) {
+      return [];
+    }
+    const unwell = conditions.find((condition) => condition.status === "False" && text(condition.message) !== undefined);
+    const readyCondition = conditions.find((condition) => condition.type === "Ready");
+    const target = text(options.defaultNamespace) ?? text(spec.defaultNamespace) ?? text(spec.targetNamespace);
+    const state = text(display.state);
+    const message = text(unwell?.message) ?? text(display.message);
+    return [
+      {
+        kind,
+        name,
+        namespace,
+        ...(target === undefined ? {} : { targetNamespace: target }),
+        ...(state === undefined ? {} : { state }),
+        ...(readyCondition === undefined ? {} : { ready: readyCondition.status === "True" }),
+        ...(message === undefined ? {} : { message: message.split(/\s+/).join(" ").slice(0, MAX_FLEET_MESSAGE_CHARS) }),
+      },
+    ];
+  });
+}
+
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)].sort((a, b) => a.localeCompare(b));
 }
@@ -657,6 +722,18 @@ export function clusterReaderOver(
     }
   }
 
+  /** No Fleet (404) or no right to read it (403) is not a failure: there is just no Fleet view. */
+  async function fleet(plural: string): Promise<unknown> {
+    try {
+      return await call(`list ${plural}`, (loaded) => loaded.customObjects.listClusterCustomObject({ ...FLEET, plural }));
+    } catch (error) {
+      if (error instanceof ClusterReadError && (error.status === 403 || error.status === 404)) {
+        return { items: [] };
+      }
+      throw error;
+    }
+  }
+
   return {
     async listNodes() {
       const list = await call("list nodes", (loaded) => loaded.core.listNode());
@@ -692,6 +769,10 @@ export function clusterReaderOver(
     async listJobs() {
       const list = await call("list jobs", (loaded) => loaded.batch.listJobForAllNamespaces());
       return plain(list.items.map(pickJob)) as RawJob[];
+    },
+    async listFleet() {
+      const [bundles, deployments] = await Promise.all([fleet("bundles"), fleet("bundledeployments")]);
+      return [...pickFleet("Bundle", bundles), ...pickFleet("BundleDeployment", deployments)];
     },
     async readLogSignals(request) {
       const { namespace, labelSelector, patterns } = request;

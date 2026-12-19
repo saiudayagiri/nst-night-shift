@@ -9,10 +9,10 @@ import {
 } from "./github-transport.ts";
 
 /**
- * Reads of the tracker repo, for the Repo Keeper. Six endpoints, every one a GET: the open pull
+ * Reads of the tracker repo, for the Repo Keeper. Eight endpoints, every one a GET: the open pull
  * requests, the reviews of one pull request, the workflow runs of a branch, the jobs of one run,
- * the log of one job and the open Dependabot alerts. It changes nothing on GitHub and has no route
- * that could.
+ * the log of one job, the open Dependabot alerts, one commit, and one file at a ref (the deploy
+ * manifest, for the tag it names). It changes nothing on GitHub and has no route that could.
  *
  * A job's log is read for one thing: which HTTP error a failed refresh got. `jobLogEvidence`
  * takes the status codes out of it and the text goes no further than this module, because a log
@@ -33,6 +33,8 @@ export const GITHUB_READ_ROUTES = {
   listRunJobs: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs/{number}/jobs", write: false },
   readJobLog: { method: "GET", path: "/repos/{owner}/{repo}/actions/jobs/{number}/logs", write: false },
   listAlerts: { method: "GET", path: "/repos/{owner}/{repo}/dependabot/alerts", write: false },
+  getCommit: { method: "GET", path: "/repos/{owner}/{repo}/commits/{number}", write: false },
+  readContents: { method: "GET", path: "/repos/{owner}/{repo}/contents/{path}", write: false },
 } as const;
 
 export type GitHubReadRoute = keyof typeof GITHUB_READ_ROUTES;
@@ -40,6 +42,7 @@ export type GitHubReadRoute = keyof typeof GITHUB_READ_ROUTES;
 const USER_AGENT = "nst-night-shift (repo keeper)";
 const PER_PAGE = 100;
 const BRANCH = /^[\w.-]+(?:\/[\w.-]+)*$/;
+const FILE_PATH = /^[\w.-]+(?:\/[\w.-]+)*$/;
 /** Only the end of a long log is looked at: the step that failed is the last one that ran. */
 const MAX_LOG_CHARS = 262_144;
 /** `curl: (22) The requested URL returned error: 530`, which is what `curl --fail` prints. */
@@ -85,6 +88,21 @@ export interface WorkflowRun {
   readonly url: string;
   /** `owner/name` of the repository the commit is in. It differs from `repo` for a run on someone's copy. */
   readonly headRepo: string | undefined;
+  /** The title GitHub shows for the run: for a run on a branch, the first line of the commit message. */
+  readonly title?: string | undefined;
+  /** The commit the run is for. */
+  readonly headSha?: string | undefined;
+  readonly updatedAt?: string | undefined;
+}
+
+/** One commit: its message, when it was committed and its parents. No author or e-mail is read. */
+export interface CommitInfo {
+  readonly sha: string;
+  readonly message: string;
+  /** ISO time the commit was made. */
+  readonly date: string | undefined;
+  /** Parent shas, first parent first. */
+  readonly parents: string[];
 }
 
 export interface WorkflowJob {
@@ -139,6 +157,10 @@ export interface RepoReader {
   readJobLog(jobId: number): Promise<JobLogAnswer>;
   /** The open Dependabot alerts, up to 100. It does not reject when the token may not read them. */
   listDependabotAlerts(): Promise<DependabotAnswer>;
+  /** One commit by sha or branch name. Undefined when there is no such commit. */
+  getCommit(ref: string): Promise<CommitInfo | undefined>;
+  /** A text file at a ref (sha, branch or tag), decoded. Undefined when there is no such file. */
+  readFile(path: string, ref: string): Promise<string | undefined>;
   /** The quota as of the last answer. Undefined before the first one. */
   rateLimit(): RateLimit | undefined;
 }
@@ -172,6 +194,9 @@ const runSchema = z.object({
   created_at: z.string(),
   html_url: z.string(),
   head_repository: z.object({ full_name: z.string().nullish() }).nullish(),
+  display_title: z.string().nullish(),
+  head_sha: z.string().nullish(),
+  updated_at: z.string().nullish(),
 });
 
 const runsSchema = z.object({ workflow_runs: z.array(runSchema) });
@@ -179,6 +204,17 @@ const runsSchema = z.object({ workflow_runs: z.array(runSchema) });
 const jobsSchema = z.object({
   jobs: z.array(z.object({ id: z.int().positive(), name: z.string().nullish(), conclusion: z.string().nullish() })),
 });
+
+const commitSchema = z.object({
+  sha: z.string(),
+  commit: z.object({
+    message: z.string(),
+    committer: z.object({ date: z.string().nullish() }).nullish(),
+  }),
+  parents: z.array(z.object({ sha: z.string() })).nullish(),
+});
+
+const contentsSchema = z.object({ type: z.string().nullish(), encoding: z.string(), content: z.string() });
 
 const severity = z.object({ severity: z.string().nullish() }).nullish();
 
@@ -281,6 +317,9 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
         createdAt: run.created_at,
         url: run.html_url,
         headRepo: run.head_repository?.full_name ?? undefined,
+        title: run.display_title ?? undefined,
+        headSha: run.head_sha ?? undefined,
+        updatedAt: run.updated_at ?? undefined,
       }));
     },
 
@@ -322,6 +361,38 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
         severity: (alert.security_advisory?.severity ?? alert.security_vulnerability?.severity ?? "unknown").toLowerCase(),
       }));
       return { readable: true, alerts, more: alerts.length >= PER_PAGE };
+    },
+
+    async getCommit(ref) {
+      if (!BRANCH.test(ref)) {
+        throw new GitHubError("getCommit", "invalid ref");
+      }
+      const { status, data } = await send("getCommit", { param: ref, accept: [200, 404, 422] });
+      if (status !== 200) {
+        return undefined;
+      }
+      const commit = parseAnswer("getCommit", commitSchema, data);
+      return {
+        sha: commit.sha,
+        message: commit.commit.message,
+        date: commit.commit.committer?.date ?? undefined,
+        parents: (commit.parents ?? []).map((parent) => parent.sha),
+      };
+    },
+
+    async readFile(path, ref) {
+      if (!FILE_PATH.test(path) || path.split("/").includes("..") || !BRANCH.test(ref)) {
+        throw new GitHubError("readContents", "invalid path or ref");
+      }
+      const { status, data } = await send("readContents", { param: path, query: { ref }, accept: [200, 404] });
+      if (status !== 200) {
+        return undefined;
+      }
+      const file = parseAnswer("readContents", contentsSchema, data);
+      if (file.encoding !== "base64") {
+        throw new GitHubError("readContents", "unexpected answer");
+      }
+      return Buffer.from(file.content.replaceAll(/\s+/g, ""), "base64").toString("utf8");
     },
 
     rateLimit,

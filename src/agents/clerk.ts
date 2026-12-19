@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { DEPLOYS_SCOPE } from "../checks/deploys.ts";
 import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
@@ -352,6 +353,22 @@ const WHAT_IS_WRONG = new Map<string, string>([
   ],
   ["ci-failing", "The latest run of a workflow on the tracker repo's main branch failed."],
   [
+    "deploy-build-failing",
+    "The workflow that builds the tracker's image and rolls it out failed on the latest change to main, so nothing new reached the cluster and it still runs the previous version.",
+  ],
+  [
+    "deploy-not-rolled-out",
+    "A deploy was built and its new image tag was committed, but 15 minutes later the cluster's Deployment still runs the old tag. Fleet, which applies the commit to the cluster, has not rolled it out.",
+  ],
+  [
+    "deploy-stuck",
+    "A deploy's new image tag is in the cluster's Deployment, but 15 minutes later the rollout is not complete: pods are missing, cannot pull the image, or the Deployment ran out of time.",
+  ],
+  [
+    "deploy-regressed",
+    "Within 45 minutes of a deploy the new pods crash-loop or are killed for memory, or the site went bad when it was fine before the deploy.",
+  ],
+  [
     "refresh-trigger-failing",
     "The latest run of the GitHub Actions workflow that triggers the tracker's cache refresh failed. The cause below is read from the failed job's log.",
   ],
@@ -392,6 +409,10 @@ const TITLES = new Map<string, string>([
   ["pr-unreviewed", "PR waiting for a review"],
   [PR_REVIEW_DIGEST, "PRs waiting for a review"],
   ["ci-failing", "CI failing"],
+  ["deploy-build-failing", "Deploy build failing"],
+  ["deploy-not-rolled-out", "Deploy not rolled out"],
+  ["deploy-stuck", "Deploy stuck"],
+  ["deploy-regressed", "Deploy regressed"],
   ["refresh-trigger-failing", "Refresh trigger failing"],
   ["refresh-schedule-gap", "Refresh schedule gap"],
   ["dependabot-alerts", "Dependabot alerts"],
@@ -510,6 +531,7 @@ type Target =
   | { readonly type: "pulls"; readonly repo: string }
   | { readonly type: "ci"; readonly repo: string; readonly branch: string }
   | { readonly type: "dependabot"; readonly repo: string }
+  | { readonly type: "deploy"; readonly repo: string; readonly pull: string | undefined }
   | { readonly type: "tracker"; readonly origin: string; readonly period: string | undefined }
   | { readonly type: "other" };
 
@@ -556,6 +578,14 @@ function targetOf(finding: Finding, urls: readonly string[]): Target {
       ? { type: "pulls", repo: finding.subject }
       : repoTarget(head, rest);
   }
+  if (finding.cluster === DEPLOYS_SCOPE) {
+    // `deploy/<owner>/<repo>/<pull request number>`, `.../run-<id>` or `.../build`.
+    const [owner, name, ref, ...extra] = rest;
+    if (head !== "deploy" || owner === undefined || name === undefined || extra.length > 0 || !REPO_NAME.test(`${owner}/${name}`)) {
+      return { type: "other" };
+    }
+    return { type: "deploy", repo: `${owner}/${name}`, pull: ref !== undefined && /^\d+$/.test(ref) ? ref : undefined };
+  }
   if (finding.cluster === TRACKER_SCOPE) {
     return trackerTarget(head, rest, urls);
   }
@@ -584,7 +614,7 @@ function targetOf(finding: Finding, urls: readonly string[]): Target {
     : { type: "other" };
 }
 
-function whereOf(finding: Finding, target: Target): string {
+function whereOf(finding: Finding, target: Target, issuesRepo?: string): string {
   const cluster = `the ${code(finding.cluster)} cluster`;
   switch (target.type) {
     case "site":
@@ -611,6 +641,14 @@ function whereOf(finding: Finding, target: Target): string {
       return `branch ${code(target.branch)} of ${code(target.repo)}`;
     case "dependabot":
       return `the Dependabot alerts of ${code(target.repo)}`;
+    case "deploy":
+      // `#12` links only when the issues go to the same repo. In another repo it would name that repo's own issue 12, so it stays in code.
+      if (target.pull === undefined) {
+        return `the deploys of ${code(target.repo)} (workflow runs on main)`;
+      }
+      return target.repo === issuesRepo
+        ? `the deploy of pull request #${target.pull}`
+        : `the deploy of pull request ${code(`${target.repo}#${target.pull}`)}`;
     case "tracker":
       return target.period === undefined
         ? `the tracker at ${code(target.origin)}`
@@ -668,6 +706,11 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
         `gh pr view ${sh(target.number)} --repo ${sh(target.repo)}`,
         `gh api --method GET ${sh(`repos/${target.repo}/pulls/${target.number}/reviews`)} --jq length`,
       ];
+    case "deploy":
+      return [
+        ...(target.pull === undefined ? [] : [`gh pr view ${sh(target.pull)} --repo ${sh(target.repo)}`]),
+        `gh run list --repo ${sh(target.repo)} --branch main --limit 5`,
+      ];
     case "pulls":
       return [`gh pr list --repo ${sh(target.repo)} --search ${sh("review:none draft:false sort:created-asc")}`];
     case "ci":
@@ -704,6 +747,8 @@ export interface RenderOptions {
   /** The root of the finding's cause chain when it is another finding: this issue then says "Caused by" and leaves the steps to the root's issue. */
   readonly cause?: RelatedIssue | undefined;
   readonly urls?: readonly string[];
+  /** The repo the issues go to. A deploy of this same repo names its pull request as `#12`, which GitHub links. */
+  readonly issuesRepo?: string | undefined;
   readonly closeAfterAbsentTicks?: number;
 }
 
@@ -809,7 +854,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
   const visible = [
     `**What is wrong:** ${WHAT_IS_WRONG.get(finding.kind) ?? `The ${code(finding.kind)} check found a problem.`}`,
     "",
-    `**Where:** ${whereOf(finding, target)}`,
+    `**Where:** ${whereOf(finding, target, options.issuesRepo)}`,
     "",
     `**Since:** ${when(options.since)}. That is when Night Shift first saw it.`,
     "",
@@ -1028,8 +1073,9 @@ function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], 
   return result;
 }
 
-function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "closeAfterAbsentTicks"> {
+function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "closeAfterAbsentTicks" | "issuesRepo"> {
   return {
+    issuesRepo: deps.repo,
     ...(deps.urls === undefined ? {} : { urls: deps.urls }),
     ...(deps.closeAfterAbsentTicks === undefined ? {} : { closeAfterAbsentTicks: deps.closeAfterAbsentTicks }),
   };

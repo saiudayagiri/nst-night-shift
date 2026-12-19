@@ -41,7 +41,7 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - GitHub reader (`github-read.ts`, `test/tools/github-read.test.ts`): six GET routes: pulls, pulls/{n}/reviews, actions/runs, dependabot/alerts, run jobs, and `/repos/{owner}/{repo}/actions/jobs/{number}/logs` (only `/logs` path allowed). `getOnly` rejects non-GET. Tokens: `GITHUB_READ_TOKEN` else `GITHUB_TOKEN`.
 
 ## Privacy and hard limits
-- Hard limit 2: issues/comments only, no links to tracker repo.
+- Hard limit 2: issues/comments only, no links to tracker repo. Exception: when `issuesRepo` is the deploy target's own repo (production plan), a deploy's PR is a plain `#189` that GitHub links; if issues go to another repo it stays in code (`owner/repo#189`) so it is never an autolink.
 - Hard limit 4: no personal data. Reports use titles, hosts, counts, times, never `detail`/`likelyCause`. Errors give codes, never raw messages. Reader projections drop env, annotations, most labels.
 
 ## Config keys

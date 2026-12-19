@@ -22,11 +22,13 @@ import {
 } from "@future-agi/omega-core";
 import { z } from "zod";
 import { diagnose, locatorFromConfig } from "./agents/diagnostician.ts";
+import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
 import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/cluster.ts";
+import { checkDeployTarget, DEPLOYS_SCOPE } from "./checks/deploys.ts";
 import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
 import { probeSites, siteSubject, SITES_SCOPE, type SiteProbeOptions } from "./checks/sites.ts";
 import { checkTracker, TRACKER_SCOPE, type TrackerFetch } from "./checks/tracker.ts";
@@ -283,6 +285,13 @@ export interface CrewOptions {
   readonly github?: GitHubIssues | undefined;
   /** Default: `fileClerkStore(dataDir)`. */
   readonly clerkStore?: ClerkStore;
+  /** What the deploy check remembers. Default: `fileDeployStore(dataDir)`. */
+  readonly deployStore?: DeployStore;
+  /**
+   * The reader of the repo of a deploy target. Default: `repoReader` for `config.repo`, and a
+   * reader from the environment's token for any other repo.
+   */
+  readonly deployReader?: (repo: string) => RepoReader | undefined;
 }
 
 export interface TickResult {
@@ -343,7 +352,7 @@ export function buildCrew(options: CrewOptions): Crew {
   const history = fileHistory({ dataDir, log });
   const clerkStore = options.clerkStore ?? fileClerkStore(dataDir);
   const timeoutMs = options.modelTimeoutMs ?? DEFAULT_MODEL_TIMEOUT_SECONDS * 1000;
-  const checks = createChecks(options, history);
+  const checks = createChecks(options, history, options.deployStore ?? fileDeployStore(dataDir));
 
   /** A check never fails its step: whatever goes wrong, the scope is unread and the tick goes on. */
   async function guarded(step: string, tickId: string, scopes: readonly string[], look: () => Promise<CheckOutput>): Promise<JsonValue> {
@@ -406,11 +415,16 @@ export function buildCrew(options: CrewOptions): Crew {
       });
     }),
 
-    [STEPS.repoKeeper]: codeStep("check_repo", "Repo Keeper: pull requests, CI and alerts of the tracker repo.", (input) => {
+    [STEPS.repoKeeper]: codeStep("check_repo", "Repo Keeper: pull requests, CI and alerts of the tracker repo, and every deploy.", (input) => {
       const tick = tickSchema.parse(input);
-      return guarded(STEPS.repoKeeper, tick.id, [REPO_SCOPE], async () => {
-        const result = await checks.repo(new Date(tick.now));
-        return { findings: result.findings, notes: result.notes, unchecked: result.complete ? [] : [REPO_SCOPE] };
+      return guarded(STEPS.repoKeeper, tick.id, [REPO_SCOPE, DEPLOYS_SCOPE], async () => {
+        const now = new Date(tick.now);
+        const [result, deploys] = await Promise.all([checks.repo(now), checks.deploys(now, true)]);
+        return {
+          findings: [...result.findings, ...deploys.findings],
+          notes: [...result.notes, ...deploys.notes],
+          unchecked: [...(result.complete ? [] : [REPO_SCOPE]), ...(deploys.complete ? [] : [DEPLOYS_SCOPE])],
+        };
       });
     }),
 
@@ -466,7 +480,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const nodes = clerkInputSchema.parse(input);
       const tick = nodes[INPUT];
       const verified = nodes[STEPS.verifier].content;
-      const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content);
+      const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(new Date(tick.now)));
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
         { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls },
@@ -482,9 +496,14 @@ export function buildCrew(options: CrewOptions): Crew {
    */
   const locator = locatorFromConfig(config);
 
-  function settleTriage(tickId: string, verified: VerifierOutput, answer: string | undefined): { findings: Finding[]; triage: TriageSummary } {
+  function settleTriage(
+    tickId: string,
+    verified: VerifierOutput,
+    answer: string | undefined,
+    deploys: readonly DeployRef[],
+  ): { findings: Finding[]; triage: TriageSummary } {
     const untriaged = (status: TriageSummary["status"], reason: string): { findings: Finding[]; triage: TriageSummary } => ({
-      findings: diagnose(verified.findings, locator),
+      findings: diagnose(verified.findings, locator, deploys),
       triage: { status, reason, severityChanges: 0, causes: 0 },
     });
     if (!verified.askModel) {
@@ -504,7 +523,7 @@ export function buildCrew(options: CrewOptions): Crew {
     }
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
     return {
-      findings: diagnose(outcome.findings, locator),
+      findings: diagnose(outcome.findings, locator, deploys),
       triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
     };
   }
@@ -657,12 +676,16 @@ interface Checks {
   cluster(cluster: ClusterConfig, now: Date, save: boolean): Promise<SecondLook>;
   sites(urls: readonly string[], now: Date, save: boolean): Promise<SecondLook>;
   repo(now: Date): ReturnType<typeof checkRepo>;
+  /** Every deploy target. `save` keeps what was learned for the next tick: the first look does, the second does not. */
+  deploys(now: Date, save: boolean): Promise<{ findings: Finding[]; notes: string[]; complete: boolean }>;
+  /** The deploys that are at most 45 minutes past their roll-out commit, for the Diagnostician. */
+  recentDeploys(now: Date): DeployRef[];
   tracker(now: Date, save: boolean): ReturnType<typeof checkTracker>;
   /** The Verifier's second look at a scope. It reads the same history as the first and saves nothing. */
   recheck(now: Date): Recheck;
 }
 
-function createChecks(options: CrewOptions, history: History): Checks {
+function createChecks(options: CrewOptions, history: History, deployStore: DeployStore): Checks {
   const { config } = options;
   const readers = new Map<string, ClusterReader>();
   function readerOf(cluster: ClusterConfig): ClusterReader {
@@ -673,6 +696,50 @@ function createChecks(options: CrewOptions, history: History): Checks {
     const made = options.clusterReader?.(cluster) ?? clusterReaderFromKubeconfig(cluster.kubeconfig);
     readers.set(cluster.name, made);
     return made;
+  }
+
+  const deployReaders = new Map<string, RepoReader | undefined>();
+  function deployReaderOf(repo: string): RepoReader | undefined {
+    if (!deployReaders.has(repo)) {
+      const made = options.deployReader === undefined ? (repo === config.repo ? options.repoReader : githubReaderFromEnv(repo)) : options.deployReader(repo);
+      deployReaders.set(repo, made);
+    }
+    return deployReaders.get(repo);
+  }
+
+  async function deploys(now: Date, save: boolean): Promise<{ findings: Finding[]; notes: string[]; complete: boolean }> {
+    const findings: Finding[] = [];
+    const notes: string[] = [];
+    let complete = true;
+    const sites = config.deployTargets.length === 0 ? [] : history.sitesBefore(now);
+    for (const target of config.deployTargets) {
+      const key = deployKey(target.repo, target.workflow);
+      const cluster = config.clusters.find((candidate) => candidate.name === target.cluster);
+      const deps = {
+        reader: deployReaderOf(target.repo),
+        cluster: cluster === undefined ? undefined : () => readerOf(cluster),
+        sites,
+      };
+      try {
+        const result = await checkDeployTarget(target, deployStore.load(key), deps, now);
+        findings.push(...result.findings);
+        notes.push(...result.notes);
+        complete = complete && result.complete;
+        if (save) {
+          deployStore.save(key, result.state);
+        }
+      } catch {
+        notes.push(`deploys: ${target.repo} did not finish: unexpected error`);
+        complete = false;
+      }
+    }
+    return { findings, notes, complete };
+  }
+
+  function recentDeploys(now: Date): DeployRef[] {
+    return config.deployTargets.flatMap((target) =>
+      recentDeployRefs(target, deployStore.load(deployKey(target.repo, target.workflow)), now),
+    );
   }
 
   async function cluster(target: ClusterConfig, now: Date, save: boolean): Promise<SecondLook> {
@@ -691,6 +758,7 @@ function createChecks(options: CrewOptions, history: History): Checks {
       listDeployments: () => reader.listDeployments(),
       listCronJobs: () => reader.listCronJobs(),
       listJobs: () => reader.listJobs(),
+      listFleet: () => reader.listFleet?.() ?? Promise.resolve([]),
       readLogSignals: (request) => reader.readLogSignals(request),
     };
     const anHourAgo = history.restartsAnHourAgo(now, target.name);
@@ -751,6 +819,8 @@ function createChecks(options: CrewOptions, history: History): Checks {
           const result = await repo(now);
           return { findings: result.findings, complete: result.complete };
         }
+        case DEPLOYS_SCOPE:
+          return deploys(now, false);
         case TRACKER_SCOPE: {
           const result = await tracker(now, false);
           return { findings: result.findings, complete: result.complete };
@@ -762,7 +832,7 @@ function createChecks(options: CrewOptions, history: History): Checks {
     };
   }
 
-  return { cluster, sites, repo, tracker, recheck };
+  return { cluster, sites, repo, deploys, recentDeploys, tracker, recheck };
 }
 
 /**

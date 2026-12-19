@@ -1509,3 +1509,22 @@ describe("fileClerkStore", () => {
     expect(fileClerkStore(dataDir).load()?.applied).toEqual({});
   });
 });
+
+describe("the pull request of a deploy", () => {
+  const deploy = makeFinding({ cluster: "deploys", kind: "deploy-regressed", severity: "critical", subject: "deploy/nst-sdc/Open-Source-Tracker-NST/189", detail: "x", firstSeen: "2026-12-19T20:30:00.000Z" });
+
+  it("is a plain #189, which GitHub links, when the issues go to the repo that was deployed", () => {
+    const { body } = renderIssue(deploy, { since: deploy.firstSeen, issuesRepo: "nst-sdc/Open-Source-Tracker-NST" });
+
+    expect(body).toContain("the deploy of pull request #189");
+    expect(body).not.toContain("`nst-sdc/Open-Source-Tracker-NST#189`");
+  });
+
+  it("stays in code when the issues go to another repo, so it links nowhere", () => {
+    for (const issuesRepo of ["saiudayagiri/nst-night-shift", undefined]) {
+      const { body } = renderIssue(deploy, { since: deploy.firstSeen, issuesRepo });
+
+      expect(body).toContain("the deploy of pull request `nst-sdc/Open-Source-Tracker-NST#189`");
+    }
+  });
+});

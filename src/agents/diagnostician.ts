@@ -1,6 +1,8 @@
+import { DEPLOYS_SCOPE } from "../checks/deploys.ts";
 import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE } from "../checks/sites.ts";
 import { TRACKER_SCOPE } from "../checks/tracker.ts";
+import type { DeployRef } from "../deploy-state.ts";
 import type { Finding } from "../findings.ts";
 
 /**
@@ -11,6 +13,10 @@ import type { Finding } from "../findings.ts";
  * cluster-unreachable > tunnel-down > node-not-ready > deployment-degraded / pod-crashloop /
  * oom-killed / image-pull > github-rate-limited / store-write-failing >
  * refresh-trigger-failing / refresh-cycle-stopped > tracker-stale / site errors.
+ *
+ * A deploy that rolled out badly (deploy-not-rolled-out, deploy-stuck, deploy-regressed) ranks with
+ * the app side. A site or tracker failure that starts within 45 minutes of a deploy to the same
+ * cluster or host is put down to that deploy: to its finding when it has one, else the line says so.
  */
 
 const RANK = new Map<string, number>([
@@ -21,6 +27,10 @@ const RANK = new Map<string, number>([
   ["pod-crashloop", 4],
   ["oom-killed", 4],
   ["image-pull", 4],
+  ["deploy-build-failing", 4],
+  ["deploy-not-rolled-out", 4],
+  ["deploy-stuck", 4],
+  ["deploy-regressed", 4],
   ["github-rate-limited", 5],
   ["store-write-failing", 5],
   ["refresh-trigger-failing", 6],
@@ -34,7 +44,8 @@ const RANK = new Map<string, number>([
   ["slow", 7],
 ]);
 
-const APP_SIDE = ["deployment-degraded", "pod-crashloop", "oom-killed"];
+const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regressed"];
+const APP_SIDE = ["deployment-degraded", "pod-crashloop", "oom-killed", ...DEPLOY_ROLLOUT];
 const SITE_CAUSES = ["cluster-unreachable", "tunnel-down", "node-not-ready", ...APP_SIDE, "image-pull"];
 
 /** For each kind: the kinds that may be its cause. An effect is only ever blamed on a lower rank. */
@@ -45,6 +56,10 @@ const CAUSES = new Map<string, readonly string[]>([
   ["pod-crashloop", ["cluster-unreachable", "node-not-ready"]],
   ["oom-killed", ["cluster-unreachable", "node-not-ready"]],
   ["image-pull", ["cluster-unreachable", "node-not-ready"]],
+  ["deploy-build-failing", []],
+  ["deploy-not-rolled-out", ["cluster-unreachable", "node-not-ready"]],
+  ["deploy-stuck", ["cluster-unreachable", "node-not-ready"]],
+  ["deploy-regressed", ["cluster-unreachable", "node-not-ready"]],
   ["github-rate-limited", []],
   ["store-write-failing", ["cluster-unreachable", "node-not-ready", ...APP_SIDE]],
   // refresh-trigger-failing is refined by its own cause below.
@@ -80,12 +95,13 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
   "oom-killed",
   "pod-crashloop",
   "image-pull",
+  ...DEPLOY_ROLLOUT,
 ]);
 
 /** Which cluster a finding belongs to, when it is known. */
 export type ClusterLocator = (finding: Finding) => string | undefined;
 
-const GLOBAL_SCOPES: ReadonlySet<string> = new Set([SITES_SCOPE, TRACKER_SCOPE, REPO_SCOPE]);
+const GLOBAL_SCOPES: ReadonlySet<string> = new Set([SITES_SCOPE, TRACKER_SCOPE, REPO_SCOPE, DEPLOYS_SCOPE]);
 
 /** Each kind in plain words, as the subject of a sentence. */
 const PHRASE = new Map<string, string>([
@@ -97,6 +113,10 @@ const PHRASE = new Map<string, string>([
   ["pod-crashloop", "a container keeps crashing"],
   ["oom-killed", "a container ran out of memory"],
   ["image-pull", "a pod cannot pull its image"],
+  ["deploy-build-failing", "the build of the latest merge failed, so nothing new was rolled out"],
+  ["deploy-not-rolled-out", "the latest deploy was never rolled out to the cluster"],
+  ["deploy-stuck", "the rollout of the latest deploy is stuck"],
+  ["deploy-regressed", "the latest deploy broke the new pods or the site"],
   ["github-rate-limited", "GitHub is turning the tracker's requests down"],
   ["store-write-failing", "the tracker cannot write to its store"],
   ["refresh-trigger-failing", "the refresh workflow fails"],
@@ -174,10 +194,54 @@ function whyLine(finding: Finding, root: Finding): string {
   return `${cause[0]?.toUpperCase() ?? ""}${cause.slice(1)}, so ${own}.`;
 }
 
+const MINUTE_MS = 60_000;
+/** A deploy is blamed for failures that start this long after its roll-out commit. */
+const DEPLOY_WINDOW_MINUTES = 45;
+/** Site and tracker failures that a deploy can cause. Slowness and a cache that is old are not new failures. */
+const DEPLOY_EFFECTS: ReadonlySet<string> = new Set(["site-down", "site-error", "no-backend", "tracker-down", "tracker-count-drop"]);
+
+/** The host a site or tracker finding is about (`site/<host><path>`, `tracker/<host>`). */
+function hostOf(finding: Finding): string | undefined {
+  return /^(?:site|tracker)\/([^/]+)/.exec(finding.subject)?.[1];
+}
+
+/** The deploy rolled out at most 45 minutes before the finding, to its cluster or host. The newest such. */
+function deployBefore(finding: Finding, deploys: readonly DeployRef[], clusterOf: ClusterLocator): DeployRef | undefined {
+  const seen = Date.parse(finding.firstSeen);
+  const host = hostOf(finding);
+  const cluster = clusterOf(finding);
+  return deploys
+    .filter((deploy) => {
+      const at = Date.parse(deploy.rolloutAt);
+      const sameHost = host !== undefined && deploy.url !== undefined && URL.canParse(deploy.url) && new URL(deploy.url).host === host;
+      return at <= seen && seen - at <= DEPLOY_WINDOW_MINUTES * MINUTE_MS && (sameHost || (cluster !== undefined && cluster === deploy.cluster));
+    })
+    .toSorted((a, b) => Date.parse(b.rolloutAt) - Date.parse(a.rolloutAt))[0];
+}
+
+function deployName(deploy: DeployRef): string {
+  const pull = deploy.prNumber === undefined ? "the latest deploy" : `PR #${String(deploy.prNumber)}${deploy.prTitle === undefined ? "" : ` "${deploy.prTitle}"`}`;
+  return `${pull} (tag ${deploy.tag})`;
+}
+
 /** Gives every finding its `rootCause` and `why`. The order and the other fields are kept. */
-export function diagnose(findings: readonly Finding[], clusterOf: ClusterLocator = defaultLocator): Finding[] {
+export function diagnose(findings: readonly Finding[], clusterOf: ClusterLocator = defaultLocator, deploys: readonly DeployRef[] = []): Finding[] {
   return findings.map((finding) => {
     const root = rootOf(finding, findings, clusterOf);
+    if (root.fingerprint === finding.fingerprint && DEPLOY_EFFECTS.has(finding.kind)) {
+      const deploy = deployBefore(finding, deploys, clusterOf);
+      if (deploy !== undefined) {
+        const minutes = Math.max(0, Math.floor((Date.parse(finding.firstSeen) - Date.parse(deploy.rolloutAt)) / MINUTE_MS));
+        const cause = findings.find((other) => other.cluster === DEPLOYS_SCOPE && other.subject === deploy.subject && DEPLOY_ROLLOUT.includes(other.kind));
+        const own = PHRASE.get(finding.kind) ?? `the ${finding.kind} check fired`;
+        const why = `Started ${String(minutes)} min after ${deployName(deploy)} was rolled out, so ${own}, likely because of that deploy.`;
+        return {
+          ...finding,
+          rootCause: cause === undefined ? finding.fingerprint : rootOf(cause, findings, clusterOf).fingerprint,
+          why,
+        };
+      }
+    }
     return { ...finding, rootCause: root.fingerprint, why: whyLine(finding, root) };
   });
 }
@@ -193,6 +257,8 @@ export interface Placement {
   readonly urlClusters: Readonly<Record<string, string>>;
   readonly tracker: { readonly cluster?: string | undefined };
   readonly diagnostics: { readonly cluster?: string | undefined };
+  /** The deploy targets: a deploy finding's subject starts with `deploy/<repo>/`. */
+  readonly deployTargets?: readonly { readonly repo: string; readonly cluster: string }[];
 }
 
 /** Finds a finding's cluster: its own scope, else the config's cluster for its site, the tracker or the refresh. */
@@ -215,6 +281,8 @@ export function locatorFromConfig(config: Placement): ClusterLocator {
         return config.tracker.cluster;
       case REPO_SCOPE:
         return config.diagnostics.cluster ?? config.tracker.cluster;
+      case DEPLOYS_SCOPE:
+        return config.deployTargets?.find((target) => finding.subject.startsWith(`deploy/${target.repo}/`))?.cluster;
       default:
         return finding.cluster;
     }

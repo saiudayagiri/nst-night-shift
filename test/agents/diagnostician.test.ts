@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { knownKinds, renderIssue, runbookOf } from "../../src/agents/clerk.ts";
 import { diagnose, locatorFromConfig } from "../../src/agents/diagnostician.ts";
+import type { DeployRef } from "../../src/deploy-state.ts";
 import { makeFinding, type Finding } from "../../src/findings.ts";
 
 const NOW = "2026-12-19T20:30:00.000Z";
@@ -148,6 +149,45 @@ describe("runbooks", () => {
     expect(declared.length).toBeGreaterThan(20);
     for (const kind of declared) {
       expect(knownKinds(), kind).toContain(kind);
+    }
+  });
+});
+
+describe("diagnose: a failure that starts after a deploy", () => {
+  const deployFinding = f("deploys", "deploy-regressed", "deploy/nst-sdc/Open-Source-Tracker-NST/189", "new pods crash-loop");
+  const deployAt = (minutesBefore: number): DeployRef => ({
+    repo: "nst-sdc/Open-Source-Tracker-NST",
+    cluster: "pune",
+    url: "https://os.nstsdc.org",
+    prNumber: 189,
+    prTitle: "Add the programs page",
+    tag: "4f9c2d1",
+    rolloutAt: new Date(Date.parse(NOW) - minutesBefore * 60_000).toISOString(),
+    subject: "deploy/nst-sdc/Open-Source-Tracker-NST/189",
+  });
+
+  it("makes the deploy the root of a site error inside its 45 minutes", () => {
+    const out = diagnose([site530, deployFinding], pune, [deployAt(20)]);
+    const site = out.find((x) => x.kind === "site-error");
+
+    expect(site?.rootCause).toBe(deployFinding.fingerprint);
+    expect(site?.why).toContain('PR #189 "Add the programs page"');
+    expect(site?.why).toContain("20 min after");
+  });
+
+  it("names the deploy in the line, and keeps the site its own root, when the deploy has no finding", () => {
+    const site = diagnose([site530], pune, [deployAt(20)])[0];
+
+    expect(site?.rootCause).toBe(site530.fingerprint);
+    expect(site?.why).toContain("likely because of that deploy");
+  });
+
+  it("does not blame a deploy that is older than 45 minutes, or one that came after", () => {
+    for (const deploy of [deployAt(50), deployAt(-5)]) {
+      const site = diagnose([site530, deployFinding], pune, [deploy]).find((x) => x.kind === "site-error");
+
+      expect(site?.rootCause).toBe(site530.fingerprint);
+      expect(site?.why).not.toContain("deploy");
     }
   });
 });

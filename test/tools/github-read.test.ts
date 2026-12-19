@@ -20,7 +20,7 @@ import {
   type GitHubRouteSpec,
 } from "../../src/tools/github-transport.ts";
 import { GITHUB_ROUTES } from "../../src/tools/github.ts";
-import { ALERTS, fakeRepoApi, JOB_LOG, PULLS, REVIEWS, RUN_JOBS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
+import { ALERTS, COMMIT, CONTENTS, fakeRepoApi, JOB_LOG, PULLS, REVIEWS, RUN_JOBS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
 
 const source = readFileSync(new URL("../../src/tools/github-read.ts", import.meta.url), "utf8");
 
@@ -164,6 +164,35 @@ describe("githubReader: the reads", () => {
       route: RUNS,
       query: { branch: "main", status: "completed", exclude_pull_requests: "true", per_page: "100" },
     });
+  });
+
+  it("reads a run's title and commit, and one commit with its message, time and parents and nothing about a person", async () => {
+    api.run({ id: 21, name: "Build, push and roll out", display_title: "Merge pull request #189 from nst-sdc/feat/programs-page", head_sha: "a".repeat(40), updated_at: "2026-12-19T06:25:00Z", created_at: "2026-12-19T06:20:56Z" });
+    api.commits.push({ sha: "a".repeat(40), message: "Merge pull request #189 from nst-sdc/feat/programs-page\n\nAdd the programs page", date: "2026-12-19T06:20:40Z", parents: ["b".repeat(40), "c".repeat(40)] });
+    api.tip = "a".repeat(40);
+
+    const [run] = await reader().listRuns("main");
+    expect(run).toMatchObject({ title: "Merge pull request #189 from nst-sdc/feat/programs-page", headSha: "a".repeat(40), updatedAt: "2026-12-19T06:25:00Z" });
+    const commit = await reader().getCommit("main");
+
+    expect(commit).toEqual({ sha: "a".repeat(40), message: "Merge pull request #189 from nst-sdc/feat/programs-page\n\nAdd the programs page", date: "2026-12-19T06:20:40Z", parents: ["b".repeat(40), "c".repeat(40)] });
+    expect(JSON.stringify(commit)).not.toContain("Someone");
+    expect(api.requests.at(-1)).toMatchObject({ route: COMMIT, path: `/repos/${REPO}/commits/main` });
+    await expect(reader().getCommit("f".repeat(40))).resolves.toBeUndefined();
+    await expect(failure(reader().getCommit("main?x=1"))).resolves.toMatchObject({ reason: "invalid ref" });
+  });
+
+  it("reads one file at a ref, decoded, with the path's slashes kept", async () => {
+    const manifest = "image: docker.io/someone/opensource-tracker:abc1234\n";
+    api.files.set("abc:k8s/02-deployment.yaml", manifest);
+
+    await expect(reader().readFile("k8s/02-deployment.yaml", "abc")).resolves.toBe(manifest);
+    expect(api.requests.at(-1)).toMatchObject({ route: CONTENTS, path: `/repos/${REPO}/contents/k8s/02-deployment.yaml`, query: { ref: "abc" } });
+    await expect(reader().readFile("k8s/other.yaml", "abc")).resolves.toBeUndefined();
+    for (const path of ["../x", "a/../b", "/abs", "a b", "a?b=1", ""]) {
+      await expect(failure(reader().readFile(path, "abc"))).resolves.toMatchObject({ reason: "invalid path or ref" });
+    }
+    await expect(failure(reader().readFile("k8s/02-deployment.yaml", "ab c"))).resolves.toMatchObject({ reason: "invalid path or ref" });
   });
 
   it.each(["", "main branch", "main?x=1", "main&status=queued", "a//b"])("asks for no runs of a branch named %j", async (branch) => {
@@ -495,7 +524,7 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
     /\w*(?:post|patch|delete|merge|push|fork|transfer|dispatch|upload|rerun|cancel|approve|dismiss)\w*|\bput\b/gi;
   /** Any path under a pull request, a run or an alert that acts on it, and any path outside the three resources. */
   const forbiddenPath =
-    /\/(merge|update-branch|requested_reviewers|comments|dismissals|events|rerun|rerun-failed-jobs|cancel|force-cancel|approve|dispatches|artifacts|secrets|variables|issues|labels|contents|git|branches|releases|hooks|keys|collaborators)\b/gi;
+    /\/(merge|update-branch|requested_reviewers|comments|dismissals|events|rerun|rerun-failed-jobs|cancel|force-cancel|approve|dispatches|artifacts|secrets|variables|issues|labels|git|branches|releases|hooks|keys|collaborators)\b/gi;
   /** Every path that ends in a log. One is allowed: the log of one job. A run's logs are a different path, and can be removed there. */
   const logPath = /\/[\w{}/-]*\/logs\b/gi;
   const JOB_LOG_PATH = "/repos/{owner}/{repo}/actions/jobs/{number}/logs";
@@ -506,7 +535,7 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
   const pathLiteral = /["'`](\/\w[^"'`\s]*)["'`]/g;
   const methodLiteral = /method:\s*["'`](\w+)["'`]/g;
 
-  it("has exactly six routes, and every one of them is a GET that writes nothing", () => {
+  it("has exactly eight routes, and every one of them is a GET that writes nothing", () => {
     expect(GITHUB_READ_ROUTES).toEqual({
       listPulls: { method: "GET", path: "/repos/{owner}/{repo}/pulls", write: false },
       listReviews: { method: "GET", path: "/repos/{owner}/{repo}/pulls/{number}/reviews", write: false },
@@ -514,18 +543,22 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
       listRunJobs: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs/{number}/jobs", write: false },
       readJobLog: { method: "GET", path: JOB_LOG_PATH, write: false },
       listAlerts: { method: "GET", path: "/repos/{owner}/{repo}/dependabot/alerts", write: false },
+      getCommit: { method: "GET", path: "/repos/{owner}/{repo}/commits/{number}", write: false },
+      readContents: { method: "GET", path: "/repos/{owner}/{repo}/contents/{path}", write: false },
     });
     const routes: readonly GitHubRouteSpec[] = Object.values(GITHUB_READ_ROUTES);
     expect(routes.filter((route) => route.method !== "GET" || route.write)).toEqual([]);
   });
 
   it("spells out no method but GET", () => {
-    expect([...source.matchAll(methodLiteral)].map((match) => match[1])).toEqual(["GET", "GET", "GET", "GET", "GET", "GET"]);
+    expect([...source.matchAll(methodLiteral)].map((match) => match[1])).toEqual(Array(8).fill("GET"));
     expect(source.match(forbiddenWord) ?? []).toEqual([]);
   });
 
   it("names no path that acts on a pull request, a run or an alert, and none outside the route table", () => {
     expect(source.match(forbiddenPath) ?? []).toEqual([]);
+    // Files are read in one place: the contents of one path at a ref, for the deploy manifest.
+    expect(source.match(/\/contents\b/g)).toEqual(["/contents"]);
     // The one log path is the job's, it is in the source once, and its route is a GET.
     expect(source.match(logPath)).toEqual([JOB_LOG_PATH]);
     expect(GITHUB_READ_ROUTES.readJobLog).toEqual({ method: "GET", path: JOB_LOG_PATH, write: false });
@@ -595,8 +628,10 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
     await github.listRunJobs(1);
     await github.readJobLog(71);
     await github.listDependabotAlerts();
+    await github.getCommit("main");
+    await github.readFile("k8s/02-deployment.yaml", "main");
 
-    expect(new Set(api.requests.map((request) => request.route))).toEqual(new Set([PULLS, REVIEWS, RUNS, RUN_JOBS, JOB_LOG, ALERTS]));
+    expect(new Set(api.requests.map((request) => request.route))).toEqual(new Set([PULLS, REVIEWS, RUNS, RUN_JOBS, JOB_LOG, ALERTS, COMMIT, CONTENTS]));
     expect(api.requests.every((request) => request.path.startsWith(`/repos/${REPO}/`))).toBe(true);
     expect(api.requests.filter((request) => request.method !== "GET")).toEqual([]);
   });
@@ -633,7 +668,7 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
       "/repos/{owner}/{repo}/actions/workflows/ci.yml/dispatches",
       "/repos/{owner}/{repo}/actions/secrets/NAME",
       "/repos/{owner}/{repo}/issues",
-      "/repos/{owner}/{repo}/contents/{path}",
+      "/repos/{owner}/{repo}/git/refs/heads/main",
     ];
     for (const path of paths) {
       expect(path.match(forbiddenPath), path).not.toBeNull();

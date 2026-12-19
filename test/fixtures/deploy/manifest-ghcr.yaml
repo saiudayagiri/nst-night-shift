@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opensource-tracker
+spec:
+  replicas: 2
+  template:
+    spec:
+      initContainers:
+        - name: warm
+          image: busybox:1.36
+      containers:
+        - name: sidecar
+          image: ghcr.io/nst-sdc/sidecar:v9
+        - name: opensource-tracker
+          image: ghcr.io/nst-sdc/open-source-tracker-nst:__TAG__

@@ -5,7 +5,7 @@ import type { GitHubFetch, GitHubRequest, GitHubResponse } from "../../src/tools
  * runs with their jobs and the jobs' logs, and Dependabot alerts. The real read-only client runs
  * over its `fetch`, so a test covers the check, the client and the requests on the wire together.
  *
- * It answers the six routes the reader may use, to GET only. Any other method or path gets a 404
+ * It answers the eight routes the reader may use, to GET only. Any other method or path gets a 404
  * and is listed in `unexpected`, which the tests assert is empty.
  *
  * Its answers carry more than the reader may use (a pull request's text, the people asked for a
@@ -46,6 +46,9 @@ export interface FakeRun {
   created_at: string;
   /** `owner/name` of the repository the commit is in. Default: the repository itself. */
   head_repository?: string;
+  display_title?: string;
+  head_sha?: string;
+  updated_at?: string;
   /** The jobs of the run. Default: none. */
   jobs?: FakeJob[];
 }
@@ -58,6 +61,13 @@ export interface FakeJob {
   log?: string;
 }
 
+export interface FakeCommit {
+  sha: string;
+  message: string;
+  /** ISO time. */
+  date: string;
+  parents: string[];
+}
 export interface FakeAlert {
   number: number;
   severity: string;
@@ -84,13 +94,18 @@ export interface FakeRepoApi {
   readonly pulls: FakePull[];
   readonly runs: FakeRun[];
   readonly alerts: FakeAlert[];
+  /** Commits by sha. The ref `main` is `tip`. The answers carry the author, which the reader must not use. */
+  readonly commits: FakeCommit[];
+  tip: string | undefined;
+  /** File contents by `<ref>:<path>`, served base64-encoded as the contents route does. */
+  readonly files: Map<string, string>;
   /** What the alerts route answers with. 403 plays a token that may not read them. */
   alertsStatus: number;
   /** What the job log route answers with. 403 plays a token that may not read logs. */
   logStatus: number;
   /** Every request, in order. */
   readonly requests: RecordedRead[];
-  /** Requests that are not a GET to one of the six routes. */
+  /** Requests that are not a GET to one of the eight routes. */
   readonly unexpected: string[];
   /** What the next answer's `x-ratelimit-remaining` counts down from. */
   remaining: number;
@@ -106,11 +121,18 @@ export const RUNS = "GET /repos/{repo}/actions/runs";
 export const RUN_JOBS = "GET /repos/{repo}/actions/runs/{number}/jobs";
 export const JOB_LOG = "GET /repos/{repo}/actions/jobs/{number}/logs";
 export const ALERTS = "GET /repos/{repo}/dependabot/alerts";
+export const COMMIT = "GET /repos/{repo}/commits/{number}";
+export const CONTENTS = "GET /repos/{repo}/contents/{path}";
 
 const FIXED_NOW = Date.parse("2026-12-19T20:00:00.000Z");
 
 /** The routes with an id in their path: what is before it, the id, what is after it. */
-const NUMBERED_ROUTES = [/^(\/pulls\/)(\d+)(\/reviews)$/, /^(\/actions\/runs\/)(\d+)(\/jobs)$/, /^(\/actions\/jobs\/)(\d+)(\/logs)$/];
+const NUMBERED_ROUTES = [
+  /^(\/pulls\/)(\d+)(\/reviews)$/,
+  /^(\/actions\/runs\/)(\d+)(\/jobs)$/,
+  /^(\/actions\/jobs\/)(\d+)(\/logs)$/,
+  /^(\/commits\/)([\w.-]+)()$/,
+];
 
 function answer(status: number, body: unknown, headers: Readonly<Record<string, string>>): GitHubResponse {
   const lower = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
@@ -138,6 +160,9 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
     pulls: [],
     runs: [],
     alerts: [],
+    commits: [],
+    tip: undefined,
+    files: new Map(),
     alertsStatus: 200,
     logStatus: 200,
     requests: [],
@@ -201,12 +226,18 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
       created_at: run.created_at,
       html_url: `https://github.com/${repo}/actions/runs/${String(run.id)}`,
       head_repository: { full_name: run.head_repository ?? repo },
+      display_title: run.display_title,
+      head_sha: run.head_sha,
+      updated_at: run.updated_at,
       actor: account({ login: "somebody-who-ran-it" }),
     };
   }
 
   function route(method: string, path: string): { name: string; id: string } {
     const rest = path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
+    if (rest?.startsWith("/contents/") === true) {
+      return { name: `${method} /repos/{repo}/contents/{path}`, id: decodeURIComponent(rest.slice("/contents/".length)) };
+    }
     for (const pattern of NUMBERED_ROUTES) {
       const match = rest === undefined ? null : pattern.exec(rest);
       if (match !== null) {
@@ -268,6 +299,26 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
               })),
             }
           : { status: api.alertsStatus, body: { message: "Resource not accessible by personal access token" } };
+      case COMMIT: {
+        const commit = api.commits.find((candidate) => candidate.sha === (id === "main" ? api.tip : id));
+        return commit === undefined
+          ? { status: 404, body: { message: "Not Found" } }
+          : {
+              status: 200,
+              body: {
+                sha: commit.sha,
+                commit: { message: commit.message, committer: { name: "Someone", email: "someone@example.org", date: commit.date }, author: { name: "Someone", email: "someone@example.org" } },
+                author: account({ login: "somebody-who-wrote-it" }),
+                parents: commit.parents.map((sha) => ({ sha })),
+              },
+            };
+      }
+      case CONTENTS: {
+        const text = api.files.get(`${request.query.ref ?? ""}:${id}`);
+        return text === undefined
+          ? { status: 404, body: { message: "Not Found" } }
+          : { status: 200, body: { type: "file", encoding: "base64", name: id.split("/").at(-1), path: id, content: Buffer.from(text).toString("base64").replace(/(.{60})/g, "$1\n") } };
+      }
       default:
         api.unexpected.push(request.route);
         return { status: 404, body: { message: "Not Found" } };

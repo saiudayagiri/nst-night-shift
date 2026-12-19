@@ -65,6 +65,24 @@ diagnostics:
   # The GitHub Actions workflow on `repo` that triggers the refresh from outside. `null` turns its two checks off.
   refreshWorkflow: Incremental Cache Refresh
 
+# Optional. The deploys to watch: a GitHub Actions workflow that builds an image and pins its tag in a manifest
+# (the roll-out commit "chore(deploy): roll out <sha> [skip ci]"), and the Deployment that should then run it.
+# Each deploy is followed for 45 minutes after its roll-out commit: a failed build, a roll-out that did not happen
+# in 15 minutes (with Fleet's state when readable), a stuck rollout, and new pods or the site going bad are findings;
+# a clean deploy is listed in the morning report. `url` is a site from `urls`, whose probes show the site going bad.
+# This entry is the default when the tracker's cluster is known; `deployTargets: []` turns the check off.
+# Needs the same read-only GitHub token as the repo checks (commits and the manifest file are read) and, for Fleet's
+# view, a role that may list fleet.cattle.io Bundles and BundleDeployments (without it the finding just has no Fleet line).
+deployTargets:
+  - repo: nst-sdc/Open-Source-Tracker-NST
+    workflow: Build, push and roll out
+    manifestPath: k8s/02-deployment.yaml
+    cluster: pune
+    namespace: opensource-tracker
+    deployment: opensource-tracker
+    # containerName: opensource-tracker   # default: the first container
+    url: https://os.nstsdc.org
+
 # Optional. How often a tick starts, and the night. These are the defaults.
 # The morning report is due at the first tick at or after quietHours.end, in timeZone (07:00 IST).
 # The triage model is not set here: it comes from the env variables MODEL_BASE_URL, MODEL_NAME and MODEL_API_KEY.

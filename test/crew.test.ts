@@ -310,6 +310,62 @@ describe("one tick, end to end over fakes", () => {
   });
 });
 
+describe("a deploy, end to end over fakes", () => {
+  const MERGE = "4f9c2d1".padEnd(40, "0");
+  const ROLL = "9e8d7c6".padEnd(40, "0");
+  const manifest = (tag: string): string =>
+    `apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: opensource-tracker\nspec:\n  template:\n    spec:\n      containers:\n        - name: opensource-tracker\n          image: docker.io/nstsdc/opensource-tracker:${tag}\n`;
+  const minutes = (m: number): string => new Date(T0 + m * 60_000).toISOString();
+
+  function deploy(): void {
+    world.repo.runs.push({
+      id: 189,
+      workflow: "Build, push and roll out",
+      workflowId: 5,
+      event: "push",
+      status: "completed",
+      conclusion: "success",
+      createdAt: minutes(-10),
+      url: `https://github.com/${TRACKER_REPO}/actions/runs/189`,
+      headRepo: TRACKER_REPO,
+      title: "Merge pull request #189 from nst-sdc/feat/programs-page",
+      headSha: MERGE,
+    });
+    world.repo.commits.set(MERGE, { sha: MERGE, message: "Merge pull request #189 from nst-sdc/feat/programs-page\n\nAdd the programs page", date: minutes(-11), parents: ["0".repeat(40)] });
+    world.repo.commits.set(ROLL, { sha: ROLL, message: "chore(deploy): roll out 4f9c2d1 [skip ci]", date: minutes(-9), parents: [MERGE] });
+    world.repo.tip = ROLL;
+    world.repo.files.set(`${ROLL}:k8s/02-deployment.yaml`, manifest("4f9c2d1"));
+    world.repo.files.set(`${MERGE}:k8s/02-deployment.yaml`, manifest("b7e3a90"));
+    world.cluster.deployments = [
+      {
+        metadata: { name: "opensource-tracker", namespace: "opensource-tracker" },
+        spec: { replicas: 2, containers: [{ name: "opensource-tracker", image: "docker.io/nstsdc/opensource-tracker:b7e3a90" }] },
+        status: { replicas: 2, updatedReplicas: 2, availableReplicas: 2 },
+      },
+    ];
+  }
+
+  it("follows the deploy, flags a roll-out that never happens and files it as an issue about the pull request", async () => {
+    deploy();
+    const subject = `deploy/${TRACKER_REPO}/189`;
+
+    // 9 minutes after the roll-out commit it is not late yet.
+    expect(problems(succeeded(await crew().runTick(tick(0))).findings)).not.toContain(`deploy-not-rolled-out ${subject}`);
+    // 39 minutes after it, the old tag still runs.
+    const outcome = succeeded(await crew().runTick(tick(1)));
+
+    expect(problems(outcome.findings)).toContain(`deploy-not-rolled-out ${subject}`);
+    expect(outcome.uncheckedScopes).toEqual([]);
+    const issue = issueFor("Deploy not rolled out");
+    expect(issue.title).toBe(`Deploy not rolled out: ${subject} (deploys)`);
+    expect(issue.body).toContain('PR #189 "Add the programs page"');
+    expect(issue.body).toContain(`${TRACKER_REPO}#189`);
+    expect(issue.body).toContain("still runs tag b7e3a90");
+    expect(existsSync(join(dataDir, "deploys"))).toBe(true);
+    expect(world.github.unexpected).toEqual([]);
+  });
+});
+
 describe("a model that does not keep to its job", () => {
   /** The issues an untriaged tick files: the check's own severities and no likely cause. */
   function expectUntriaged(outcome: NonNullable<TickResult["outcome"]>): void {
@@ -481,11 +537,14 @@ describe("the Verifier's second look", () => {
 
     for (const n of [1, 2, 3, 4]) {
       const outcome = succeeded(await buildCrew({ ...withoutToken, dataDir }).runTick(tick(n)));
-      expect(outcome.uncheckedScopes).toEqual(["repo"]);
+      // The deploys are read through the same token: they are unread too.
+      expect(outcome.uncheckedScopes).toEqual(["repo", "deploys"]);
     }
 
     expect(titles()).toContain(`CI failing: ci/${TRACKER_REPO}/main (repo)`);
-    expect(logged("check.note").at(-1)).toMatchObject({ step: "repo-keeper", note: "repo not checked: no GitHub token (GITHUB_READ_TOKEN or GITHUB_TOKEN)" });
+    expect(logged("check.note").filter((line) => line.step === "repo-keeper")).toContainEqual(
+      expect.objectContaining({ note: "repo not checked: no GitHub token (GITHUB_READ_TOKEN or GITHUB_TOKEN)" }),
+    );
   });
 
   it("closes an issue after three ticks in which a complete check no longer finds the problem", async () => {
