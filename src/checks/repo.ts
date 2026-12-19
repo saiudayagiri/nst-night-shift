@@ -1,19 +1,26 @@
 import type { Thresholds } from "../config.ts";
 import { makeFinding, type Finding } from "../findings.ts";
-import type { DependabotAlert, PullRequest, RepoReader, Review, WorkflowRun } from "../tools/github-read.ts";
+import type { DependabotAlert, JobLogEvidence, PullRequest, RepoReader, Review, WorkflowRun } from "../tools/github-read.ts";
 import { GitHubError, GitHubRateLimitError } from "../tools/github-transport.ts";
 
 /**
- * The Repo Keeper. It reads the tracker repo through the read-only client and reports three things:
- * pull requests that have waited too long for a first review, workflows whose latest run on main
- * failed, and open Dependabot alerts. Plain code turns the answers into Findings; no model is
- * involved and nothing is written anywhere.
+ * The Repo Keeper. It reads the tracker repo through the read-only client and reports pull requests
+ * that have waited too long for a first review, workflows whose latest run on main failed, open
+ * Dependabot alerts, and what the workflow that triggers the tracker's cache refresh is doing: why
+ * its latest run failed, and how long ago a scheduled run last succeeded. Plain code turns the
+ * answers into Findings; no model is involved and nothing is written anywhere.
  *
  * A Finding about a pull request names its number, its title and the author's GitHub login, and
- * nothing else about a person (docs/PLAN.md, hard limit 4).
+ * nothing else about a person (docs/PLAN.md, hard limit 4). A Finding about the refresh workflow
+ * names a cause and an HTTP status, and nothing of the job's log.
  */
 
-export type RepoFindingKind = "pr-unreviewed" | "ci-failing" | "dependabot-alerts";
+export type RepoFindingKind =
+  | "pr-unreviewed"
+  | "ci-failing"
+  | "dependabot-alerts"
+  | "refresh-trigger-failing"
+  | "refresh-schedule-gap";
 
 /** Repo findings are about no cluster: this is what they carry in `Finding.cluster`. */
 export const REPO_SCOPE = "repo";
@@ -21,7 +28,11 @@ export const REPO_SCOPE = "repo";
 /** At most this many pull requests are asked for their reviews in one tick, the oldest first. */
 export const MAX_REVIEW_LOOKUPS = 50;
 
+/** A scheduled run of the refresh workflow should have succeeded within this many hours. */
+export const REFRESH_GAP_HOURS = 2;
+
 const DEFAULT_BRANCH = "main";
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_NAME_CHARS = 120;
 /** How a run that did not do its job ends. A run someone stopped, or one that was skipped, is not a failure. */
@@ -36,6 +47,11 @@ export interface RepoCheckContext {
   readonly thresholds: RepoThresholds;
   /** The branch whose workflow runs are checked. Default: `main`. */
   readonly branch?: string;
+  /**
+   * The name of the workflow that triggers the tracker's cache refresh, as GitHub shows it.
+   * Unset or null: `refresh-trigger-failing` and `refresh-schedule-gap` are not checked.
+   */
+  readonly refreshWorkflow?: string | null | undefined;
 }
 
 export interface RepoCheckResult {
@@ -80,6 +96,11 @@ export function ciSubject(repo: string, branch: string): string {
 /** `dependabot/<owner>/<repo>`. */
 export function dependabotSubject(repo: string): string {
   return `dependabot/${repo}`;
+}
+
+/** `workflow/<owner>/<repo>/<workflow name>`. */
+export function workflowSubject(repo: string, workflow: string): string {
+  return `workflow/${repo}/${oneLine(workflow)}`;
 }
 
 // --- the rules ---
@@ -194,6 +215,111 @@ export function dependabotFinding(
   });
 }
 
+// --- the refresh workflow ---
+
+/** Why a refresh run failed, as far as its job log tells. */
+export type RefreshCause = "tunnel-down" | "auth" | "app-error" | "unknown";
+
+export interface RefreshDiagnosis {
+  readonly cause: RefreshCause;
+  /** The HTTP status the refresh request got, when the log shows one. */
+  readonly httpCode?: number;
+}
+
+const CAUSE_WORDS: Readonly<Record<RefreshCause, string>> = {
+  "tunnel-down": "tunnel down (Cloudflare could not reach the tracker)",
+  auth: "CRON_SECRET or auth (the tracker turned the request down)",
+  "app-error": "app error (the tracker answered with a server error)",
+  unknown: "unknown",
+};
+
+/**
+ * The cause of a failed refresh run, from what its job log shows of HTTP:
+ * a 530 or Cloudflare's error 1033 is the tunnel, a 401 or 403 is the secret or the auth in front
+ * of the tracker, any other 5xx is the tracker itself, and everything else is unknown.
+ * Without evidence (the log was not read) the cause is unknown.
+ */
+export function classifyRefreshFailure(evidence: JobLogEvidence | undefined): RefreshDiagnosis {
+  if (evidence === undefined) {
+    return { cause: "unknown" };
+  }
+  const last = evidence.httpCodes.at(-1);
+  if (evidence.cloudflare1033 || evidence.httpCodes.includes(530)) {
+    return { cause: "tunnel-down", httpCode: evidence.httpCodes.includes(530) || last === undefined ? 530 : last };
+  }
+  if (last === 401 || last === 403) {
+    return { cause: "auth", httpCode: last };
+  }
+  if (last !== undefined && last >= 500) {
+    return { cause: "app-error", httpCode: last };
+  }
+  return last === undefined ? { cause: "unknown" } : { cause: "unknown", httpCode: last };
+}
+
+/** The completed runs of one workflow in our repo that no pull request started, newest first. The name is compared without case. */
+export function runsOfWorkflow(repo: string, workflow: string, runs: readonly WorkflowRun[]): WorkflowRun[] {
+  const wanted = oneLine(workflow).toLowerCase();
+  return runs
+    .filter((run) => {
+      const ours = run.headRepo === undefined || run.headRepo.toLowerCase() === repo.toLowerCase();
+      return ours && run.status === "completed" && !run.event.startsWith("pull_request") && oneLine(run.workflow).toLowerCase() === wanted;
+    })
+    .toSorted((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+/** `refresh-trigger-failing` (warning): the latest run of the refresh workflow failed. The detail names the cause and the HTTP status, never the log. */
+export function refreshFailingFinding(
+  repo: string,
+  workflow: string,
+  run: WorkflowRun,
+  diagnosis: RefreshDiagnosis,
+  context: RepoCheckContext,
+): Finding {
+  const code = diagnosis.httpCode === undefined ? "" : `, HTTP ${String(diagnosis.httpCode)}`;
+  return makeFinding({
+    cluster: REPO_SCOPE,
+    kind: "refresh-trigger-failing",
+    severity: "warning",
+    subject: workflowSubject(repo, workflow),
+    detail:
+      `the latest run of "${oneLine(workflow)}" (${run.event}, started ${run.createdAt}) ended as ${run.conclusion ?? "failed"}. ` +
+      `Cause: ${CAUSE_WORDS[diagnosis.cause]}${code}`,
+    firstSeen: context.now,
+  });
+}
+
+/**
+ * `refresh-schedule-gap` (info): no scheduled run of the refresh workflow has succeeded for more
+ * than `REFRESH_GAP_HOURS`. `runs` are the workflow's own runs, as `runsOfWorkflow` returns them.
+ */
+export function scheduleGapFinding(
+  repo: string,
+  workflow: string,
+  runs: readonly WorkflowRun[],
+  context: RepoCheckContext,
+): Finding | undefined {
+  const succeeded = runs.find((run) => run.event === "schedule" && run.conclusion === "success");
+  const started = succeeded === undefined ? undefined : Date.parse(succeeded.createdAt);
+  const hours = started === undefined || Number.isNaN(started) ? undefined : (context.now.getTime() - started) / HOUR_MS;
+  if (hours !== undefined && hours <= REFRESH_GAP_HOURS) {
+    return undefined;
+  }
+  const gap =
+    hours === undefined || succeeded === undefined
+      ? `none of the latest ${plural(runs.length, "run")} of "${oneLine(workflow)}" is a scheduled run that succeeded`
+      : `the last scheduled run of "${oneLine(workflow)}" that succeeded started ${String(Math.floor(hours))} h ago (${succeeded.createdAt})`;
+  return makeFinding({
+    cluster: REPO_SCOPE,
+    kind: "refresh-schedule-gap",
+    severity: "info",
+    subject: workflowSubject(repo, workflow),
+    detail:
+      `${gap}, limit ${String(REFRESH_GAP_HOURS)} h. GitHub delays scheduled workflows, often by hours: ` +
+      "the in-cluster CronJob is the reliable trigger of the refresh.",
+    firstSeen: context.now,
+  });
+}
+
 // --- the reads ---
 
 type Part = RepoCheckResult;
@@ -243,14 +369,62 @@ async function checkPulls(reader: RepoReader, context: RepoCheckContext): Promis
   };
 }
 
-async function checkRuns(reader: RepoReader, context: RepoCheckContext): Promise<Part> {
+/** The CI part, and the runs it read for the refresh part to use. `runs` is undefined when they could not be read. */
+async function checkRuns(reader: RepoReader, context: RepoCheckContext): Promise<{ part: Part; runs: WorkflowRun[] | undefined }> {
   const branch = context.branch ?? DEFAULT_BRANCH;
   try {
-    const finding = ciFinding(reader.repo, branch, await reader.listRuns(branch), context);
-    return finding === undefined ? NOTHING : { ...NOTHING, findings: [finding] };
+    const runs = await reader.listRuns(branch);
+    const finding = ciFinding(reader.repo, branch, runs, context);
+    return { part: finding === undefined ? NOTHING : { ...NOTHING, findings: [finding] }, runs };
   } catch (error) {
-    return unread(`workflow runs on ${branch}`, error);
+    return { part: unread(`workflow runs on ${branch}`, error), runs: undefined };
   }
+}
+
+/**
+ * Reads why a refresh run failed: its failed job, then that job's log. A log the token may not
+ * read, or that GitHub no longer keeps, is a skip with a note. A read that fails is a note and
+ * `complete: false`. Either way the cause is then unknown.
+ */
+async function diagnoseRefresh(reader: RepoReader, run: WorkflowRun): Promise<{ diagnosis: RefreshDiagnosis; notes: string[]; complete: boolean }> {
+  const undiagnosed = (note: string, complete: boolean) => ({ diagnosis: classifyRefreshFailure(undefined), notes: [note], complete });
+  try {
+    const failed = (await reader.listRunJobs(run.id)).find((job) => FAILED_CONCLUSIONS.has(job.conclusion ?? ""));
+    if (failed === undefined) {
+      return undiagnosed("refresh workflow: the failed run lists no failed job, so no log was read", true);
+    }
+    const answer = await reader.readJobLog(failed.id);
+    if (!answer.readable) {
+      return undiagnosed(`refresh workflow: job log skipped: the token cannot read it, or it is gone (${answer.reason})`, true);
+    }
+    return { diagnosis: classifyRefreshFailure(answer.evidence), notes: [], complete: true };
+  } catch (error) {
+    return undiagnosed(`refresh workflow: job log not read: ${reasonOf(error)}`, false);
+  }
+}
+
+/** The two refresh findings, from the runs the CI part already read. Without a configured workflow, or without runs, nothing is checked. */
+async function checkRefresh(reader: RepoReader, runs: readonly WorkflowRun[] | undefined, context: RepoCheckContext): Promise<Part> {
+  const workflow = context.refreshWorkflow ?? undefined;
+  if (workflow === undefined || runs === undefined) {
+    return NOTHING;
+  }
+  const own = runsOfWorkflow(reader.repo, workflow, runs);
+  const [latest] = own;
+  if (latest === undefined) {
+    // No run to go by: the name may be wrong, or the workflow has not run for a long time. Either way it is not a fact about a failure.
+    return { ...NOTHING, notes: [`refresh workflow "${oneLine(workflow)}": no run among the latest ${plural(runs.length, "completed run")} on ${context.branch ?? DEFAULT_BRANCH}`] };
+  }
+  const findings: Finding[] = [];
+  let notes: string[] = [];
+  let complete = true;
+  if (FAILED_CONCLUSIONS.has(latest.conclusion ?? "")) {
+    const diagnosed = await diagnoseRefresh(reader, latest);
+    findings.push(refreshFailingFinding(reader.repo, workflow, latest, diagnosed.diagnosis, context));
+    ({ notes, complete } = diagnosed);
+  }
+  const gap = scheduleGapFinding(reader.repo, workflow, own, context);
+  return { findings: gap === undefined ? findings : [...findings, gap], notes, complete };
 }
 
 async function checkAlerts(reader: RepoReader, context: RepoCheckContext): Promise<Part> {
@@ -273,6 +447,8 @@ async function checkAlerts(reader: RepoReader, context: RepoCheckContext): Promi
  *
  * - `pr-unreviewed` (warning): a pull request, not a draft, open for more than `prUnreviewedDays` with no review. One per pull request.
  * - `ci-failing` (warning): the latest completed run of a workflow on `main` failed. One for the branch.
+ * - `refresh-trigger-failing` (warning): the latest run of `context.refreshWorkflow` failed. The cause is read from the failed job's log.
+ * - `refresh-schedule-gap` (info): no scheduled run of that workflow has succeeded for more than 2 hours.
  * - `dependabot-alerts` (warning): there are open alerts. Skipped with a note when the token may not read them.
  *
  * Without a reader (no token) nothing is read and the result says so.
@@ -281,7 +457,10 @@ export async function checkRepo(reader: RepoReader | undefined, context: RepoChe
   if (reader === undefined) {
     return { findings: [], notes: ["repo not checked: no GitHub token (GITHUB_READ_TOKEN or GITHUB_TOKEN)"], complete: false };
   }
-  const parts = [await checkPulls(reader, context), await checkRuns(reader, context), await checkAlerts(reader, context)];
+  const pulls = await checkPulls(reader, context);
+  const ci = await checkRuns(reader, context);
+  const refresh = await checkRefresh(reader, ci.runs, context);
+  const parts = [pulls, ci.part, refresh, await checkAlerts(reader, context)];
   return {
     findings: parts.flatMap((part) => part.findings),
     notes: parts.flatMap((part) => part.notes),

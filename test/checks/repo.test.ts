@@ -1,22 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   checkRepo,
   ciFinding,
   ciSubject,
+  classifyRefreshFailure,
   dependabotFinding,
   dependabotSubject,
   failingWorkflows,
   isReviewed,
   MAX_REVIEW_LOOKUPS,
   pullSubject,
+  REFRESH_GAP_HOURS,
   REPO_SCOPE,
   reviewCandidates,
+  runsOfWorkflow,
+  scheduleGapFinding,
+  workflowSubject,
   type RepoCheckContext,
   type RepoCheckResult,
 } from "../../src/checks/repo.ts";
 import { fingerprintOf, type Finding } from "../../src/findings.ts";
 import { githubReader, type PullRequest, type RepoReader, type WorkflowRun } from "../../src/tools/github-read.ts";
-import { ALERTS, fakeRepoApi, PULLS, REVIEWS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
+import { ALERTS, fakeRepoApi, JOB_LOG, PULLS, REVIEWS, RUN_JOBS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
 
 const REPO = "nst-sdc/Open-Source-Tracker-NST";
 const now = new Date("2026-12-19T20:00:00.000Z");
@@ -391,6 +397,8 @@ describe("checkRepo: reads that fail", () => {
       listOpenPulls: () => Promise.reject(new Error("boom with a secret")),
       listReviews: () => Promise.resolve([]),
       listRuns: () => Promise.reject(new Error("boom")),
+      listRunJobs: () => Promise.reject(new Error("boom")),
+      readJobLog: () => Promise.reject(new Error("boom")),
       listDependabotAlerts: () => Promise.reject(new Error("boom")),
       rateLimit: () => undefined,
     };
@@ -404,6 +412,251 @@ describe("checkRepo: reads that fail", () => {
       ],
       complete: false,
     });
+  });
+});
+
+describe("checkRepo: the workflow that triggers the refresh", () => {
+  const WORKFLOW = "Incremental Cache Refresh";
+  const SUBJECT = `workflow/${REPO}/${WORKFLOW}`;
+  const GAP_NOTE = "GitHub delays scheduled workflows, often by hours: the in-cluster CronJob is the reliable trigger of the refresh.";
+
+  function hoursAgo(hours: number): string {
+    return new Date(now.getTime() - hours * 3_600_000).toISOString();
+  }
+
+  /** A job's log as GitHub serves it. Each holds the tracker's URL, as a real one does. */
+  function jobLog(name: string): string {
+    return readFileSync(new URL(`../fixtures/repo/job-log-${name}.txt`, import.meta.url), "utf8");
+  }
+
+  /** A scheduled run of the refresh workflow. */
+  function refreshRun(id: number, conclusion: string, startedHoursAgo: number, log?: string) {
+    return api.run({
+      id,
+      name: WORKFLOW,
+      workflow_id: 7,
+      event: "schedule",
+      conclusion,
+      created_at: hoursAgo(startedHoursAgo),
+      jobs: [{ id: id + 70_000, name: "refresh", conclusion, ...(log === undefined ? {} : { log }) }],
+    });
+  }
+
+  function refreshCheck(): Promise<RepoCheckResult> {
+    return check({ refreshWorkflow: WORKFLOW });
+  }
+
+  function refreshFindings(result: RepoCheckResult) {
+    return summary(result.findings.filter((finding) => finding.kind.startsWith("refresh-")));
+  }
+
+  it("reports the latest run that failed, with the cause read from the failed job's log", async () => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25, jobLog("530"));
+
+    const result = await refreshCheck();
+
+    expect(refreshFindings(result)).toEqual([
+      [
+        "refresh-trigger-failing",
+        "warning",
+        SUBJECT,
+        `the latest run of "${WORKFLOW}" (schedule, started ${hoursAgo(0.25)}) ended as failure. Cause: tunnel down (Cloudflare could not reach the tracker), HTTP 530`,
+      ],
+    ]);
+    expect(result.findings.map((finding) => finding.kind)).toEqual(["ci-failing", "refresh-trigger-failing"]);
+    expect(result.findings[1]?.fingerprint).toBe(fingerprintOf("repo", "refresh-trigger-failing", SUBJECT));
+    expect({ notes: result.notes, complete: result.complete }).toEqual({ notes: [], complete: true });
+    // The runs are read once, for CI and for the refresh, then the failed run's jobs and the failed job's log.
+    expect(routes()).toEqual([PULLS, RUNS, RUN_JOBS, JOB_LOG, ALERTS]);
+    expect(api.requests.map((request) => request.path).filter((path) => path.includes("/actions/"))).toEqual([
+      `/repos/${REPO}/actions/runs`,
+      `/repos/${REPO}/actions/runs/9001/jobs`,
+      `/repos/${REPO}/actions/jobs/79001/logs`,
+    ]);
+  });
+
+  it.each([
+    ["1033", "tunnel down (Cloudflare could not reach the tracker), HTTP 530"],
+    ["403", "CRON_SECRET or auth (the tracker turned the request down), HTTP 403"],
+    ["502", "app error (the tracker answered with a server error), HTTP 502"],
+    ["timeout", "unknown"],
+  ])("classifies the failure in job-log-%s.txt as: %s", async (name, cause) => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25, jobLog(name));
+
+    const [finding] = refreshFindings(await refreshCheck());
+
+    expect(finding?.[3]).toBe(`the latest run of "${WORKFLOW}" (schedule, started ${hoursAgo(0.25)}) ended as failure. Cause: ${cause}`);
+  });
+
+  it("puts the classification and the HTTP status in the Finding and nothing of the log", async () => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25, jobLog("403"));
+
+    const result = await refreshCheck();
+
+    expect(jobLog("403")).toMatch(/os\.nstsdc\.org.*second-student/s);
+    expect(JSON.stringify(result)).not.toMatch(/nstsdc|second-student|x-cron-secret|Forbidden|curl|exit code/i);
+  });
+
+  it.each<[string, number[], boolean, string, number | undefined]>([
+    ["a 530", [530], false, "tunnel-down", 530],
+    ["Cloudflare's 1033 with no status", [], true, "tunnel-down", 530],
+    ["a 530 among other errors", [530, 502], false, "tunnel-down", 530],
+    ["a 401", [401], false, "auth", 401],
+    ["a 403 after an earlier error", [500, 403], false, "auth", 403],
+    ["a 500", [500], false, "app-error", 500],
+    ["a 503 after a 403", [403, 503], false, "app-error", 503],
+    ["a 404", [404], false, "unknown", 404],
+    ["a 429", [429], false, "unknown", 429],
+    ["no status at all", [], false, "unknown", undefined],
+  ])("reads %s as %s", (_name, httpCodes, cloudflare1033, cause, httpCode) => {
+    expect(classifyRefreshFailure({ httpCodes, cloudflare1033 })).toEqual(httpCode === undefined ? { cause } : { cause, httpCode });
+  });
+
+  it("calls the cause unknown when there is no log to go by", () => {
+    expect(classifyRefreshFailure(undefined)).toEqual({ cause: "unknown" });
+  });
+
+  it.each([
+    [403, "refresh workflow: job log skipped: the token cannot read it, or it is gone (HTTP 403)"],
+    [404, "refresh workflow: job log skipped: the token cannot read it, or it is gone (HTTP 404)"],
+  ])("still reports the failed run when the token may not read the log (HTTP %d), with an unknown cause and a note", async (status, note) => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25, jobLog("530"));
+    api.logStatus = status;
+
+    const result = await refreshCheck();
+
+    expect(refreshFindings(result).map(([kind, , , detail]) => [kind, detail.split("Cause: ")[1]])).toEqual([["refresh-trigger-failing", "unknown"]]);
+    expect({ notes: result.notes, complete: result.complete }).toEqual({ notes: [note], complete: true });
+  });
+
+  it("does the same for a log that GitHub no longer keeps, and for a failed run that lists no failed job", async () => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25);
+    expect((await refreshCheck()).notes).toEqual(["refresh workflow: job log skipped: the token cannot read it, or it is gone (HTTP 410)"]);
+
+    api.runs.splice(0);
+    api.requests.splice(0);
+    refreshRun(9000, "success", 1);
+    api.run({ id: 9001, name: WORKFLOW, workflow_id: 7, event: "schedule", conclusion: "failure", created_at: hoursAgo(0.25), jobs: [{ id: 1, name: "refresh", conclusion: "success" }] });
+    const result = await refreshCheck();
+
+    expect(result.notes).toEqual(["refresh workflow: the failed run lists no failed job, so no log was read"]);
+    expect(refreshFindings(result)).toHaveLength(1);
+    expect(result.complete).toBe(true);
+    expect(routes()).not.toContain(JOB_LOG);
+  });
+
+  it("marks the repo as not fully read when the jobs or the log cannot be read for another reason", async () => {
+    refreshRun(9000, "success", 1);
+    refreshRun(9001, "failure", 0.25, jobLog("530"));
+    api.before = (request) => (request.route === RUN_JOBS ? { status: 500, body: { message: "secret detail" } } : undefined);
+
+    const result = await refreshCheck();
+
+    expect(refreshFindings(result).map(([, , , detail]) => detail.split("Cause: ")[1])).toEqual(["unknown"]);
+    expect({ notes: result.notes, complete: result.complete }).toEqual({ notes: ["refresh workflow: job log not read: HTTP 500"], complete: false });
+  });
+
+  it("reports nothing while the latest run succeeded, whatever failed before it", async () => {
+    refreshRun(9001, "failure", 3, jobLog("530"));
+    refreshRun(9002, "success", 0.5);
+
+    await expect(refreshCheck()).resolves.toEqual({ findings: [], notes: [], complete: true });
+    expect(routes()).toEqual([PULLS, RUNS, ALERTS]);
+  });
+
+  it("reports a schedule gap, as info, when the last scheduled run that succeeded is more than 2 hours old", async () => {
+    refreshRun(9001, "success", 5.4);
+    // A run someone started by hand is not the schedule working.
+    api.run({ id: 9002, name: WORKFLOW, workflow_id: 7, event: "workflow_dispatch", conclusion: "success", created_at: hoursAgo(0.2) });
+
+    const result = await refreshCheck();
+
+    expect(REFRESH_GAP_HOURS).toBe(2);
+    expect(summary(result.findings)).toEqual([
+      [
+        "refresh-schedule-gap",
+        "info",
+        SUBJECT,
+        `the last scheduled run of "${WORKFLOW}" that succeeded started 5 h ago (${hoursAgo(5.4)}), limit 2 h. ${GAP_NOTE}`,
+      ],
+    ]);
+    expect(result.findings[0]?.fingerprint).toBe(fingerprintOf("repo", "refresh-schedule-gap", SUBJECT));
+    expect({ notes: result.notes, complete: result.complete }).toEqual({ notes: [], complete: true });
+  });
+
+  it("reports no gap up to 2 hours, and one a minute later", async () => {
+    refreshRun(9001, "success", 2);
+    expect((await refreshCheck()).findings).toEqual([]);
+
+    expect((await check({ refreshWorkflow: WORKFLOW, now: new Date(now.getTime() + 60_000) })).findings.map((finding) => finding.kind)).toEqual(["refresh-schedule-gap"]);
+  });
+
+  it("reports the gap and the failure together when the schedule only produces failed runs", async () => {
+    refreshRun(9001, "failure", 6, jobLog("530"));
+    refreshRun(9002, "failure", 0.5, jobLog("530"));
+
+    expect(refreshFindings(await refreshCheck())).toEqual([
+      ["refresh-trigger-failing", "warning", SUBJECT, expect.stringContaining("Cause: tunnel down")],
+      ["refresh-schedule-gap", "info", SUBJECT, `none of the latest 2 runs of "${WORKFLOW}" is a scheduled run that succeeded, limit 2 h. ${GAP_NOTE}`],
+    ]);
+  });
+
+  it("finds the workflow by its name whatever the case, and leaves out runs for pull requests and from other repositories", () => {
+    const run = (id: number, extra: Partial<WorkflowRun>): WorkflowRun => ({
+      id,
+      workflow: WORKFLOW,
+      workflowId: 7,
+      event: "schedule",
+      status: "completed",
+      conclusion: "success",
+      createdAt: hoursAgo(id),
+      url: "",
+      headRepo: REPO,
+      ...extra,
+    });
+    const runs = [
+      run(3, {}),
+      run(1, { workflow: "  incremental cache REFRESH " }),
+      run(2, { headRepo: undefined }),
+      run(4, { workflow: "CI" }),
+      run(5, { event: "pull_request_target" }),
+      run(6, { headRepo: "someone/copy" }),
+      run(7, { status: "in_progress" }),
+    ];
+
+    expect(runsOfWorkflow(REPO, "incremental cache refresh", runs).map((each) => each.id)).toEqual([1, 2, 3]);
+    expect(scheduleGapFinding(REPO, WORKFLOW, [], context)?.detail).toContain("none of the latest 0 runs");
+    expect(scheduleGapFinding(REPO, WORKFLOW, [run(1, { createdAt: "not a date" })], context)?.detail).toContain("none of the latest 1 run of");
+  });
+
+  it("only notes it when the workflow has no run among those listed: the name may be wrong", async () => {
+    api.run({ id: 1, name: "CI", conclusion: "success" });
+
+    await expect(refreshCheck()).resolves.toEqual({
+      findings: [],
+      notes: [`refresh workflow "${WORKFLOW}": no run among the latest 1 completed run on main`],
+      complete: true,
+    });
+  });
+
+  it("checks nothing about the refresh without a workflow name, and nothing more when the runs could not be read", async () => {
+    refreshRun(9001, "failure", 6, jobLog("530"));
+
+    expect((await check({ refreshWorkflow: null })).findings.map((finding) => finding.kind)).toEqual(["ci-failing"]);
+    expect((await check()).findings.map((finding) => finding.kind)).toEqual(["ci-failing"]);
+    expect(routes()).not.toContain(RUN_JOBS);
+
+    api.before = (request) => (request.route === RUNS ? { status: 502 } : undefined);
+    await expect(refreshCheck()).resolves.toEqual({ findings: [], notes: ["workflow runs on main not checked: HTTP 502"], complete: false });
+  });
+
+  it("files both findings under the workflow, in the repo scope", () => {
+    expect(workflowSubject(REPO, " Incremental  Cache Refresh ")).toBe(SUBJECT);
   });
 });
 

@@ -1,0 +1,32 @@
+[
+  {
+    "metadata": { "name": "opensource-tracker-refresh", "namespace": "opensource-tracker", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "schedule": "*/15 * * * *", "suspend": false },
+    "status": { "lastScheduleTime": "2026-12-19T19:45:00Z", "lastSuccessfulTime": "2026-12-19T18:15:00Z", "active": 1 }
+  },
+  {
+    "metadata": { "name": "suspended-refresh", "namespace": "opensource-tracker", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "schedule": "*/15 * * * *", "suspend": true },
+    "status": { "lastScheduleTime": "2026-12-19T19:45:00Z", "lastSuccessfulTime": "2026-12-19T19:45:20Z" }
+  },
+  {
+    "metadata": { "name": "fresh-refresh", "namespace": "opensource-tracker", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "schedule": "*/15 * * * *" },
+    "status": { "lastScheduleTime": "2026-12-19T19:45:00Z", "lastSuccessfulTime": "2026-12-19T19:00:00Z" }
+  },
+  {
+    "metadata": { "name": "new-refresh", "namespace": "opensource-tracker", "creationTimestamp": "2026-12-19T19:30:00Z" },
+    "spec": { "schedule": "*/15 * * * *" },
+    "status": {}
+  },
+  {
+    "metadata": { "name": "never-refresh", "namespace": "opensource-tracker", "creationTimestamp": "2026-12-18T20:00:00Z" },
+    "spec": { "schedule": "*/15 * * * *" },
+    "status": { "lastScheduleTime": "2026-12-19T19:45:00Z" }
+  },
+  {
+    "metadata": { "name": "opensource-tracker-refresh", "namespace": "staging", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "schedule": "*/15 * * * *", "suspend": true },
+    "status": {}
+  }
+]

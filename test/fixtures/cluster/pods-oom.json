@@ -1,0 +1,125 @@
+[
+  {
+    "metadata": {
+      "name": "opensource-tracker-7c9d8b6f5-abcde",
+      "namespace": "opensource-tracker",
+      "creationTimestamp": "2026-12-17T09:00:00Z",
+      "labels": { "app": "opensource-tracker", "pod-template-hash": "7c9d8b6f5" },
+      "ownerReferences": [{ "kind": "ReplicaSet", "name": "opensource-tracker-7c9d8b6f5" }]
+    },
+    "status": {
+      "phase": "Running",
+      "conditions": [{ "type": "Ready", "status": "True" }],
+      "containerStatuses": [
+        {
+          "name": "tracker",
+          "ready": true,
+          "restartCount": 3,
+          "state": {},
+          "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137, "finishedAt": "2026-12-19T18:40:00Z" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "opensource-tracker-7c9d8b6f5-fghij",
+      "namespace": "opensource-tracker",
+      "creationTimestamp": "2026-12-17T09:00:00Z",
+      "labels": { "app": "opensource-tracker", "pod-template-hash": "7c9d8b6f5" },
+      "ownerReferences": [{ "kind": "ReplicaSet", "name": "opensource-tracker-7c9d8b6f5" }]
+    },
+    "status": {
+      "phase": "Running",
+      "conditions": [{ "type": "Ready", "status": "True" }],
+      "containerStatuses": [
+        {
+          "name": "tracker",
+          "ready": true,
+          "restartCount": 1,
+          "state": {},
+          "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137, "finishedAt": "2026-12-19T19:10:00Z" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "worker-0", "namespace": "tracker", "creationTimestamp": "2026-12-10T09:00:00Z" },
+    "status": {
+      "phase": "Running",
+      "containerStatuses": [
+        {
+          "name": "worker",
+          "ready": true,
+          "restartCount": 7,
+          "state": {},
+          "lastState": { "terminated": { "reason": "Error", "exitCode": 137, "finishedAt": "2026-12-19T15:00:00Z" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": {
+      "name": "rebuild-1-k8s9d",
+      "namespace": "batch",
+      "creationTimestamp": "2026-12-19T19:40:00Z",
+      "ownerReferences": [{ "kind": "Job", "name": "rebuild-1" }]
+    },
+    "status": {
+      "phase": "Failed",
+      "containerStatuses": [
+        {
+          "name": "rebuild",
+          "ready": false,
+          "restartCount": 0,
+          "state": { "terminated": { "reason": "OOMKilled", "exitCode": 137, "finishedAt": "2026-12-19T19:55:00Z" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "long-ago-0", "namespace": "tracker", "creationTimestamp": "2026-12-10T09:00:00Z" },
+    "status": {
+      "phase": "Running",
+      "containerStatuses": [
+        {
+          "name": "app",
+          "ready": true,
+          "restartCount": 1,
+          "state": {},
+          "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137, "finishedAt": "2026-12-19T13:59:00Z" } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "no-time-0", "namespace": "tracker", "creationTimestamp": "2026-12-10T09:00:00Z" },
+    "status": {
+      "phase": "Running",
+      "containerStatuses": [
+        {
+          "name": "app",
+          "ready": true,
+          "restartCount": 1,
+          "state": {},
+          "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "plain-crash-0", "namespace": "tracker", "creationTimestamp": "2026-12-10T09:00:00Z" },
+    "status": {
+      "phase": "Running",
+      "containerStatuses": [
+        {
+          "name": "app",
+          "ready": true,
+          "restartCount": 2,
+          "state": {},
+          "lastState": { "terminated": { "reason": "Error", "exitCode": 1, "finishedAt": "2026-12-19T19:50:00Z" } }
+        }
+      ]
+    }
+  }
+]

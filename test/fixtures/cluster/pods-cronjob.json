@@ -1,0 +1,136 @@
+{
+  "imagePull": [
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436690-q2w3e",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:30:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436690" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Failed",
+        "containerStatuses": [
+          {
+            "name": "refresh",
+            "image": "curlimages/curl:8.11.0",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "terminated": { "reason": "Error", "exitCode": 22, "finishedAt": "2026-12-19T19:30:40Z" } }
+          }
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436705-x7k2p",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:45:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436705" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Pending",
+        "conditions": [{ "type": "PodScheduled", "status": "True" }],
+        "containerStatuses": [
+          {
+            "name": "refresh",
+            "image": "curlimages/curl:8.11.0",
+            "ready": false,
+            "restartCount": 0,
+            "state": {
+              "waiting": {
+                "reason": "ImagePullBackOff",
+                "message": "Back-off pulling image \"curlimages/curl:8.11.0\": toomanyrequests: You have reached your pull rate limit."
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "error": [
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436705-m4n5b",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:45:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436705" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Failed",
+        "containerStatuses": [
+          {
+            "name": "refresh",
+            "image": "curlimages/curl:8.11.0",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "terminated": { "reason": "Error", "exitCode": 22, "finishedAt": "2026-12-19T19:45:40Z" } }
+          }
+        ]
+      }
+    }
+  ],
+  "pending": [
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436705-z9y8x",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:45:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436705" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Pending",
+        "conditions": [
+          {
+            "type": "PodScheduled",
+            "status": "False",
+            "reason": "Unschedulable",
+            "message": "0/11 nodes are available: 11 Insufficient memory."
+          }
+        ]
+      }
+    }
+  ],
+  "running": [
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436705-r1r2r",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:45:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436705" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Running",
+        "conditions": [{ "type": "PodScheduled", "status": "True" }],
+        "containerStatuses": [{ "name": "refresh", "image": "curlimages/curl:8.11.0", "ready": true, "restartCount": 0, "state": {} }]
+      }
+    }
+  ],
+  "creating": [
+    {
+      "metadata": {
+        "name": "opensource-tracker-refresh-29436705-c0c0c",
+        "namespace": "opensource-tracker",
+        "creationTimestamp": "2026-12-19T19:45:00Z",
+        "ownerReferences": [{ "kind": "Job", "name": "opensource-tracker-refresh-29436705" }]
+      },
+      "spec": { "containers": [{ "name": "refresh", "image": "curlimages/curl:8.11.0" }] },
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {
+            "name": "refresh",
+            "image": "curlimages/curl:8.11.0",
+            "ready": false,
+            "restartCount": 2,
+            "state": { "waiting": { "reason": "CreateContainerConfigError", "message": "secret \"cron-secret\" not found" } }
+          }
+        ]
+      }
+    }
+  ]
+}

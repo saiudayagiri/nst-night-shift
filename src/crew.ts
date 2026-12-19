@@ -25,11 +25,11 @@ import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStor
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
-import { restartCounts, scoutCluster } from "./checks/cluster.ts";
+import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/cluster.ts";
 import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
 import { probeSites, siteSubject, SITES_SCOPE, type SiteProbeOptions } from "./checks/sites.ts";
 import { checkTracker, TRACKER_SCOPE, type TrackerFetch } from "./checks/tracker.ts";
-import type { ClusterConfig, Config } from "./config.ts";
+import type { ClusterConfig, Config, Diagnostics } from "./config.ts";
 import { findingSchema, type Finding } from "./findings.ts";
 import { fileHistory, type History } from "./history.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "./log.ts";
@@ -408,7 +408,7 @@ export function buildCrew(options: CrewOptions): Crew {
     [STEPS.repoKeeper]: codeStep("check_repo", "Repo Keeper: pull requests, CI and alerts of the tracker repo.", (input) => {
       const tick = tickSchema.parse(input);
       return guarded(STEPS.repoKeeper, tick.id, [REPO_SCOPE], async () => {
-        const result = await checkRepo(options.repoReader, { now: new Date(tick.now), thresholds: config.thresholds });
+        const result = await checks.repo(new Date(tick.now));
         return { findings: result.findings, notes: result.notes, unchecked: result.complete ? [] : [REPO_SCOPE] };
       });
     }),
@@ -646,6 +646,7 @@ interface Checks {
   /** One cluster. `save` keeps the pods' restart counts for the tick an hour later: the first look does, the second does not. */
   cluster(cluster: ClusterConfig, now: Date, save: boolean): Promise<SecondLook>;
   sites(urls: readonly string[], now: Date, save: boolean): Promise<SecondLook>;
+  repo(now: Date): ReturnType<typeof checkRepo>;
   tracker(now: Date, save: boolean): ReturnType<typeof checkTracker>;
   /** The Verifier's second look at a scope. It reads the same history as the first and saves nothing. */
   recheck(now: Date): Recheck;
@@ -677,6 +678,10 @@ function createChecks(options: CrewOptions, history: History): Checks {
       listEvents: () => reader.listEvents(),
       listPVCs: () => reader.listPVCs(),
       listIngressTLS: () => reader.listIngressTLS(),
+      listDeployments: () => reader.listDeployments(),
+      listCronJobs: () => reader.listCronJobs(),
+      listJobs: () => reader.listJobs(),
+      readLogSignals: (request) => reader.readLogSignals(request),
     };
     const anHourAgo = history.restartsAnHourAgo(now, target.name);
     const findings = await scoutCluster(watching, {
@@ -684,6 +689,7 @@ function createChecks(options: CrewOptions, history: History): Checks {
       now,
       thresholds: config.thresholds,
       ...(anHourAgo === undefined ? {} : { restartsAnHourAgo: anHourAgo.counts }),
+      ...diagnosticsOf(config.diagnostics, target.name),
     });
     if (save && seen.pods !== undefined) {
       history.saveRestarts(now, target.name, restartCounts(seen.pods));
@@ -698,6 +704,10 @@ function createChecks(options: CrewOptions, history: History): Checks {
       history.saveSites(now, measurements);
     }
     return { findings, complete: true };
+  }
+
+  function repo(now: Date): ReturnType<typeof checkRepo> {
+    return checkRepo(options.repoReader, { now, thresholds: config.thresholds, refreshWorkflow: config.diagnostics.refreshWorkflow });
   }
 
   async function tracker(now: Date, save: boolean): ReturnType<typeof checkTracker> {
@@ -728,7 +738,7 @@ function createChecks(options: CrewOptions, history: History): Checks {
         case SITES_SCOPE:
           return sites(urlsBehind(candidates), now, false);
         case REPO_SCOPE: {
-          const result = await checkRepo(options.repoReader, { now, thresholds: config.thresholds });
+          const result = await repo(now);
           return { findings: result.findings, complete: result.complete };
         }
         case TRACKER_SCOPE: {
@@ -742,5 +752,22 @@ function createChecks(options: CrewOptions, history: History): Checks {
     };
   }
 
-  return { cluster, sites, tracker, recheck };
+  return { cluster, sites, repo, tracker, recheck };
+}
+
+/**
+ * The CronJobs and the log signals of one cluster, from the config. An entry that names a cluster
+ * is for that cluster alone, and its CronJob must be there. An entry without one is for every cluster.
+ */
+export function diagnosticsOf(diagnostics: Diagnostics, cluster: string): Pick<ClusterCheckContext, "cronJobs" | "logSignals"> {
+  const here = (entry: { readonly cluster?: string | undefined }): boolean => entry.cluster === undefined || entry.cluster === cluster;
+  return {
+    cronJobs: diagnostics.cronJobs
+      .filter(here)
+      .map(({ namespace, name, cluster: named }) => ({ namespace, name, required: named !== undefined })),
+    logSignals: {
+      selectors: diagnostics.logs.selectors.filter(here).map(({ namespace, labelSelector }) => ({ namespace, labelSelector })),
+      patterns: Object.entries(diagnostics.logs.patterns).map(([name, contains]) => ({ name, contains })),
+    },
+  };
 }

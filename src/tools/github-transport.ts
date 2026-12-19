@@ -83,6 +83,8 @@ export interface GitHubResponse {
   readonly status: number;
   readonly headers: { get(name: string): string | null };
   json(): Promise<unknown>;
+  /** The body as text. Only a call that asks for `text` reads it. */
+  text?(): Promise<string>;
 }
 
 /** The global `fetch` fits. Tests pass a fake. */
@@ -122,6 +124,8 @@ export interface GitHubCall {
   readonly body?: Readonly<Record<string, unknown>>;
   /** Statuses that are an answer and not an error. Default: any 2xx. */
   readonly accept?: readonly number[];
+  /** The answer is plain text, not JSON (a job's log): `data` is then a string. Default: false. */
+  readonly text?: boolean;
 }
 
 export interface GitHubTransport<Route extends string> {
@@ -254,8 +258,10 @@ export function githubTransport<Route extends string>(
     }
     noteLimit(response);
     let data: unknown;
+    // A call for text gets text only from a 200: an error answer is JSON, as everywhere else.
+    const asText = call.text === true && response.status === 200;
     try {
-      data = response.status === 204 ? undefined : await response.json();
+      data = response.status === 204 ? undefined : await (asText ? response.text?.() : response.json());
     } catch {
       // An error page that is not JSON still has a status, and that is what gets reported.
       data = undefined;

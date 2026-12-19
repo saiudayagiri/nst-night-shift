@@ -959,6 +959,61 @@ describe("renderIssue", () => {
     }
   });
 
+  it("has its own words, title and command for every kind the tracker diagnostics emit", () => {
+    const workflow = `workflow/${TRACKER_REPO}/Incremental Cache Refresh`;
+    const kinds: [string, string, string, string][] = [
+      ["pune", "deployment-degraded", "deployment/opensource-tracker/opensource-tracker", "Deployment degraded"],
+      ["pune", "oom-killed", "deployment/opensource-tracker/opensource-tracker", "Container killed for memory"],
+      ["pune", "refresh-cycle-stopped", "cronjob/opensource-tracker/opensource-tracker-refresh", "Refresh cycle stopped"],
+      ["pune", "github-rate-limited", "logs/opensource-tracker/app=opensource-tracker", "GitHub rate limit in the logs"],
+      ["pune", "store-write-failing", "logs/opensource-tracker/app=opensource-tracker", "Store writes failing in the logs"],
+      ["repo", "refresh-trigger-failing", workflow, "Refresh trigger failing"],
+      ["repo", "refresh-schedule-gap", workflow, "Refresh schedule gap"],
+    ];
+    for (const [cluster, kind, subject, words] of kinds) {
+      const { title, body } = renderIssue(finding(1, { cluster, kind, subject }), { since: at(1), urls: URLS });
+
+      expect(title, kind).toBe(`${words}: ${subject} (${cluster})`);
+      expect(body, kind).not.toContain("check found a problem");
+      expect(body, kind).not.toContain("No command is known");
+      expect(body.includes("do not paste the lines into this issue"), kind).toBe(subject.startsWith("logs/"));
+    }
+  });
+
+  it("shows a log signal with where the pods are, a command that reads their logs, and a warning about what the lines hold", () => {
+    const limited = finding(1, {
+      kind: "github-rate-limited",
+      severity: "warning",
+      subject: "logs/opensource-tracker/app=opensource-tracker",
+      detail: "12 log lines in the last 30 min matched github-rate-limited, first 2026-12-19T19:31:05.004Z, last 2026-12-19T19:58:40.991Z (2 pods, 3120 lines read)",
+    });
+
+    const body = visible(renderIssue(limited, { since: at(1), urls: URLS }).body);
+
+    expect(body).toContain("**Where:** the logs of the pods `app=opensource-tracker` in namespace `opensource-tracker`, the `pune` cluster");
+    expect(body).toContain(
+      ["```sh", "kubectl --context pune -n opensource-tracker logs -l app=opensource-tracker --all-containers --since=30m --tail=2000 --timestamps", "```"].join("\n"),
+    );
+    expect(body).toContain("The log lines can name people (GitHub logins). Night Shift keeps only how many lines matched and when: do not paste the lines into this issue.");
+  });
+
+  it("shows the refresh workflow of the tracker repo with a gh command, and links nothing to it", () => {
+    const failing = finding(1, {
+      cluster: "repo",
+      kind: "refresh-trigger-failing",
+      severity: "warning",
+      subject: `workflow/${TRACKER_REPO}/Incremental Cache Refresh`,
+      detail: 'the latest run of "Incremental Cache Refresh" (schedule, started 2026-12-19T19:45:00.000Z) ended as failure. Cause: tunnel down (Cloudflare could not reach the tracker), HTTP 530',
+    });
+
+    const { body } = renderIssue(failing, { since: at(1), urls: URLS });
+
+    expect(body).toContain(`**Where:** workflow \`Incremental Cache Refresh\` of \`${TRACKER_REPO}\``);
+    expect(body).toContain(["```sh", `gh run list --repo ${TRACKER_REPO} --workflow 'Incremental Cache Refresh' --limit 10`, "```"].join("\n"));
+    const outsideCode = visible(body).replaceAll(/```[\s\S]*?```/g, "").replaceAll(/`[^`\n]*`/g, "");
+    expect(outsideCode).not.toMatch(/#\d|github\.com|@\w/);
+  });
+
   it("keeps a hostile detail from passing for a marker, breaking the code block or naming a person", () => {
     const other = "0123456789abcdef";
     const hostile = finding(1, {
@@ -1238,6 +1293,52 @@ describe("handCheck", () => {
           "--jq '.[] | [.security_advisory.severity, .dependency.package.name, .html_url] | @tsv'",
       ],
     ],
+    [
+      "a degraded Deployment",
+      { kind: "deployment-degraded", subject: "deployment/opensource-tracker/opensource-tracker" },
+      [
+        "kubectl --context pune -n opensource-tracker describe deployment opensource-tracker",
+        "kubectl --context pune -n opensource-tracker get pods -o wide",
+      ],
+    ],
+    [
+      "a Deployment whose container was killed for memory",
+      { kind: "oom-killed", subject: "deployment/opensource-tracker/opensource-tracker" },
+      [
+        "kubectl --context pune -n opensource-tracker describe deployment opensource-tracker",
+        "kubectl --context pune -n opensource-tracker logs deployment/opensource-tracker --previous --tail=50",
+      ],
+    ],
+    [
+      "a CronJob that stopped",
+      { kind: "refresh-cycle-stopped", subject: "cronjob/opensource-tracker/opensource-tracker-refresh" },
+      [
+        "kubectl --context pune -n opensource-tracker describe cronjob opensource-tracker-refresh",
+        "kubectl --context pune -n opensource-tracker get jobs,pods -o wide",
+      ],
+    ],
+    [
+      "a signal in the logs of a selector's pods",
+      { kind: "store-write-failing", subject: "logs/opensource-tracker/app=opensource-tracker" },
+      ["kubectl --context pune -n opensource-tracker logs -l app=opensource-tracker --all-containers --since=30m --tail=2000 --timestamps"],
+    ],
+    [
+      "a log signal whose selector has a slash and a comma in it",
+      { kind: "github-rate-limited", subject: "logs/tracker/app.kubernetes.io/name=tracker,tier=web" },
+      ["kubectl --context pune -n tracker logs -l app.kubernetes.io/name=tracker,tier=web --all-containers --since=30m --tail=2000 --timestamps"],
+    ],
+    ["a log subject without a selector", { kind: "github-rate-limited", subject: "logs/tracker" }, []],
+    [
+      "a refresh workflow whose latest run failed",
+      { cluster: "repo", kind: "refresh-trigger-failing", subject: `workflow/${TRACKER_REPO}/Incremental Cache Refresh` },
+      [`gh run list --repo ${TRACKER_REPO} --workflow 'Incremental Cache Refresh' --limit 10`],
+    ],
+    [
+      "a refresh workflow whose schedule has a gap",
+      { cluster: "repo", kind: "refresh-schedule-gap", subject: `workflow/${TRACKER_REPO}/Incremental Cache Refresh` },
+      [`gh run list --repo ${TRACKER_REPO} --workflow 'Incremental Cache Refresh' --event schedule --limit 10`],
+    ],
+    ["a workflow subject without a name", { cluster: "repo", kind: "refresh-trigger-failing", subject: `workflow/${TRACKER_REPO}` }, []],
     ["a pull request subject without a number", { cluster: "repo", kind: "pr-unreviewed", subject: `pr/${TRACKER_REPO}/twelve` }, []],
     ["a repo subject without a repo", { cluster: "repo", kind: "ci-failing", subject: "ci/main" }, []],
     ["a repo subject it does not know", { cluster: "repo", kind: "ci-failing", subject: `wiki/${TRACKER_REPO}` }, []],
@@ -1301,8 +1402,19 @@ describe("handCheck", () => {
   });
 
   it("never offers a command that changes anything or reads a Secret", () => {
-    const subjects = ["node/n", "deployment/a/b", "pod/a/b", "job/a/b", "pvc/a/b", "certificate/a/b", "tls/a/b", "cluster/pune"];
-    const kinds = ["node-not-ready", "pod-crashloop", "pod-pending", "image-pull", "tunnel-down", "cert-expiring"];
+    const subjects = ["node/n", "deployment/a/b", "pod/a/b", "job/a/b", "cronjob/a/b", "logs/a/app=b", "pvc/a/b", "certificate/a/b", "tls/a/b", "cluster/pune"];
+    const kinds = [
+      "node-not-ready",
+      "pod-crashloop",
+      "pod-pending",
+      "image-pull",
+      "tunnel-down",
+      "cert-expiring",
+      "deployment-degraded",
+      "oom-killed",
+      "refresh-cycle-stopped",
+      "github-rate-limited",
+    ];
     const commands = subjects.flatMap((subject) => kinds.flatMap((kind) => handCheck(finding(1, { kind, subject }))));
 
     expect(commands.filter((command) => !/^kubectl --context pune (-n a )?(describe|get|logs) /.test(command))).toEqual([]);

@@ -7,8 +7,8 @@ The plan, including the hard limits (read-only on clusters, issues and comments 
 
 ## Status
 
-Tasks 1 to 8 of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner, the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper, the Data Checker, the crew that runs them as one tick every 30 minutes, and the morning report.
-The deployment comes next.
+Tasks 1 to 8 and 10a of [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) are done: project setup, config loading, the run log, the crash-safe workflow runner, the Cluster Scout, the Site Prober, the Clerk, the Repo Keeper, the Data Checker, the crew that runs them as one tick every 30 minutes, the morning report, and the tracker diagnostics.
+The deployment (task 9) and the root causes and runbooks (task 10b) come next.
 
 ## Run
 
@@ -104,6 +104,7 @@ import { defineHarness, runAgent } from "@future-agi/omega-sdk";
 ## Configure
 
 The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo, the repo the issues go to (`issuesRepo`, default `saiudayagiri/nst-night-shift`), the tracker to read (`tracker.url` and `tracker.periods`, default `https://os.nstsdc.org` and `all`, `week`, `month`) and optional thresholds.
+The optional `diagnostics` section names what the tracker diagnostics look at: the CronJobs to watch, the pods whose logs are counted and the patterns to count, and the refresh workflow (see below).
 Start from [config/example.yaml](config/example.yaml). `loadConfig()` in [src/config.ts](src/config.ts) validates it and reports every problem it finds.
 
 Secrets never go in the config or the repo: kubeconfigs are mounted from Kubernetes Secrets and tokens come from the environment.
@@ -119,11 +120,29 @@ The token comes from `GITHUB_TOKEN` (fine-grained, that one repo, issues read an
 ## Repo and tracker checks
 
 [src/checks/repo.ts](src/checks/repo.ts) reads the tracker repo and reports pull requests that have been open for more than 3 days with no review, workflows whose latest run on `main` failed, and open Dependabot alerts. A finding about a pull request names its number, its title and the author's GitHub login, and nothing else about a person.
-It reads through [src/tools/github-read.ts](src/tools/github-read.ts), a second client with four routes that are all GET. It shares the rate-limit handling with the issue client ([src/tools/github-transport.ts](src/tools/github-transport.ts)) and none of its routes, and a test fails if either client gains a route or the reader gains a method.
+It reads through [src/tools/github-read.ts](src/tools/github-read.ts), a second client with six routes that are all GET. It shares the rate-limit handling with the issue client ([src/tools/github-transport.ts](src/tools/github-transport.ts)) and none of its routes, and a test fails if either client gains a route or the reader gains a method.
 The token is `GITHUB_READ_TOKEN`, or `GITHUB_TOKEN` when that is unset. Dependabot alerts need a token with that right on the tracker repo; without it they are skipped with a note.
 
 [src/checks/tracker.ts](src/checks/tracker.ts) reads the tracker itself: `GET /api/health`, then `GET /api/refresh?period=<period>` for each configured period, which returns the cache's age and count and starts nothing. It reports `tracker-down`, `tracker-stale` (a period's cache is older than `trackerStaleHours`, or missing) and `tracker-count-drop` (a period's count fell by more than `trackerCountDropPercent` since the previous tick).
 It never sends anything but GET, and never to any other path. `test/checks/tracker.test.ts` fails if it does.
+
+## Tracker diagnostics
+
+Why the tracker's caches go stale, from what has really gone wrong with it. Everything here only reads.
+
+| Finding | From | Fires when |
+|---|---|---|
+| `refresh-cycle-stopped` | Cluster Scout | a CronJob listed in `diagnostics.cronJobs` is suspended, or has had no successful run for `cronStaleMinutes` (60). The detail gives the reason from its newest Job's pod: `ImagePullBackOff`, `Error, exit code 22`, or why it is Pending |
+| `deployment-degraded` | Cluster Scout | a Deployment has fewer replicas available than it asks for. Critical when none is |
+| `oom-killed` | Cluster Scout | a container was killed for memory (`OOMKilled` or exit code 137) in the last 6 hours |
+| `github-rate-limited`, `store-write-failing` | Cluster Scout | the logs of the pods in `diagnostics.logs.selectors` hold a line with one of the signal's patterns |
+| `refresh-trigger-failing` | Repo Keeper | the latest run of `diagnostics.refreshWorkflow` failed. The cause is read from the failed job's log: tunnel down (530 or Cloudflare 1033), `CRON_SECRET` or auth (401, 403), app error (another 5xx), or unknown |
+| `refresh-schedule-gap` (info) | Repo Keeper | no scheduled run of that workflow has succeeded for 2 hours. GitHub runs schedules late, so the in-cluster CronJob is the trigger to rely on |
+
+- **Logs are counted, never kept.** [src/tools/k8s.ts](src/tools/k8s.ts) reads the last 30 minutes of each container's log (at most 2000 lines) and returns only how many lines matched each pattern and the times of the first and the last. The lines can hold students' GitHub logins, and no function returns one.
+- **The same for a job's log.** [src/tools/github-read.ts](src/tools/github-read.ts) takes the HTTP status codes out of it and returns those. A finding holds the cause and the code.
+- **Still read-only.** The cluster client calls list methods and one read, `readNamespacedPodLog`, which is a GET that the `view` ClusterRole allows. `test/tools/k8s.test.ts` names every client call and fails on any other. The GitHub reader's two new routes (the jobs of a run, the log of a job) are GETs, and `test/tools/github-read.test.ts` allows that one log path and no other.
+- Reading a job's log needs a `GITHUB_READ_TOKEN` with `Actions: read` on the tracker repo. Without it the finding is still filed, with cause unknown.
 
 ## Run log
 

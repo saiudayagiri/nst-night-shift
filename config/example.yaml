@@ -27,6 +27,34 @@ tracker:
   url: https://os.nstsdc.org
   periods: [all, week, month]
 
+# Optional. What is looked at to say why the tracker's caches are not refreshed. All of it is read-only.
+# Without `cluster`, an entry is looked for in every cluster; with it, a CronJob that is missing there is a finding.
+diagnostics:
+  # CronJobs whose last success is watched: suspended, or no success for thresholds.cronStaleMinutes.
+  cronJobs:
+    - cluster: pune
+      namespace: opensource-tracker
+      name: opensource-tracker-refresh
+  logs:
+    # Pods whose logs are read: the last 30 minutes, at most 2000 lines per container.
+    selectors:
+      - cluster: pune
+        namespace: opensource-tracker
+        labelSelector: app=opensource-tracker
+    # Signal name: the pieces of text that count as it, whatever the case. The name becomes the finding's kind.
+    # Only the count and the first and last time are kept, never a log line. Giving this key replaces these defaults.
+    patterns:
+      github-rate-limited:
+        - GitHub API rate limit exceeded
+        - Secondary rate limit
+        - GraphQL rate limit exhausted
+      store-write-failing:
+        - other side closed
+        - SummaryCacheWriteError
+        - StoreUnavailableError
+  # The GitHub Actions workflow on `repo` that triggers the refresh from outside. `null` turns its two checks off.
+  refreshWorkflow: Incremental Cache Refresh
+
 # Optional. How often a tick starts, and the night. These are the defaults.
 # The morning report is due at the first tick at or after quietHours.end, in timeZone (07:00 IST).
 # The triage model is not set here: it comes from the env variables MODEL_BASE_URL, MODEL_NAME and MODEL_API_KEY.
@@ -48,3 +76,4 @@ thresholds:
   prUnreviewedDays: 3
   trackerStaleHours: 2
   trackerCountDropPercent: 5
+  cronStaleMinutes: 60

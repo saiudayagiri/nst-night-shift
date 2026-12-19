@@ -21,15 +21,52 @@ const defaultThresholds = {
   prUnreviewedDays: 3,
   trackerStaleHours: 2,
   trackerCountDropPercent: 5,
+  cronStaleMinutes: 60,
 };
 
 const issuesRepo = "saiudayagiri/nst-night-shift";
 const defaultTracker = { url: "https://os.nstsdc.org", periods: ["all", "week", "month"] };
+const defaultPatterns = {
+  "github-rate-limited": ["GitHub API rate limit exceeded", "Secondary rate limit", "GraphQL rate limit exhausted"],
+  "store-write-failing": ["other side closed", "SummaryCacheWriteError", "StoreUnavailableError"],
+};
+const defaultDiagnostics = {
+  cronJobs: [{ namespace: "opensource-tracker", name: "opensource-tracker-refresh" }],
+  logs: { selectors: [{ namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }], patterns: defaultPatterns },
+  refreshWorkflow: "Incremental Cache Refresh",
+};
 const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
 
 describe("parseConfig", () => {
-  it("fills in the default thresholds, the default issues repo, the default tracker and the default schedule", () => {
-    expect(parseConfig(valid)).toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
+  it("fills in the default thresholds, the default issues repo, the default tracker, the default diagnostics and the default schedule", () => {
+    expect(parseConfig(valid)).toEqual({
+      ...valid,
+      issuesRepo,
+      tracker: defaultTracker,
+      diagnostics: defaultDiagnostics,
+      schedule: defaultSchedule,
+      thresholds: defaultThresholds,
+    });
+  });
+
+  it("takes the watched CronJobs, the log selectors and patterns and the refresh workflow from the config, and defaults what is missing", () => {
+    const cronJobs = [{ cluster: "pune", namespace: "tracker", name: "refresh.v2" }];
+    const selectors = [{ cluster: "pune", namespace: "tracker", labelSelector: "app.kubernetes.io/name=tracker,tier=web" }];
+
+    expect(parseConfig({ ...valid, diagnostics: { cronJobs } }).diagnostics).toEqual({ ...defaultDiagnostics, cronJobs });
+    expect(parseConfig({ ...valid, diagnostics: { logs: { selectors } } }).diagnostics.logs).toEqual({ selectors, patterns: defaultPatterns });
+    // Patterns that are given replace the defaults: they are not merged.
+    expect(parseConfig({ ...valid, diagnostics: { logs: { patterns: { "db-down": ["ECONNREFUSED"] } } } }).diagnostics.logs).toEqual({
+      selectors: defaultDiagnostics.logs.selectors,
+      patterns: { "db-down": ["ECONNREFUSED"] },
+    });
+    expect(parseConfig({ ...valid, diagnostics: { refreshWorkflow: " Nightly refresh " } }).diagnostics.refreshWorkflow).toBe("Nightly refresh");
+  });
+
+  it("turns a diagnostic off with an empty list or null", () => {
+    const off = parseConfig({ ...valid, diagnostics: { cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null } }).diagnostics;
+
+    expect(off).toEqual({ cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null });
   });
 
   it("takes the tracker's URL and periods from the config, and defaults the one that is missing", () => {
@@ -98,6 +135,26 @@ describe("parseConfig", () => {
     ["an unknown tracker key", { ...valid, tracker: { method: "GET" } }, /method/],
     ["the old name of the tracker threshold", { ...valid, thresholds: { trackerRefreshMaxAgeHours: 2 } }, /trackerRefreshMaxAgeHours/],
     ["a threshold out of range", { ...valid, thresholds: { pvcUsagePercent: 150 } }, /pvcUsagePercent/],
+    ["a CronJob limit of zero", { ...valid, thresholds: { cronStaleMinutes: 0 } }, /cronStaleMinutes/],
+    ["a watched CronJob without a namespace", { ...valid, diagnostics: { cronJobs: [{ name: "refresh" }] } }, /namespace/],
+    ["a watched CronJob whose name is not a Kubernetes name", { ...valid, diagnostics: { cronJobs: [{ namespace: "tracker", name: "Refresh Job" }] } }, /Kubernetes object name/],
+    [
+      "a watched CronJob in a cluster that is not read",
+      { ...valid, diagnostics: { cronJobs: [{ cluster: "rishihood", namespace: "tracker", name: "refresh" }] } },
+      /rishihood is not in clusters[\s\S]*diagnostics\.cronJobs/,
+    ],
+    [
+      "a log selector in a cluster that is not read",
+      { ...valid, diagnostics: { logs: { selectors: [{ cluster: "mumbai", namespace: "tracker", labelSelector: "app=tracker" }] } } },
+      /mumbai is not in clusters[\s\S]*diagnostics\.logs\.selectors/,
+    ],
+    ["a log selector that is more than a selector", { ...valid, diagnostics: { logs: { selectors: [{ namespace: "tracker", labelSelector: "app=tracker&follow=true" }] } } }, /label selector/],
+    ["a log selector in a namespace that is not a name", { ...valid, diagnostics: { logs: { selectors: [{ namespace: "tracker/pods", labelSelector: "app=tracker" }] } } }, /namespace name/],
+    ["a log signal with a name that is not a kind", { ...valid, diagnostics: { logs: { patterns: { "Rate Limited": ["rate limit"] } } } }, /Invalid key in record[\s\S]*Rate Limited/],
+    ["a log signal with no pattern", { ...valid, diagnostics: { logs: { patterns: { "rate-limited": [] } } } }, /at least one pattern/],
+    ["a log pattern that would match every line", { ...valid, diagnostics: { logs: { patterns: { "rate-limited": [" e "] } } } }, /at least 3 characters/],
+    ["an empty refresh workflow name", { ...valid, diagnostics: { refreshWorkflow: "  " } }, /workflow name must not be empty/],
+    ["an unknown diagnostics key", { ...valid, diagnostics: { execInto: "pod" } }, /execInto/],
     ["a threshold of the wrong type", { ...valid, thresholds: { certExpiryDays: "14" } }, /certExpiryDays/],
   ])("rejects %s", (_name, input, message) => {
     const parse = () => parseConfig(input, "night-shift.yaml");
@@ -137,6 +194,12 @@ describe("loadConfig", () => {
       repo: "nst-sdc/Open-Source-Tracker-NST",
       issuesRepo,
       tracker: defaultTracker,
+      // The example names the cluster the tracker runs in, so a CronJob that is missing there is a finding.
+      diagnostics: {
+        cronJobs: [{ cluster: "pune", namespace: "opensource-tracker", name: "opensource-tracker-refresh" }],
+        logs: { selectors: [{ cluster: "pune", namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }], patterns: defaultPatterns },
+        refreshWorkflow: "Incremental Cache Refresh",
+      },
       schedule: defaultSchedule,
       thresholds: defaultThresholds,
     });
@@ -145,7 +208,14 @@ describe("loadConfig", () => {
   it("loads JSON", async () => {
     const path = await fixture("night-shift.json", JSON.stringify(valid));
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({
+      ...valid,
+      issuesRepo,
+      tracker: defaultTracker,
+      diagnostics: defaultDiagnostics,
+      schedule: defaultSchedule,
+      thresholds: defaultThresholds,
+    });
   });
 
   it("loads .yml the same as .yaml", async () => {
@@ -159,7 +229,14 @@ describe("loadConfig", () => {
       ].join("\n"),
     );
 
-    await expect(loadConfig(path)).resolves.toEqual({ ...valid, issuesRepo, tracker: defaultTracker, schedule: defaultSchedule, thresholds: defaultThresholds });
+    await expect(loadConfig(path)).resolves.toEqual({
+      ...valid,
+      issuesRepo,
+      tracker: defaultTracker,
+      diagnostics: defaultDiagnostics,
+      schedule: defaultSchedule,
+      thresholds: defaultThresholds,
+    });
   });
 
   it("rejects an unknown file extension without reading the file", async () => {

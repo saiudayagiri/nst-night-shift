@@ -49,6 +49,8 @@ const thresholdsSchema = z.strictObject({
   trackerStaleHours: z.number().positive().default(2),
   /** A tracker period's count may fall by this many percent from one tick to the next. */
   trackerCountDropPercent: z.number().positive().max(100).default(5),
+  /** Minutes since a watched CronJob last succeeded before its refresh cycle counts as stopped. */
+  cronStaleMinutes: z.number().positive().default(60),
 });
 
 /** The tracker whose leaderboard cache is watched. Night Shift only ever reads it. */
@@ -64,6 +66,64 @@ const trackerSchema = z.strictObject({
     .min(1, "list at least one period")
     .refine((periods) => !hasDuplicates(periods), { error: "periods must be unique" })
     .default(["all", "week", "month"]),
+});
+
+const K8S_NAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+const clusterName = z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes");
+const namespaceName = z.string().regex(K8S_NAME, "expected a Kubernetes namespace name");
+
+/** A CronJob that keeps the tracker's caches fresh. Only its status is read. */
+const cronJobSchema = z.strictObject({
+  /**
+   * The cluster it runs in, by its name in `clusters`. With a cluster, a CronJob that is not there
+   * is a finding. Without one it is looked for in every cluster and checked where it exists.
+   */
+  cluster: clusterName.optional(),
+  namespace: namespaceName,
+  name: z.string().regex(K8S_NAME, "expected a Kubernetes object name"),
+});
+
+/** The pods whose logs are counted for signals. */
+const logSelectorSchema = z.strictObject({
+  /** The cluster to read, by its name in `clusters`. Without one, every cluster is asked. */
+  cluster: clusterName.optional(),
+  namespace: namespaceName,
+  /** A Kubernetes label selector, such as `app=opensource-tracker`. */
+  labelSelector: z.string().regex(/^[\w.-]+(?:\/[\w.-]+)?(?:=[\w.-]*)?(?:,[\w.-]+(?:\/[\w.-]+)?(?:=[\w.-]*)?)*$/, "expected a label selector such as app=tracker"),
+});
+
+/** The log messages behind each signal, from the tracker's real incidents (docs/TIRION_TASKS.md, 10a). */
+const DEFAULT_LOG_PATTERNS = {
+  "github-rate-limited": ["GitHub API rate limit exceeded", "Secondary rate limit", "GraphQL rate limit exhausted"],
+  "store-write-failing": ["other side closed", "SummaryCacheWriteError", "StoreUnavailableError"],
+};
+
+const logSignalsSchema = z.strictObject({
+  selectors: z.array(logSelectorSchema).default([{ namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }]),
+  /**
+   * Signal name to the pieces of text that count as it. A log line counts once for a signal when
+   * it holds one of the pieces, whatever the case. The name becomes the Finding's kind. Only the
+   * count and the times of the first and the last line are kept: the lines themselves are not.
+   * Giving this key replaces the defaults.
+   */
+  patterns: z
+    .record(
+      z.string().regex(/^[a-z][a-z0-9-]*$/, "use lowercase letters, digits and dashes"),
+      z.array(z.string().refine((text) => text.trim().length >= 3, { error: "a pattern needs at least 3 characters" })).min(1, "list at least one pattern"),
+    )
+    .default(DEFAULT_LOG_PATTERNS),
+});
+
+/** What is looked at to say why the tracker's caches are not refreshed. All of it is read-only. */
+const diagnosticsSchema = z.strictObject({
+  /** The CronJobs whose last success is watched (`refresh-cycle-stopped`). */
+  cronJobs: z.array(cronJobSchema).default([{ namespace: "opensource-tracker", name: "opensource-tracker-refresh" }]),
+  logs: logSignalsSchema.prefault({}),
+  /**
+   * The name of the GitHub Actions workflow on `repo` that triggers the refresh from outside
+   * (`refresh-trigger-failing`, `refresh-schedule-gap`). `null` turns the two checks off.
+   */
+  refreshWorkflow: z.string().trim().min(1, "the workflow name must not be empty").max(200).nullable().default("Incremental Cache Refresh"),
 });
 
 const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -92,7 +152,7 @@ const scheduleSchema = z.strictObject({
   quietHours: z.strictObject({ start: clockTime.default("22:00"), end: clockTime.default("07:00") }).prefault({}),
 });
 
-const configSchema = z.strictObject({
+const configShape = z.strictObject({
   clusters: z
     .array(clusterSchema)
     .min(1, "list at least one cluster")
@@ -111,13 +171,29 @@ const configSchema = z.strictObject({
    */
   issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
   tracker: trackerSchema.prefault({}),
+  diagnostics: diagnosticsSchema.prefault({}),
   schedule: scheduleSchema.prefault({}),
   thresholds: thresholdsSchema.prefault({}),
+});
+
+/** A diagnostic that names a cluster must name one that is read, or it would never be looked at. */
+const configSchema = configShape.superRefine((config, context) => {
+  const known = new Set(config.clusters.map((cluster) => cluster.name));
+  const named = [
+    ...config.diagnostics.cronJobs.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "cronJobs", index, "cluster"] })),
+    ...config.diagnostics.logs.selectors.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "logs", "selectors", index, "cluster"] })),
+  ];
+  for (const { cluster, path } of named) {
+    if (cluster !== undefined && !known.has(cluster)) {
+      context.addIssue({ code: "custom", path, message: `${cluster} is not in clusters` });
+    }
+  }
 });
 
 export type Config = z.infer<typeof configSchema>;
 export type ClusterConfig = Config["clusters"][number];
 export type Thresholds = Config["thresholds"];
+export type Diagnostics = Config["diagnostics"];
 export type TrackerConfig = Config["tracker"];
 export type Schedule = Config["schedule"];
 

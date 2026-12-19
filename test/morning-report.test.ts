@@ -8,7 +8,7 @@ import { MORNING_REPORT_MARKER, reportMarker } from "../src/agents/reporter.ts";
 import { buildCrew, MODEL_ID } from "../src/crew.ts";
 import { main } from "../src/main.ts";
 import { newTick } from "../src/ticks.ts";
-import { fakeWorld, ISSUES_REPO, SITE_URLS, T0, TRACKER_REPO, type FakeWorld } from "./helpers/fake-world.ts";
+import { fakeWorld, ISSUES_REPO, SITE_URLS, T0, WORLD_CONFIG, type FakeWorld } from "./helpers/fake-world.ts";
 import { readRunLog, type LogEntry } from "./workflow/helpers.ts";
 
 /**
@@ -105,10 +105,7 @@ beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "night-shift-night-"));
   dataDir = join(dir, "data");
   const configFile = join(dir, "night-shift.json");
-  writeFileSync(
-    configFile,
-    JSON.stringify({ clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }], urls: SITE_URLS, repo: TRACKER_REPO, issuesRepo: ISSUES_REPO }),
-  );
+  writeFileSync(configFile, JSON.stringify(WORLD_CONFIG));
   world = fakeWorld();
   printed = [];
   asked = [];

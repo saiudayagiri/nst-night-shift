@@ -1,0 +1,9 @@
+2026-12-18T03:02:10.1000000Z ##[group]Run curl --fail-with-body -sS --retry 1 -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-18T03:02:10.1010000Z shell: /usr/bin/bash -e {0}
+2026-12-18T03:02:10.1020000Z ##[endgroup]
+2026-12-18T03:02:11.6400000Z curl: (22) The requested URL returned error: 530
+2026-12-18T03:02:11.6410000Z error code: 1033
+2026-12-18T03:02:11.6420000Z Warning: Problem : HTTP error. Will retry in 1 seconds. 1 retries left.
+2026-12-18T03:02:13.9000000Z curl: (22) The requested URL returned error: 530
+2026-12-18T03:02:13.9010000Z error code: 1033
+2026-12-18T03:02:13.9040000Z ##[error]Process completed with exit code 22.

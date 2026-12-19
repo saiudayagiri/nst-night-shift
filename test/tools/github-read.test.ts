@@ -7,6 +7,7 @@ import {
   GITHUB_READ_ROUTES,
   githubReader,
   githubReaderFromEnv,
+  jobLogEvidence,
   type GitHubReaderOptions,
   type RepoReader,
 } from "../../src/tools/github-read.ts";
@@ -19,9 +20,14 @@ import {
   type GitHubRouteSpec,
 } from "../../src/tools/github-transport.ts";
 import { GITHUB_ROUTES } from "../../src/tools/github.ts";
-import { ALERTS, fakeRepoApi, PULLS, REVIEWS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
+import { ALERTS, fakeRepoApi, JOB_LOG, PULLS, REVIEWS, RUN_JOBS, RUNS, type FakeRepoApi } from "../helpers/fake-github-repo.ts";
 
 const source = readFileSync(new URL("../../src/tools/github-read.ts", import.meta.url), "utf8");
+
+/** A job's log as GitHub serves it: plain text, one time stamp per line. */
+function jobLog(name: string): string {
+  return readFileSync(new URL(`../fixtures/repo/job-log-${name}.txt`, import.meta.url), "utf8");
+}
 
 const REPO = "nst-sdc/Open-Source-Tracker-NST";
 const TOKEN = "ghp_test_token_never_real";
@@ -67,7 +73,7 @@ afterEach(() => {
   expect(api.requests.filter((request) => request.method !== "GET")).toEqual([]);
 });
 
-describe("githubReader: the four reads", () => {
+describe("githubReader: the reads", () => {
   it("lists the open pull requests, oldest first, with the author's login and nothing else about a person", async () => {
     api.pull({ number: 7, title: "Add dark mode", created_at: "2026-12-18T09:00:00Z", requested_reviewers: ["a-maintainer"] });
     api.pull({ number: 5, title: "Fix the sort", user: { login: "student-login" }, draft: true, created_at: "2026-12-10T09:00:00Z" });
@@ -167,6 +173,56 @@ describe("githubReader: the four reads", () => {
     expect(api.requests).toEqual([]);
   });
 
+  it("lists the jobs of a run by id, name and conclusion", async () => {
+    api.run({
+      id: 9001,
+      conclusion: "failure",
+      jobs: [
+        { id: 71, name: "refresh", conclusion: "failure" },
+        { id: 72, name: null, conclusion: null },
+      ],
+    });
+
+    await expect(reader().listRunJobs(9001)).resolves.toEqual([
+      { id: 71, name: "refresh", conclusion: "failure" },
+      { id: 72, name: "job 72", conclusion: undefined },
+    ]);
+    expect(api.requests[0]).toMatchObject({ route: RUN_JOBS, path: `/repos/${REPO}/actions/runs/9001/jobs`, query: { filter: "latest", per_page: "100" } });
+  });
+
+  it("reads a job's log and returns the HTTP errors in it, and nothing of its text", async () => {
+    api.run({ id: 9001, jobs: [{ id: 71, name: "refresh", conclusion: "failure", log: jobLog("530") }] });
+
+    const answer = await reader().readJobLog(71);
+
+    expect(answer).toEqual({ readable: true, evidence: { httpCodes: [530], cloudflare1033: false } });
+    expect(jobLog("530")).toContain("os.nstsdc.org");
+    expect(JSON.stringify(answer)).not.toMatch(/nstsdc|curl|https?:|refresh|secret/i);
+    expect(api.requests[0]).toMatchObject({ route: JOB_LOG, path: `/repos/${REPO}/actions/jobs/71/logs`, query: {} });
+  });
+
+  it.each([
+    [403, "a token that may not read logs"],
+    [404, "a job it cannot see"],
+  ])("does not fail on HTTP %d for the log: %s", async (status) => {
+    api.run({ id: 9001, jobs: [{ id: 71, name: "refresh", conclusion: "failure", log: jobLog("530") }] });
+    api.logStatus = status;
+
+    await expect(reader().readJobLog(71)).resolves.toEqual({ readable: false, reason: `HTTP ${String(status)}` });
+  });
+
+  it("does not fail on a log that GitHub no longer keeps (HTTP 410)", async () => {
+    api.run({ id: 9001, jobs: [{ id: 71, name: "refresh", conclusion: "failure" }] });
+
+    await expect(reader().readJobLog(71)).resolves.toEqual({ readable: false, reason: "HTTP 410" });
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])("asks for no jobs of run %d and no log of job %d", async (id) => {
+    expect((await failure(reader().listRunJobs(id))).reason).toBe("invalid run id");
+    expect((await failure(reader().readJobLog(id))).reason).toBe("invalid job id");
+    expect(api.requests).toEqual([]);
+  });
+
   it("lists the open Dependabot alerts by number and severity", async () => {
     api.alerts.push({ number: 3, severity: "HIGH" }, { number: 4, severity: "low" });
 
@@ -246,6 +302,7 @@ describe("githubReader: failures and the rate limit", () => {
     ["reviews", (github) => github.listReviews(1), [{ user: null }]],
     ["runs", (github) => github.listRuns("main"), []],
     ["alerts", (github) => github.listDependabotAlerts(), [{ number: "three" }]],
+    ["jobs", (github) => github.listRunJobs(1), { jobs: [{ id: "seventy-one" }] }],
   ])("fails on %s that are not what GitHub documents", async (_name, call, body) => {
     api.before = () => ({ status: 200, body });
 
@@ -256,6 +313,23 @@ describe("githubReader: failures and the rate limit", () => {
     api.alertsStatus = 500;
 
     expect((await failure(reader().listDependabotAlerts())).reason).toBe("HTTP 500");
+  });
+
+  it("fails on an error from the log route that is not about access or age", async () => {
+    api.logStatus = 502;
+
+    expect((await failure(reader().readJobLog(71))).reason).toBe("HTTP 502");
+  });
+
+  it("fails on a log it cannot read as text", async () => {
+    api.run({ id: 9001, jobs: [{ id: 71, name: "refresh", conclusion: "failure", log: "text" }] });
+    // A fetch whose answers have no `text`: only `json` is required of one.
+    const jsonOnly: GitHubFetch = async (url, init) => {
+      const answer = await api.fetch(url, init);
+      return { status: answer.status, headers: answer.headers, json: () => answer.json() };
+    };
+
+    expect((await failure(reader({ fetch: jsonOnly }).readJobLog(71))).reason).toBe("unexpected answer");
   });
 
   it("stops calling while the quota is at the floor, like the issue client", async () => {
@@ -295,6 +369,44 @@ describe("githubReader: failures and the rate limit", () => {
 
     expect(sleeps).toEqual([7000]);
     expect(api.requests.map((request) => request.route)).toEqual([PULLS, PULLS, RUNS]);
+  });
+});
+
+describe("jobLogEvidence", () => {
+  it.each<[string, number[], boolean]>([
+    // `curl: (22) The requested URL returned error: 530`: how the workflow failed on 17 and 18 Dec.
+    ["530", [530], false],
+    // The same failure with the answer's body printed: Cloudflare's own code is in it.
+    ["1033", [530, 530], true],
+    ["403", [403], false],
+    ["502", [502, 502, 502], false],
+    // curl gave up before any HTTP answer.
+    ["timeout", [], false],
+  ])("takes the HTTP errors out of the log of a refresh that failed with %s", (name, httpCodes, cloudflare1033) => {
+    expect(jobLogEvidence(jobLog(name))).toEqual({ httpCodes, cloudflare1033 });
+  });
+
+  it("reads a status line and a printed status, and keeps the order of the log", () => {
+    const log = ["< HTTP/2 502", "http_code=503", "curl: (22) The requested URL returned error: 500", "HTTP status code: 401", "HTTP/1.1 200 OK", "status 304"].join("\n");
+
+    expect(jobLogEvidence(log)).toEqual({ httpCodes: [502, 503, 500, 401], cloudflare1033: false });
+  });
+
+  it("takes no number for a status that is not one", () => {
+    const log = ["Downloaded 530 packages in 1033 ms", "exit code 22", "port 8443", "2026-12-17T21:14:03.5300000Z done", "error 10330"].join("\n");
+
+    expect(jobLogEvidence(log)).toEqual({ httpCodes: [], cloudflare1033: false });
+  });
+
+  it.each(["error code: 1033", "Error 1033", "error: 1033", "Cloudflare Tunnel error | Error code 1033"])("knows Cloudflare's 1033 as %j", (line) => {
+    expect(jobLogEvidence(line).cloudflare1033).toBe(true);
+  });
+
+  it("looks at the end of a very long log only", () => {
+    const early = "curl: (22) The requested URL returned error: 403\n";
+    const late = "curl: (22) The requested URL returned error: 530\n";
+
+    expect(jobLogEvidence(early + "x".repeat(300_000) + late)).toEqual({ httpCodes: [530], cloudflare1033: false });
   });
 });
 
@@ -383,7 +495,10 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
     /\w*(?:post|patch|delete|merge|push|fork|transfer|dispatch|upload|rerun|cancel|approve|dismiss)\w*|\bput\b/gi;
   /** Any path under a pull request, a run or an alert that acts on it, and any path outside the three resources. */
   const forbiddenPath =
-    /\/(merge|update-branch|requested_reviewers|comments|dismissals|events|rerun|rerun-failed-jobs|cancel|force-cancel|approve|dispatches|logs|artifacts|secrets|variables|issues|labels|contents|git|branches|releases|hooks|keys|collaborators)\b/gi;
+    /\/(merge|update-branch|requested_reviewers|comments|dismissals|events|rerun|rerun-failed-jobs|cancel|force-cancel|approve|dispatches|artifacts|secrets|variables|issues|labels|contents|git|branches|releases|hooks|keys|collaborators)\b/gi;
+  /** Every path that ends in a log. One is allowed: the log of one job. A run's logs are a different path, and can be removed there. */
+  const logPath = /\/[\w{}/-]*\/logs\b/gi;
+  const JOB_LOG_PATH = "/repos/{owner}/{repo}/actions/jobs/{number}/logs";
   /** Every place a request leaves the process. */
   const fetchCall = /\b(?:doFetch|fetch)\(/g;
   /** Every route a call names. */
@@ -391,11 +506,13 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
   const pathLiteral = /["'`](\/\w[^"'`\s]*)["'`]/g;
   const methodLiteral = /method:\s*["'`](\w+)["'`]/g;
 
-  it("has exactly four routes, and every one of them is a GET that writes nothing", () => {
+  it("has exactly six routes, and every one of them is a GET that writes nothing", () => {
     expect(GITHUB_READ_ROUTES).toEqual({
       listPulls: { method: "GET", path: "/repos/{owner}/{repo}/pulls", write: false },
       listReviews: { method: "GET", path: "/repos/{owner}/{repo}/pulls/{number}/reviews", write: false },
       listRuns: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs", write: false },
+      listRunJobs: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs/{number}/jobs", write: false },
+      readJobLog: { method: "GET", path: JOB_LOG_PATH, write: false },
       listAlerts: { method: "GET", path: "/repos/{owner}/{repo}/dependabot/alerts", write: false },
     });
     const routes: readonly GitHubRouteSpec[] = Object.values(GITHUB_READ_ROUTES);
@@ -403,12 +520,15 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
   });
 
   it("spells out no method but GET", () => {
-    expect([...source.matchAll(methodLiteral)].map((match) => match[1])).toEqual(["GET", "GET", "GET", "GET"]);
+    expect([...source.matchAll(methodLiteral)].map((match) => match[1])).toEqual(["GET", "GET", "GET", "GET", "GET", "GET"]);
     expect(source.match(forbiddenWord) ?? []).toEqual([]);
   });
 
   it("names no path that acts on a pull request, a run or an alert, and none outside the route table", () => {
     expect(source.match(forbiddenPath) ?? []).toEqual([]);
+    // The one log path is the job's, it is in the source once, and its route is a GET.
+    expect(source.match(logPath)).toEqual([JOB_LOG_PATH]);
+    expect(GITHUB_READ_ROUTES.readJobLog).toEqual({ method: "GET", path: JOB_LOG_PATH, write: false });
 
     const paths = [...source.matchAll(pathLiteral)].map((match) => match[1]);
     expect(paths.toSorted()).toEqual(Object.values(GITHUB_READ_ROUTES).map((route) => route.path).toSorted());
@@ -465,16 +585,18 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
 
   it("makes only GET requests, to the one repository, whatever is called", async () => {
     api.pull({ number: 7, reviews: [{ state: "APPROVED", user: { login: "a-maintainer" } }] });
-    api.run({ id: 1 });
+    api.run({ id: 1, jobs: [{ id: 71, name: "refresh", conclusion: "failure", log: jobLog("530") }] });
     api.alerts.push({ number: 1, severity: "high" });
     const github = reader();
 
     await github.listOpenPulls();
     await github.listReviews(7);
     await github.listRuns("main");
+    await github.listRunJobs(1);
+    await github.readJobLog(71);
     await github.listDependabotAlerts();
 
-    expect(new Set(api.requests.map((request) => request.route))).toEqual(new Set([PULLS, REVIEWS, RUNS, ALERTS]));
+    expect(new Set(api.requests.map((request) => request.route))).toEqual(new Set([PULLS, REVIEWS, RUNS, RUN_JOBS, JOB_LOG, ALERTS]));
     expect(api.requests.every((request) => request.path.startsWith(`/repos/${REPO}/`))).toBe(true);
     expect(api.requests.filter((request) => request.method !== "GET")).toEqual([]);
   });
@@ -507,6 +629,7 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
       "/repos/{owner}/{repo}/actions/runs/{id}/rerun",
       "/repos/{owner}/{repo}/actions/runs/{id}/cancel",
       "/repos/{owner}/{repo}/actions/runs/{id}/approve",
+      "/repos/{owner}/{repo}/actions/runs/{id}/artifacts",
       "/repos/{owner}/{repo}/actions/workflows/ci.yml/dispatches",
       "/repos/{owner}/{repo}/actions/secrets/NAME",
       "/repos/{owner}/{repo}/issues",
@@ -517,5 +640,8 @@ describe("GET-only guard on src/tools/github-read.ts", () => {
     }
     expect('await fetch("https://api.github.com/user")'.match(fetchCall)).not.toBeNull();
     expect('send(route, { param: "1" })'.match(sendCall)).toBeNull();
+    // A second log path, such as the logs of a whole run, would not equal the one that is allowed.
+    expect("/repos/{owner}/{repo}/actions/runs/{number}/logs".match(logPath)).toEqual(["/repos/{owner}/{repo}/actions/runs/{number}/logs"]);
+    expect("/repos/{owner}/{repo}/actions/runs/{number}/attempts/{n}/logs".match(logPath)).not.toBeNull();
   });
 });

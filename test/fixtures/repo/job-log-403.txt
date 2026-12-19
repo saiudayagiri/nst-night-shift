@@ -1,0 +1,6 @@
+2026-12-19T09:30:00.5000000Z ##[group]Run curl --fail-with-body -sS -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-19T09:30:00.5010000Z shell: /usr/bin/bash -e {0}
+2026-12-19T09:30:00.5020000Z ##[endgroup]
+2026-12-19T09:30:01.2200000Z curl: (22) The requested URL returned error: 403
+2026-12-19T09:30:01.2210000Z {"error":"Forbidden","hint":"x-cron-secret does not match for maintainer second-student"}
+2026-12-19T09:30:01.2240000Z ##[error]Process completed with exit code 22.

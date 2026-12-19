@@ -9,9 +9,14 @@ import {
 } from "./github-transport.ts";
 
 /**
- * Reads of the tracker repo, for the Repo Keeper. Four endpoints, every one a GET: the open pull
- * requests, the reviews of one pull request, the workflow runs of a branch and the open Dependabot
- * alerts. It changes nothing on GitHub and has no route that could.
+ * Reads of the tracker repo, for the Repo Keeper. Six endpoints, every one a GET: the open pull
+ * requests, the reviews of one pull request, the workflow runs of a branch, the jobs of one run,
+ * the log of one job and the open Dependabot alerts. It changes nothing on GitHub and has no route
+ * that could.
+ *
+ * A job's log is read for one thing: which HTTP error a failed refresh got. `jobLogEvidence`
+ * takes the status codes out of it and the text goes no further than this module, because a log
+ * can hold URLs and names.
  *
  * This is a second client next to the one that writes issues (`github.ts`), on purpose: the two
  * share the transport and its rate-limit handling (`github-transport.ts`) and nothing else, so the
@@ -25,6 +30,8 @@ export const GITHUB_READ_ROUTES = {
   listPulls: { method: "GET", path: "/repos/{owner}/{repo}/pulls", write: false },
   listReviews: { method: "GET", path: "/repos/{owner}/{repo}/pulls/{number}/reviews", write: false },
   listRuns: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs", write: false },
+  listRunJobs: { method: "GET", path: "/repos/{owner}/{repo}/actions/runs/{number}/jobs", write: false },
+  readJobLog: { method: "GET", path: "/repos/{owner}/{repo}/actions/jobs/{number}/logs", write: false },
   listAlerts: { method: "GET", path: "/repos/{owner}/{repo}/dependabot/alerts", write: false },
 } as const;
 
@@ -33,6 +40,14 @@ export type GitHubReadRoute = keyof typeof GITHUB_READ_ROUTES;
 const USER_AGENT = "nst-night-shift (repo keeper)";
 const PER_PAGE = 100;
 const BRANCH = /^[\w.-]+(?:\/[\w.-]+)*$/;
+/** Only the end of a long log is looked at: the step that failed is the last one that ran. */
+const MAX_LOG_CHARS = 262_144;
+/** `curl: (22) The requested URL returned error: 530`, which is what `curl --fail` prints. */
+const CURL_HTTP_ERROR = /returned error: (\d{3})\b/gi;
+/** A status line or a printed status: `HTTP/2 530`, `HTTP 403`, `http_code=502`, `status code: 500`. */
+const PRINTED_STATUS = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|http_code|status(?: code)?)[ :=]{1,3}(\d{3})\b/gi;
+/** Cloudflare's code for a tunnel that is not running, as its error page and its plain-text answer spell it. */
+const CLOUDFLARE_1033 = /\berror(?: code)?:? 1033\b/i;
 
 // --- what the Repo Keeper sees ---
 
@@ -72,6 +87,26 @@ export interface WorkflowRun {
   readonly headRepo: string | undefined;
 }
 
+export interface WorkflowJob {
+  readonly id: number;
+  readonly name: string;
+  /** `success`, `failure`, `timed_out`, … Undefined while the job is not completed. */
+  readonly conclusion: string | undefined;
+}
+
+/** What a job's log says about HTTP errors. Codes only: no line of the log is in here. */
+export interface JobLogEvidence {
+  /** The HTTP error statuses (400 to 599) the log shows, in the order they appear. */
+  readonly httpCodes: number[];
+  /** The log shows Cloudflare's error 1033: the tunnel to the origin is not running. */
+  readonly cloudflare1033: boolean;
+}
+
+/** The evidence from a job's log, or why the log could not be read: no right to it, or GitHub no longer keeps it. */
+export type JobLogAnswer =
+  | { readonly readable: true; readonly evidence: JobLogEvidence }
+  | { readonly readable: false; readonly reason: string };
+
 export interface DependabotAlert {
   readonly number: number;
   /** `low`, `medium`, `high`, `critical`, or `unknown`. */
@@ -98,6 +133,10 @@ export interface RepoReader {
   listReviews(number: number): Promise<Review[]>;
   /** The latest completed workflow runs on a branch, newest first, up to 100. */
   listRuns(branch: string): Promise<WorkflowRun[]>;
+  /** The jobs of the latest attempt of one workflow run, up to 100. */
+  listRunJobs(runId: number): Promise<WorkflowJob[]>;
+  /** The HTTP errors in one job's log. It does not reject when the log may not be read or is gone, and never returns the log's text. */
+  readJobLog(jobId: number): Promise<JobLogAnswer>;
   /** The open Dependabot alerts, up to 100. It does not reject when the token may not read them. */
   listDependabotAlerts(): Promise<DependabotAnswer>;
   /** The quota as of the last answer. Undefined before the first one. */
@@ -137,9 +176,28 @@ const runSchema = z.object({
 
 const runsSchema = z.object({ workflow_runs: z.array(runSchema) });
 
+const jobsSchema = z.object({
+  jobs: z.array(z.object({ id: z.int().positive(), name: z.string().nullish(), conclusion: z.string().nullish() })),
+});
+
 const severity = z.object({ severity: z.string().nullish() }).nullish();
 
 const alertSchema = z.object({ number: z.int(), security_advisory: severity, security_vulnerability: severity });
+
+// --- a job's log ---
+
+/**
+ * The HTTP error statuses a job's log shows, and whether it shows Cloudflare's error 1033. This is
+ * the only place the log's text is looked at, and nothing of it is returned.
+ */
+export function jobLogEvidence(log: string): JobLogEvidence {
+  const end = log.length > MAX_LOG_CHARS ? log.slice(-MAX_LOG_CHARS) : log;
+  const seen = [...end.matchAll(CURL_HTTP_ERROR), ...end.matchAll(PRINTED_STATUS)]
+    .map((match) => ({ at: match.index, code: Number(match[1]) }))
+    .filter(({ code }) => code >= 400 && code <= 599)
+    .toSorted((a, b) => a.at - b.at);
+  return { httpCodes: seen.map(({ code }) => code), cloudflare1033: CLOUDFLARE_1033.test(end) };
+}
 
 // --- the guard ---
 
@@ -224,6 +282,30 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
         url: run.html_url,
         headRepo: run.head_repository?.full_name ?? undefined,
       }));
+    },
+
+    async listRunJobs(runId) {
+      if (!Number.isSafeInteger(runId) || runId <= 0) {
+        throw new GitHubError("listRunJobs", "invalid run id");
+      }
+      const { data } = await send("listRunJobs", { param: String(runId), query: { filter: "latest", per_page: String(PER_PAGE) } });
+      return parseAnswer("listRunJobs", jobsSchema, data).jobs.map((job) => ({
+        id: job.id,
+        name: job.name ?? `job ${String(job.id)}`,
+        conclusion: job.conclusion ?? undefined,
+      }));
+    },
+
+    async readJobLog(jobId) {
+      if (!Number.isSafeInteger(jobId) || jobId <= 0) {
+        throw new GitHubError("readJobLog", "invalid job id");
+      }
+      // 403 and 404: the token may not read logs. 410: GitHub keeps a log for a limited time, and this one is gone.
+      const { status, data } = await send("readJobLog", { param: String(jobId), text: true, accept: [200, 403, 404, 410] });
+      if (status !== 200) {
+        return { readable: false, reason: `HTTP ${String(status)}` };
+      }
+      return { readable: true, evidence: jobLogEvidence(parseAnswer("readJobLog", z.string(), data)) };
     },
 
     async listDependabotAlerts() {

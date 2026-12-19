@@ -395,3 +395,92 @@ The crash test starts `node src/workflow/spike.ts` directly: Node 22.18 and late
 - **No request was made to the real GitHub or to a real model.** `GET /repos/{owner}/{repo}/issues/{number}/comments` with `since`, `per_page` and `page` is from GitHub's REST docs as remembered. qwen2.5:7b's summary is untried: watch `reporter.summary_rejected` on the first mornings. If it is rejected most days, the usual cause will be a number it computed itself.
 - The fake GitHub ignores `since`: its comments carry no time.
 - The latencies in the snapshot (p95 480 ms for a site that answers in 150 to 240 ms) come from the fake world's one clock for three probes that run at once. They are stable, not realistic.
+
+## Task 10a: tracker diagnostics (19 Dec 2026)
+
+### What was built
+
+- `src/tools/k8s.ts`: `listDeployments`, `listCronJobs`, `listJobs` and `readLogSignals` on `ClusterReader`, over `AppsV1Api`, `BatchV1Api` and two more `CoreV1Api` calls (`listNamespacedPod`, `readNamespacedPodLog`).
+- `src/checks/cluster.ts`: `checkOomKills`, `checkDeployments`, `checkCronJobs`, `checkLogSignals`, and `scoutCluster` reads what they need.
+- `src/tools/github-read.ts`: two more GET routes, `listRunJobs(runId)` and `readJobLog(jobId)`, and `jobLogEvidence(text)`. `src/tools/github-transport.ts`: a call can ask for the answer as text.
+- `src/checks/repo.ts`: `classifyRefreshFailure`, `runsOfWorkflow`, `refreshFailingFinding`, `scheduleGapFinding`, and `checkRepo` takes `context.refreshWorkflow`.
+- `src/config.ts`: a new `diagnostics` section and the threshold `cronStaleMinutes` (60). `src/crew.ts`: `diagnosticsOf(diagnostics, cluster)` hands each cluster its part.
+- `src/agents/clerk.ts`: words, titles and hand-check commands for the new kinds.
+- Fixtures: `test/fixtures/cluster/{deployments,cronjobs,jobs,pods-cronjob,pods-oom}.json`, `tracker.log`, and `test/fixtures/repo/job-log-*.txt`.
+
+| Kind | Severity | Scope | Subject | Fires when |
+|---|---|---|---|---|
+| `oom-killed` | warning | cluster | workload | a container's `lastState.terminated` (or `state.terminated`) has reason `OOMKilled` or exit code 137, and `finishedAt` is within the last 6 h |
+| `deployment-degraded` | warning, critical when none is available | cluster | `deployment/<ns>/<name>` | `status.availableReplicas` is under `spec.replicas` |
+| `refresh-cycle-stopped` | warning | cluster | `cronjob/<ns>/<name>` | a watched CronJob is suspended, or its `lastSuccessfulTime` is more than `cronStaleMinutes` old |
+| `github-rate-limited`, `store-write-failing`, or any configured name | warning | cluster | `logs/<ns>/<label selector>` | at least one log line of the selector's pods holds one of the signal's patterns |
+| `refresh-trigger-failing` | warning | `repo` | `workflow/<owner>/<repo>/<workflow name>` | the latest completed run of the configured workflow ended in `failure`, `timed_out` or `startup_failure` |
+| `refresh-schedule-gap` | info | `repo` | `workflow/<owner>/<repo>/<workflow name>` | the newest run with event `schedule` and conclusion `success` started more than 2 h ago, or the list holds none |
+
+### The config
+
+```yaml
+diagnostics:
+  cronJobs: [{ cluster: pune, namespace: opensource-tracker, name: opensource-tracker-refresh }]
+  logs:
+    selectors: [{ cluster: pune, namespace: opensource-tracker, labelSelector: app=opensource-tracker }]
+    patterns: { github-rate-limited: [...], store-write-failing: [...] }
+  refreshWorkflow: Incremental Cache Refresh
+```
+
+- Every key has a default: the values above without `cluster`. **`cluster` is optional and changes one thing.** An entry that names a cluster is used for that cluster alone, and a CronJob that is not found there is a `refresh-cycle-stopped` finding (`the CronJob is not in the cluster`). An entry without one is looked for in every cluster and a CronJob that is missing is skipped: Rishihood has no tracker namespace. `config/example.yaml` names `pune`. A name that is not in `clusters` is a config error.
+- `cronJobs: []`, `logs.selectors: []` or `logs.patterns: {}` turn that read off: no request is made. `refreshWorkflow: null` turns the two workflow checks off.
+- **`logs.patterns` given in the config replace the defaults**, they are not merged. A pattern is a piece of text, not a regular expression, and is matched whatever the case. It needs 3 characters or more. The name of a signal becomes the Finding's kind: do not name one after another check's kind.
+- `labelSelector` takes equality selectors only (`app=x`, `a/b=x,c=y`), no `!=` and no set expressions.
+- The 6 h of `oom-killed`, the 30 min and 2000 lines of a log read and the 2 h of `refresh-schedule-gap` are constants (`OOM_WINDOW_MS`, `LOG_WINDOW_SECONDS`, `MAX_LOG_TAIL_LINES`, `REFRESH_GAP_HOURS`), not config.
+
+### Cluster Scout
+
+- **More requests per cluster and tick, and the same again for the Verifier's second look:** one list of Deployments always; one list of CronJobs and one of Jobs only when the cluster has a watched CronJob; per log selector one pod list and one log GET per container.
+- **`oom-killed` looks at every pod**, also a Ready one, a tunnel pod and a pod in phase `Failed`: the kill says the limit is too low, whatever the pod does now. A kill without `finishedAt` is skipped. One Finding per workload, about its newest kill. A crash-looping pod that was OOM-killed gets `pod-crashloop` and `oom-killed`: task 10b links them.
+- **`deployment-degraded` has no grace time.** A rollout with `maxUnavailable` over 0 shows fewer available replicas for a moment, and the Verifier's second look comes seconds later. If that files issues on every deploy, skip a Deployment whose `Progressing` condition has reason `ReplicaSetUpdated`. A cloudflared Deployment that is degraded gets `tunnel-down` (from its pods) and `deployment-degraded`.
+- **`refresh-cycle-stopped`:** a CronJob that never succeeded is counted from its `creationTimestamp`. The reason is read from the newest pod of the newest Job that the CronJob owns (by `ownerReferences`, newest by `status.startTime`): `ImagePullBackOff (image …)`, else `<reason>, exit code N` of a container that ended with an error, else `Pending: <why>`, else what a container waits for, else the pod's phase. A suspended CronJob gets no Job reason. When the Jobs or the pods could not be read the detail says so, and a watched CronJob is not called missing when the CronJob list could not be read.
+- A watched CronJob with a schedule slower than `cronStaleMinutes` (a daily one) fires every tick. The rule is made for the 15-minute refresh.
+- **`scoutCluster` counts its reads.** `cluster-unreachable` and the critical `cluster-read-failed` now mean "every read that was made failed", not "five failed". A failed log read is in the list as `logs of <ns>/<selector>: HTTP 403` and makes the scope unchecked, like any other read.
+- **Known and not changed here:** a pod of a CronJob's Job still has the subject `job/<ns>/<job name>`, and the Job's name has the schedule time in it. An `image-pull` finding for the refresh CronJob's pod therefore gets a new fingerprint, and a new issue, with every Job. `refresh-cycle-stopped` is the stable finding for that problem. Filing the pod's finding under `cronjob/<ns>/<name>` needs the Jobs list in `workloadSubject`, which is a change to task 3's fingerprints.
+
+### Log signals
+
+- **No log line leaves `src/tools/k8s.ts`.** `readLogSignals` reads each container's log, counts inside the module (`tallyLog`) and returns `{ pods, containers, unread, lines, signals: [{ name, count, firstAt?, lastAt? }] }`. There is no reader method that returns log text, so a check, a Finding, the run log and a checkpoint cannot hold one. The test reads a fixture log with made-up student logins and asserts none of it is in what comes back.
+- The request is `readNamespacedPodLog({ name, namespace, container, sinceSeconds: 1800, tailLines: 2000, timestamps: true })`: one GET per container, never `follow` or `previous`. `tailLines` over 2000 is cut to 2000. At most 20 containers per selector are read, in name order; the rest count as `unread`.
+- **The 30 minutes are the API server's, not the tick's `now`.** A tick that is resumed minutes later reads a later window. The Verifier's second look reads the same window seconds later, so it confirms a signal and does not filter one.
+- `firstAt` and `lastAt` are the kubelet's time stamps (`timestamps: true`). A line without one is counted and moves no time. A line that holds two patterns of one signal counts once.
+- HTTP 400 (container not started) and 404 (pod gone) on a log are a skip. Any other failure rejects the read. The built-in `view` ClusterRole has `get` on `pods/log`; on a cluster where it does not, every tick gets a `cluster-read-failed` warning for the logs.
+- **A signal fires from one line.** One `other side closed` in 30 minutes is a Finding, and the issue closes three ticks after the last line. If that is too noisy, give the rule a minimum count.
+- Only the current container's log is read. What a container wrote before an OOM kill is in the previous log and is not counted.
+
+### The read-only guards
+
+- **k8s** (`test/tools/k8s.test.ts`): the list of client calls is now spelled out, eleven in source order, and exactly one of them is not a `list…`: `core.readNamespacedPodLog`. A twelfth call, or a second read, fails the test. The write-verb and Secret patterns are unchanged, and they still apply to comments. A new test checks the arguments of the log call (no `follow`, no `previous`) and the two limits.
+- **GitHub reader** (`test/tools/github-read.test.ts`): six routes, six `GET` literals. `logs` left the list of forbidden path words; in its place every path ending in `/logs` must equal `/repos/{owner}/{repo}/actions/jobs/{number}/logs`, once. The logs of a whole run (which can also be removed over that path) stay out.
+- **The issue client gained nothing.** `github.ts` still has its seven routes. The transport's new `text` option only changes how a 200 answer is read.
+
+### Refresh workflow
+
+- **The runs are read once.** `checkRepo` hands the list it read for `ci-failing` (100 latest completed runs on `main`) to the refresh rules. A workflow run is counted when it is completed, in our repo and not for a pull request, and its name equals `refreshWorkflow` without regard to case.
+- **Two more GETs, only when the latest run failed:** the jobs of that run (`filter=latest`), then the log of its first failed job. The Verifier's second look repeats them.
+- **`jobLogEvidence` returns `{ httpCodes, cloudflare1033 }` and nothing else**, from the last 256 KiB of the log. Codes come from `returned error: NNN` (what `curl --fail` prints), from status lines (`HTTP/2 530`) and from printed statuses (`http_code=502`, `status code: 500`); only 400 to 599 are kept. The log's text stays in `github-read.ts`, as a pod's does in `k8s.ts`.
+- **Classification** (`classifyRefreshFailure`): a 530 anywhere, or Cloudflare's 1033, is `tunnel down`. Otherwise the last code decides: 401 or 403 is `CRON_SECRET or auth`, any other 5xx is `app error`, everything else (a 404, a 429, a curl timeout, no code) is `unknown`. The Finding's detail holds those words and `HTTP <code>`.
+- A log the token may not read (403, 404) or that GitHub no longer keeps (410) is a skip: the Finding is filed with cause `unknown`, a note says why, and `complete` stays true. A jobs or log read that fails another way is a note and `complete: false`.
+- A change of cause changes the words of the detail, so the Clerk comments on the issue (tunnel down, then auth).
+- **`refresh-schedule-gap` will be open most of the time**, because GitHub runs the `*/15` schedule every 3 to 6 h. It is `info`, so the morning report does not list it. A run started by hand (`workflow_dispatch`) does not close the gap.
+- No run of the workflow among the listed runs is a note, not a finding: the name may be wrong.
+- `ci-failing` still names the same failed workflow. One failed refresh run is now two issues (`ci-failing` and `refresh-trigger-failing`) until task 10b links them.
+- **Token:** reading a job's log needs `Actions: read` on the tracker repo for a fine-grained token. Without it the cause is `unknown` and the note says HTTP 403.
+
+### The fake world
+
+- `fakeWorld()` and `WORLD_CONFIG` set `diagnostics.refreshWorkflow: null`, and the fake cluster has no Deployment, no CronJob and quiet logs. So the night of the loop, report and crash tests is still five problems. `fakeWorld({ diagnostics })` turns the checks on: `test/crew.test.ts` runs a tick with all six new findings.
+- With the default config the fake night would have two more Findings (`refresh-trigger-failing`, `refresh-schedule-gap`), and so will the real one.
+
+### Not checked
+
+- **No request was made to a real cluster or to the real GitHub.** The batch and apps lists and the pod log are tested through the real `@kubernetes/client-node` against a local HTTP server that plays the API (the log as `text/plain`), and every request there is a GET.
+- `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` and `GET …/actions/jobs/{job_id}/logs` are from GitHub's REST docs as remembered. The log route answers with a redirect to a short-lived URL on another host. The global `fetch` follows it and, per the fetch standard, does not send the `authorization` header to the other host. That was not watched on the wire.
+- The job log fixtures are written from the task's description (`curl: (22) The requested URL returned error: 530`), not captured. The tracker's log lines in `tracker.log` are made up around the messages the task quotes.
+- `gh run list --workflow … --event schedule` in the issue text was checked against `gh` 2.104.0 (`--help`), not run.

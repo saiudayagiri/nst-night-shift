@@ -1,0 +1,6 @@
+2026-12-17T21:14:00.9120000Z ##[group]Run curl --fail -sS --max-time 120 -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-17T21:14:00.9130000Z curl --fail -sS --max-time 120 -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-17T21:14:00.9140000Z shell: /usr/bin/bash -e {0}
+2026-12-17T21:14:00.9150000Z ##[endgroup]
+2026-12-17T21:14:03.4170000Z curl: (22) The requested URL returned error: 530
+2026-12-17T21:14:03.4200000Z ##[error]Process completed with exit code 22.

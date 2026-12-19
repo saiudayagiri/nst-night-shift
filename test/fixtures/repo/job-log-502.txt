@@ -1,0 +1,9 @@
+2026-12-19T12:45:00.1000000Z ##[group]Run curl --fail -sS --retry 2 -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-19T12:45:00.1010000Z shell: /usr/bin/bash -e {0}
+2026-12-19T12:45:00.1020000Z ##[endgroup]
+2026-12-19T12:45:02.3000000Z curl: (22) The requested URL returned error: 502
+2026-12-19T12:45:02.3010000Z Warning: Problem : HTTP error. Will retry in 1 seconds. 2 retries left.
+2026-12-19T12:45:04.8000000Z curl: (22) The requested URL returned error: 502
+2026-12-19T12:45:04.8010000Z Warning: Problem : HTTP error. Will retry in 2 seconds. 1 retries left.
+2026-12-19T12:45:08.1000000Z curl: (22) The requested URL returned error: 502
+2026-12-19T12:45:08.1040000Z ##[error]Process completed with exit code 22.

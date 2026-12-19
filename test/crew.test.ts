@@ -5,7 +5,8 @@ import type { ModelRequest } from "@future-agi/omega-core";
 import { functionModel } from "@future-agi/omega-core/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { reportNow, type ReportRequest } from "../src/agents/reporter.ts";
-import { buildCrew, crewAgents, crewFromEnv, MODEL_ID, modelFromEnv, modelTimeoutMs, STEPS, type Crew, type TickResult } from "../src/crew.ts";
+import { parseConfig } from "../src/config.ts";
+import { buildCrew, crewAgents, crewFromEnv, diagnosticsOf, MODEL_ID, modelFromEnv, modelTimeoutMs, STEPS, type Crew, type TickResult } from "../src/crew.ts";
 import type { Finding } from "../src/findings.ts";
 import { newTick, type TickRef } from "../src/ticks.ts";
 import { checkpointFile, loadCheckpoint } from "../src/workflow/runner.ts";
@@ -789,5 +790,144 @@ describe("the Reporter, run by the crew", () => {
     expect(result.text).toContain("- **critical** `Node not Ready: node/pune-w-2 (pune)`, since 18 Dec, 17:30 IST");
     expect(result.text).toContain("- Dry run: nothing was written to GitHub");
     expect(world.github.requests).toEqual([]);
+  });
+});
+
+describe("the tracker diagnostics, run by the crew", () => {
+  const REFRESH = { namespace: "opensource-tracker", name: "opensource-tracker-refresh" };
+  const WORKFLOW = `workflow/${TRACKER_REPO}/Incremental Cache Refresh`;
+  const SIX_MORE = [
+    "deployment-degraded deployment/opensource-tracker/opensource-tracker",
+    "github-rate-limited logs/opensource-tracker/app=opensource-tracker",
+    "oom-killed pod/opensource-tracker/tracker-0",
+    "refresh-cycle-stopped cronjob/opensource-tracker/opensource-tracker-refresh",
+    `refresh-schedule-gap ${WORKFLOW}`,
+    `refresh-trigger-failing ${WORKFLOW}`,
+  ];
+
+  /** The night of 17 Dec, all at once: the pod was killed for memory, the CronJob is suspended, GitHub limits the tracker, and the tunnel is down for the workflow. */
+  function troubledWorld(): FakeWorld {
+    const troubled = fakeWorld({ diagnostics: { cronJobs: [{ cluster: "pune", ...REFRESH }] } });
+    troubled.cluster.deployments = [{ metadata: { name: "opensource-tracker", namespace: "opensource-tracker" }, spec: { replicas: 1 }, status: { replicas: 1 } }];
+    troubled.cluster.cronJobs = [{ metadata: { ...REFRESH, creationTimestamp: new Date(T0 - 30 * 86_400_000).toISOString() }, spec: { suspend: true }, status: {} }];
+    troubled.cluster.pods = [
+      {
+        metadata: { name: "tracker-0", namespace: "opensource-tracker", creationTimestamp: new Date(T0 - 2 * 86_400_000).toISOString() },
+        status: {
+          phase: "Running",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [
+            {
+              name: "tracker",
+              ready: true,
+              restartCount: 1,
+              state: {},
+              lastState: { terminated: { reason: "OOMKilled", exitCode: 137, finishedAt: new Date(T0 - 3_600_000).toISOString() } },
+            },
+          ],
+        },
+      },
+    ];
+    troubled.cluster.logSignals = {
+      pods: 1,
+      containers: 1,
+      unread: 0,
+      lines: 2000,
+      signals: [
+        { name: "github-rate-limited", count: 9, firstAt: new Date(T0 - 1_500_000).toISOString(), lastAt: new Date(T0 - 60_000).toISOString() },
+        { name: "store-write-failing", count: 0 },
+      ],
+    };
+    troubled.repo.jobs.set(9001, [{ id: 71, name: "refresh", conclusion: "failure" }]);
+    troubled.repo.jobLogs.set(71, { readable: true, evidence: { httpCodes: [530], cloudflare1033: false } });
+    return troubled;
+  }
+
+  it("files one issue for each of them, next to the five the night already had", async () => {
+    world = troubledWorld();
+
+    const outcome = succeeded(await crew().runTick(tick(0)));
+
+    expect(problems(outcome.findings)).toEqual([...FIVE_PROBLEMS, ...SIX_MORE].sort());
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.uncheckedScopes).toEqual([]);
+    expect(outcome.clerk.created).toHaveLength(11);
+    expect(issueFor("Refresh trigger failing").body).toContain("Cause: tunnel down (Cloudflare could not reach the tracker), HTTP 530");
+    expect(issueFor("Refresh schedule gap").labels).toEqual(["night-shift", "severity:info"]);
+    expect(issueFor("Refresh cycle stopped").body).toContain("the CronJob is suspended (spec.suspend is true); it has never succeeded");
+    expect(issueFor("GitHub rate limit in the logs").body).toContain("9 log lines in the last 30 min matched github-rate-limited");
+    expect(world.github.unexpected).toEqual([]);
+  });
+
+  it("asks for the log signals of the configured pods once per look, with the configured patterns", async () => {
+    world = troubledWorld();
+
+    await crew().runTick(tick(0));
+
+    const request = {
+      namespace: "opensource-tracker",
+      labelSelector: "app=opensource-tracker",
+      patterns: [
+        { name: "github-rate-limited", contains: ["GitHub API rate limit exceeded", "Secondary rate limit", "GraphQL rate limit exhausted"] },
+        { name: "store-write-failing", contains: ["other side closed", "SummaryCacheWriteError", "StoreUnavailableError"] },
+      ],
+    };
+    // The check's look, and the Verifier's second look at the cluster.
+    expect(world.cluster.logReads).toEqual([request, request]);
+  });
+
+  it("drops a log signal that the Verifier's second look no longer counts", async () => {
+    world = troubledWorld();
+    // The second request is the Verifier's: by then the lines have left the 30-minute window.
+    world.cluster.beforeLogs = (read) => {
+      if (read === 2) {
+        world.cluster.logSignals = { ...world.cluster.logSignals, signals: [] };
+      }
+    };
+
+    const outcome = succeeded(await crew().runTick(tick(0)));
+
+    expect(outcome.dropped.map((drop) => `${drop.kind} ${drop.reason}`)).toEqual(["github-rate-limited not-reproduced"]);
+    expect(problems(outcome.findings)).not.toContain("github-rate-limited logs/opensource-tracker/app=opensource-tracker");
+  });
+
+  it("gives each cluster the entries that name it and the ones that name none", () => {
+    const config = parseConfig({
+      clusters: [
+        { name: "pune", kubeconfig: "/secrets/pune.kubeconfig" },
+        { name: "rishihood", kubeconfig: "/secrets/rishihood.kubeconfig" },
+      ],
+      urls: ["https://os.nstsdc.org"],
+      repo: TRACKER_REPO,
+      diagnostics: {
+        cronJobs: [{ cluster: "pune", ...REFRESH }, { namespace: "ops", name: "backup" }],
+        logs: {
+          selectors: [
+            { cluster: "pune", namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" },
+            { namespace: "ops", labelSelector: "app=backup" },
+          ],
+          patterns: { "db-down": ["ECONNREFUSED"] },
+        },
+      },
+    });
+    const patterns = [{ name: "db-down", contains: ["ECONNREFUSED"] }];
+
+    expect(diagnosticsOf(config.diagnostics, "pune")).toEqual({
+      cronJobs: [
+        { ...REFRESH, required: true },
+        { namespace: "ops", name: "backup", required: false },
+      ],
+      logSignals: {
+        selectors: [
+          { namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" },
+          { namespace: "ops", labelSelector: "app=backup" },
+        ],
+        patterns,
+      },
+    });
+    expect(diagnosticsOf(config.diagnostics, "rishihood")).toEqual({
+      cronJobs: [{ namespace: "ops", name: "backup", required: false }],
+      logSignals: { selectors: [{ namespace: "ops", labelSelector: "app=backup" }], patterns },
+    });
   });
 });

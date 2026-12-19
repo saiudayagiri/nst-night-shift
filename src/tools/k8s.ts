@@ -1,15 +1,19 @@
 /**
  * Read-only access to one Kubernetes cluster, for the Cluster Scout.
  *
- * Hard limit 1 of docs/PLAN.md: this module only lists. `KubeReadApis` names every client
- * method it may call, and test/tools/k8s.test.ts fails when this source mentions a write verb,
- * a pod shell or a Secret read.
+ * Hard limit 1 of docs/PLAN.md: this module only lists, with one exception: it reads the logs of
+ * the pods a selector names (`readNamespacedPodLog`, a GET the `view` role allows) to count lines.
+ * `KubeReadApis` names every client method it may call, and test/tools/k8s.test.ts fails when
+ * this source mentions a write verb, a pod shell or a Secret read, or calls anything else.
  *
  * What a reader returns is a projection: only the fields the checks use. Env values, annotations
  * and the rest of each object stay behind, so they cannot reach a finding, a log or a checkpoint.
+ * A pod's log lines never leave this module at all: `readLogSignals` returns counts and times.
  */
 
 import {
+  AppsV1Api,
+  BatchV1Api,
   CoreV1Api,
   CustomObjectsApi,
   KubeConfig,
@@ -17,7 +21,10 @@ import {
   type CoreV1Event,
   type V1ContainerStateTerminated,
   type V1ContainerStatus,
+  type V1CronJob,
+  type V1Deployment,
   type V1Ingress,
+  type V1Job,
   type V1Node,
   type V1ObjectMeta,
   type V1PersistentVolumeClaim,
@@ -95,6 +102,83 @@ export interface RawPVC {
   usage?: { usedBytes: number; capacityBytes: number };
 }
 
+export interface RawDeployment {
+  metadata?: RawObjectMeta;
+  /** The replicas asked for. */
+  spec?: { replicas?: number };
+  status?: {
+    replicas?: number;
+    readyReplicas?: number;
+    availableReplicas?: number;
+    updatedReplicas?: number;
+    conditions?: RawCondition[];
+  };
+}
+
+export interface RawCronJob {
+  metadata?: RawObjectMeta;
+  spec?: { schedule?: string; suspend?: boolean };
+  status?: {
+    lastScheduleTime?: string;
+    lastSuccessfulTime?: string;
+    /** How many of its Jobs are running now. */
+    active?: number;
+  };
+}
+
+/** A Job. Its `metadata.ownerReferences` name the CronJob that made it. */
+export interface RawJob {
+  metadata?: RawObjectMeta;
+  status?: {
+    startTime?: string;
+    completionTime?: string;
+    active?: number;
+    succeeded?: number;
+    failed?: number;
+    conditions?: RawCondition[];
+  };
+}
+
+/** A signal to count in pod logs: a line counts when it holds one of the pieces of text, whatever the case. */
+export interface LogPattern {
+  readonly name: string;
+  readonly contains: readonly string[];
+}
+
+export interface LogSignalRequest {
+  readonly namespace: string;
+  /** A Kubernetes label selector, such as `app=opensource-tracker`. */
+  readonly labelSelector: string;
+  readonly patterns: readonly LogPattern[];
+  /** How far back the logs are read. Default: 30 minutes. */
+  readonly sinceSeconds?: number;
+  /** The newest lines read per container. Default 2000, and never more. */
+  readonly tailLines?: number;
+}
+
+/** How often one pattern was seen. No line of the log is in here. */
+export interface LogSignal {
+  readonly name: string;
+  readonly count: number;
+  /** The kubelet's time stamp of the first and of the last line that counted. Absent when none did. */
+  readonly firstAt?: string;
+  readonly lastAt?: string;
+}
+
+/** What `readLogSignals` returns: counts and times, never text. */
+export interface LogSignals {
+  /** Pods the selector matched. */
+  readonly pods: number;
+  /** Container logs that were read. */
+  readonly containers: number;
+  /** Containers with no log to read: not started yet, gone, or over the limit of containers per read. */
+  readonly unread: number;
+  /** Log lines that were looked at. */
+  readonly lines: number;
+  /** One entry per pattern, in the order given, also when its count is 0. */
+  readonly signals: LogSignal[];
+}
+
 /** One TLS certificate served by the cluster's ingress, and when it expires if that is known. */
 export interface IngressTLS {
   namespace: string;
@@ -110,7 +194,7 @@ export interface IngressTLS {
 }
 
 /**
- * The reads the Cluster Scout needs. Every method lists across all namespaces.
+ * The reads the Cluster Scout needs. Every `list…` method lists across all namespaces.
  * A failed read rejects with a `ClusterReadError`; when the API gave no answer at all,
  * with a `ClusterUnreachableError`.
  */
@@ -120,6 +204,14 @@ export interface ClusterReader {
   listEvents(): Promise<RawEvent[]>;
   listPVCs(): Promise<RawPVC[]>;
   listIngressTLS(): Promise<IngressTLS[]>;
+  listDeployments(): Promise<RawDeployment[]>;
+  listCronJobs(): Promise<RawCronJob[]>;
+  listJobs(): Promise<RawJob[]>;
+  /**
+   * Reads the newest log lines of the pods a selector matches and counts the lines that hold a
+   * pattern. The lines are counted inside the reader and dropped: they can name people.
+   */
+  readLogSignals(request: LogSignalRequest): Promise<LogSignals>;
 }
 
 /**
@@ -150,14 +242,22 @@ export class ClusterUnreachableError extends ClusterReadError {
 }
 
 /**
- * Every client method this module calls, by API group. All of them are lists (HTTP GET).
- * The reader holds the client through these types only, so nothing else on it can be called.
+ * Every client method this module calls, by API group. All of them are HTTP GETs: lists, and the
+ * one read of a pod's log. The reader holds the client through these types only, so nothing else
+ * on it can be called.
  */
 export interface KubeReadApis {
   readonly core: Pick<
     CoreV1Api,
-    "listNode" | "listPodForAllNamespaces" | "listEventForAllNamespaces" | "listPersistentVolumeClaimForAllNamespaces"
+    | "listNode"
+    | "listPodForAllNamespaces"
+    | "listEventForAllNamespaces"
+    | "listPersistentVolumeClaimForAllNamespaces"
+    | "listNamespacedPod"
+    | "readNamespacedPodLog"
   >;
+  readonly apps: Pick<AppsV1Api, "listDeploymentForAllNamespaces">;
+  readonly batch: Pick<BatchV1Api, "listCronJobForAllNamespaces" | "listJobForAllNamespaces">;
   readonly networking: Pick<NetworkingV1Api, "listIngressForAllNamespaces">;
   /** For cert-manager Certificates. */
   readonly customObjects: Pick<CustomObjectsApi, "listClusterCustomObject">;
@@ -177,6 +277,15 @@ const GATEWAY_STATUSES = new Set([502, 503, 504]);
 const KEPT_LABELS = ["app", "app.kubernetes.io/name", "k8s-app", "pod-template-hash"];
 
 const CERTIFICATES = { group: "cert-manager.io", version: "v1", plural: "certificates" };
+
+/** The log window: the last 30 minutes, which is one tick. */
+export const LOG_WINDOW_SECONDS = 1800;
+/** The most lines read from one container. A request for more is cut to this. */
+export const MAX_LOG_TAIL_LINES = 2000;
+/** The most container logs one `readLogSignals` call reads. */
+export const MAX_LOG_CONTAINERS = 20;
+/** The API has no log for this container: it has not started (400) or its pod is gone (404). */
+const NO_LOG_STATUSES = new Set([400, 404]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -328,6 +437,102 @@ function pickPVC(pvc: V1PersistentVolumeClaim) {
   };
 }
 
+function pickDeployment(deployment: V1Deployment) {
+  const status = deployment.status;
+  return {
+    metadata: pickMeta(deployment.metadata),
+    spec: { replicas: deployment.spec?.replicas },
+    status: {
+      replicas: status?.replicas,
+      readyReplicas: status?.readyReplicas,
+      availableReplicas: status?.availableReplicas,
+      updatedReplicas: status?.updatedReplicas,
+      conditions: pickConditions(status?.conditions),
+    },
+  };
+}
+
+function pickCronJob(cronJob: V1CronJob) {
+  // The client's type says a CronJob always has a spec. What the API sends is not checked against it.
+  const spec = cronJob.spec as V1CronJob["spec"] | undefined;
+  return {
+    metadata: pickMeta(cronJob.metadata),
+    spec: { schedule: spec?.schedule, suspend: spec?.suspend },
+    status: {
+      lastScheduleTime: cronJob.status?.lastScheduleTime,
+      lastSuccessfulTime: cronJob.status?.lastSuccessfulTime,
+      active: cronJob.status?.active?.length,
+    },
+  };
+}
+
+function pickJob(job: V1Job) {
+  const status = job.status;
+  return {
+    metadata: pickMeta(job.metadata),
+    status: {
+      startTime: status?.startTime,
+      completionTime: status?.completionTime,
+      active: status?.active,
+      succeeded: status?.succeeded,
+      failed: status?.failed,
+      conditions: pickConditions(status?.conditions),
+    },
+  };
+}
+
+// --- log signals ---
+
+interface Tally {
+  count: number;
+  first: number | undefined;
+  last: number | undefined;
+}
+
+/** The kubelet's time stamp in front of a log line, in epoch milliseconds, when the line has one. */
+function lineTime(line: string): number | undefined {
+  const end = line.indexOf(" ");
+  const time = Date.parse(end === -1 ? line : line.slice(0, end));
+  return Number.isNaN(time) ? undefined : time;
+}
+
+/**
+ * Counts the lines of one container's log that hold a pattern, and returns how many lines it saw.
+ * This is the only place a log line is looked at, and nothing of it is kept but the tally.
+ */
+function tallyLog(text: string, patterns: readonly LogPattern[], tallies: ReadonlyMap<string, Tally>): number {
+  let lines = 0;
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") {
+      continue;
+    }
+    lines += 1;
+    const lower = line.toLowerCase();
+    for (const pattern of patterns) {
+      const tally = tallies.get(pattern.name);
+      if (tally === undefined || !pattern.contains.some((piece) => lower.includes(piece.toLowerCase()))) {
+        continue;
+      }
+      const at = lineTime(line);
+      tally.count += 1;
+      if (at !== undefined) {
+        tally.first = tally.first === undefined ? at : Math.min(tally.first, at);
+        tally.last = tally.last === undefined ? at : Math.max(tally.last, at);
+      }
+    }
+  }
+  return lines;
+}
+
+function signalOf(name: string, tally: Tally | undefined): LogSignal {
+  return {
+    name,
+    count: tally?.count ?? 0,
+    ...(tally?.first === undefined ? {} : { firstAt: new Date(tally.first).toISOString() }),
+    ...(tally?.last === undefined ? {} : { lastAt: new Date(tally.last).toISOString() }),
+  };
+}
+
 /** What `pickIngress` keeps of an Ingress. */
 interface RawIngress {
   metadata?: RawObjectMeta;
@@ -476,6 +681,55 @@ export function clusterReaderOver(
       ]);
       return joinTLS(plain(ingresses.items.map(pickIngress)) as RawIngress[], pickCertificates(certs));
     },
+    async listDeployments() {
+      const list = await call("list deployments", (loaded) => loaded.apps.listDeploymentForAllNamespaces());
+      return plain(list.items.map(pickDeployment)) as RawDeployment[];
+    },
+    async listCronJobs() {
+      const list = await call("list cronjobs", (loaded) => loaded.batch.listCronJobForAllNamespaces());
+      return plain(list.items.map(pickCronJob)) as RawCronJob[];
+    },
+    async listJobs() {
+      const list = await call("list jobs", (loaded) => loaded.batch.listJobForAllNamespaces());
+      return plain(list.items.map(pickJob)) as RawJob[];
+    },
+    async readLogSignals(request) {
+      const { namespace, labelSelector, patterns } = request;
+      const sinceSeconds = Math.max(1, Math.floor(request.sinceSeconds ?? LOG_WINDOW_SECONDS));
+      const tailLines = Math.min(MAX_LOG_TAIL_LINES, Math.max(1, Math.floor(request.tailLines ?? MAX_LOG_TAIL_LINES)));
+      const list = await call("list pods for logs", (loaded) => loaded.core.listNamespacedPod({ namespace, labelSelector }));
+      const all = list.items
+        .flatMap((pod) => (pod.spec?.containers ?? []).map((container) => ({ name: pod.metadata?.name ?? "", container: container.name })))
+        .filter((target) => target.name !== "")
+        .sort((a, b) => `${a.name}/${a.container}`.localeCompare(`${b.name}/${b.container}`));
+      const targets = all.slice(0, MAX_LOG_CONTAINERS);
+
+      const tallies = new Map<string, Tally>(patterns.map((pattern) => [pattern.name, { count: 0, first: undefined, last: undefined }]));
+      // Each log is counted as it arrives and then let go: no text is kept past this function.
+      const counted = await Promise.all(
+        targets.map(async ({ name, container }) => {
+          try {
+            const text = await call("read pod log", (loaded) =>
+              loaded.core.readNamespacedPodLog({ name, namespace, container, sinceSeconds, tailLines, timestamps: true }),
+            );
+            return tallyLog(typeof text === "string" ? text : "", patterns, tallies);
+          } catch (error) {
+            if (error instanceof ClusterReadError && error.status !== undefined && NO_LOG_STATUSES.has(error.status)) {
+              return undefined;
+            }
+            throw error;
+          }
+        }),
+      );
+      const read = counted.filter((lines) => lines !== undefined);
+      return {
+        pods: list.items.length,
+        containers: read.length,
+        unread: all.length - read.length,
+        lines: read.reduce((sum, lines) => sum + lines, 0),
+        signals: patterns.map((pattern) => signalOf(pattern.name, tallies.get(pattern.name))),
+      };
+    },
   };
 }
 
@@ -495,6 +749,8 @@ export function clusterReaderFromKubeconfig(kubeconfigPath: string, options: Clu
       kubeconfig.loadFromFile(kubeconfigPath);
       return {
         core: kubeconfig.makeApiClient(CoreV1Api),
+        apps: kubeconfig.makeApiClient(AppsV1Api),
+        batch: kubeconfig.makeApiClient(BatchV1Api),
         networking: kubeconfig.makeApiClient(NetworkingV1Api),
         customObjects: kubeconfig.makeApiClient(CustomObjectsApi),
       };

@@ -1,0 +1,46 @@
+[
+  {
+    "metadata": {
+      "name": "opensource-tracker-refresh-29436690",
+      "namespace": "opensource-tracker",
+      "creationTimestamp": "2026-12-19T19:30:00Z",
+      "ownerReferences": [{ "kind": "CronJob", "name": "opensource-tracker-refresh" }]
+    },
+    "status": { "startTime": "2026-12-19T19:30:00Z", "failed": 1 }
+  },
+  {
+    "metadata": {
+      "name": "opensource-tracker-refresh-29436705",
+      "namespace": "opensource-tracker",
+      "creationTimestamp": "2026-12-19T19:45:00Z",
+      "ownerReferences": [{ "kind": "CronJob", "name": "opensource-tracker-refresh" }]
+    },
+    "status": { "startTime": "2026-12-19T19:45:00Z", "active": 1 }
+  },
+  {
+    "metadata": {
+      "name": "opensource-tracker-refresh-29436720",
+      "namespace": "staging",
+      "creationTimestamp": "2026-12-19T19:59:00Z",
+      "ownerReferences": [{ "kind": "CronJob", "name": "opensource-tracker-refresh" }]
+    },
+    "status": { "startTime": "2026-12-19T19:59:00Z", "active": 1 }
+  },
+  {
+    "metadata": {
+      "name": "never-refresh-29436705",
+      "namespace": "opensource-tracker",
+      "creationTimestamp": "2026-12-19T19:45:00Z",
+      "ownerReferences": [{ "kind": "CronJob", "name": "never-refresh" }]
+    },
+    "status": {
+      "startTime": "2026-12-19T19:45:00Z",
+      "failed": 4,
+      "conditions": [{ "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit" }]
+    }
+  },
+  {
+    "metadata": { "name": "one-off-migration", "namespace": "opensource-tracker", "creationTimestamp": "2026-12-19T19:58:00Z" },
+    "status": { "startTime": "2026-12-19T19:58:00Z", "active": 1 }
+  }
+]

@@ -1,0 +1,5 @@
+2026-12-19T15:00:00.2000000Z ##[group]Run curl --fail -sS --max-time 30 -X POST "https://os.nstsdc.org/api/refresh/incremental" -H "x-cron-secret: ***"
+2026-12-19T15:00:00.2010000Z shell: /usr/bin/bash -e {0}
+2026-12-19T15:00:00.2020000Z ##[endgroup]
+2026-12-19T15:00:30.2400000Z curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received
+2026-12-19T15:00:30.2440000Z ##[error]Process completed with exit code 28.

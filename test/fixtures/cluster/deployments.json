@@ -1,0 +1,53 @@
+[
+  {
+    "metadata": { "name": "opensource-tracker", "namespace": "opensource-tracker", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "replicas": 2 },
+    "status": {
+      "replicas": 2,
+      "readyReplicas": 1,
+      "availableReplicas": 1,
+      "updatedReplicas": 2,
+      "conditions": [
+        { "type": "Available", "status": "True", "reason": "MinimumReplicasAvailable" },
+        { "type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable" }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "api", "namespace": "tracker", "creationTimestamp": "2026-11-02T09:00:00Z" },
+    "spec": { "replicas": 1 },
+    "status": {
+      "replicas": 1,
+      "updatedReplicas": 1,
+      "conditions": [
+        {
+          "type": "Available",
+          "status": "False",
+          "reason": "MinimumReplicasUnavailable",
+          "message": "Deployment does not have minimum availability."
+        },
+        {
+          "type": "Progressing",
+          "status": "False",
+          "reason": "ProgressDeadlineExceeded",
+          "message": "ReplicaSet \"api-6d5f8c7b9d\" has timed out progressing."
+        }
+      ]
+    }
+  },
+  {
+    "metadata": { "name": "web", "namespace": "tracker" },
+    "spec": { "replicas": 3 },
+    "status": { "replicas": 3, "readyReplicas": 3, "availableReplicas": 3, "updatedReplicas": 3 }
+  },
+  {
+    "metadata": { "name": "scaled-to-zero", "namespace": "tracker" },
+    "spec": { "replicas": 0 },
+    "status": {}
+  },
+  {
+    "metadata": { "name": "going-away", "namespace": "tracker", "deletionTimestamp": "2026-12-19T19:59:00Z" },
+    "spec": { "replicas": 1 },
+    "status": { "replicas": 1 }
+  }
+]

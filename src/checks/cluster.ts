@@ -3,14 +3,21 @@ import { makeFinding, type Finding, type Severity } from "../findings.ts";
 import {
   ClusterReadError,
   ClusterUnreachableError,
+  LOG_WINDOW_SECONDS,
   type ClusterReader,
   type IngressTLS,
+  type LogPattern,
+  type LogSignals,
   type RawCondition,
   type RawContainerStatus,
+  type RawCronJob,
+  type RawDeployment,
   type RawEvent,
+  type RawJob,
   type RawNode,
   type RawPod,
   type RawPVC,
+  type RawTermination,
 } from "../tools/k8s.ts";
 
 /**
@@ -27,13 +34,37 @@ export type ClusterFindingKind =
   | "pvc-usage"
   | "cert-expiring"
   | "tunnel-down"
+  | "deployment-degraded"
+  | "oom-killed"
+  | "refresh-cycle-stopped"
   | "cluster-unreachable"
   | "cluster-read-failed";
 
 export type ClusterThresholds = Pick<
   Thresholds,
-  "podRestartsPerHour" | "podPendingMinutes" | "pvcUsagePercent" | "certExpiryDays"
+  "podRestartsPerHour" | "podPendingMinutes" | "pvcUsagePercent" | "certExpiryDays" | "cronStaleMinutes"
 >;
+
+/** A CronJob whose last success is watched. */
+export interface WatchedCronJob {
+  readonly namespace: string;
+  readonly name: string;
+  /** The config names this cluster for it, so not finding it here is a finding. Default: false, and a missing one is skipped. */
+  readonly required?: boolean;
+}
+
+/** Which pods' logs are counted, and for what. The name of a pattern is the kind of its Finding. */
+export interface LogSignalWatch {
+  readonly selectors: readonly { readonly namespace: string; readonly labelSelector: string }[];
+  readonly patterns: readonly LogPattern[];
+}
+
+/** What the reader counted in the logs of one selector's pods. */
+export interface LogSignalReading {
+  readonly namespace: string;
+  readonly labelSelector: string;
+  readonly result: LogSignals;
+}
 
 /** Restart counts by `<namespace>/<pod>/<container>`, as `restartCounts` returns them. */
 export type RestartCounts = Readonly<Record<string, number>>;
@@ -50,17 +81,27 @@ export interface ClusterCheckContext {
    * Without it the restart rule covers pods younger than an hour and skips the rest.
    */
   readonly restartsAnHourAgo?: RestartCounts;
+  /** The CronJobs of this cluster to watch. None: CronJobs and Jobs are not read. */
+  readonly cronJobs?: readonly WatchedCronJob[];
+  /** The log signals to count in this cluster. None: no pod log is read. */
+  readonly logSignals?: LogSignalWatch;
 }
 
-/** What one tick read from a cluster. A list that could not be read is left empty. */
+/** What one tick read from a cluster. A list that could not be read is left out. */
 export interface ClusterSnapshot {
-  readonly nodes?: readonly RawNode[];
-  readonly pods?: readonly RawPod[];
-  readonly events?: readonly RawEvent[];
-  readonly pvcs?: readonly RawPVC[];
-  readonly ingressTLS?: readonly IngressTLS[];
+  readonly nodes?: readonly RawNode[] | undefined;
+  readonly pods?: readonly RawPod[] | undefined;
+  readonly events?: readonly RawEvent[] | undefined;
+  readonly pvcs?: readonly RawPVC[] | undefined;
+  readonly ingressTLS?: readonly IngressTLS[] | undefined;
+  readonly deployments?: readonly RawDeployment[] | undefined;
+  /** Left out when CronJobs were not read: a watched CronJob is then not reported as missing. */
+  readonly cronJobs?: readonly RawCronJob[] | undefined;
+  readonly jobs?: readonly RawJob[] | undefined;
+  readonly logSignals?: readonly LogSignalReading[] | undefined;
 }
 
+const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const GIB = 1024 ** 3;
@@ -70,6 +111,11 @@ const PVC_CRITICAL_PERCENT = 95;
 
 /** `ErrImagePull` and `ImagePullBackOff` are the same failure seen at different moments. */
 const IMAGE_PULL_REASONS = new Set(["ImagePullBackOff", "ErrImagePull", "InvalidImageName"]);
+
+/** An OOM kill is reported for this long after it happened. */
+const OOM_WINDOW_MS = 6 * HOUR_MS;
+/** What the kernel's OOM killer leaves behind: SIGKILL, so 128 + 9. */
+const OOM_EXIT_CODE = 137;
 
 /** A pod whose name or app label says cloudflared, or has `tunnel` as a whole word. */
 const TUNNEL_NAME = /cloudflared|(^|[-_.])tunnel([-_.]|$)/i;
@@ -399,6 +445,259 @@ export function checkPods(
   return findings;
 }
 
+// --- OOM kills ---
+
+interface OomKill {
+  readonly subject: string;
+  readonly pod: string;
+  readonly container: string;
+  readonly at: number;
+  readonly termination: RawTermination;
+  readonly restarts: number;
+}
+
+function isOomKill(termination: RawTermination | undefined): termination is RawTermination {
+  return termination !== undefined && (termination.reason === "OOMKilled" || termination.exitCode === OOM_EXIT_CODE);
+}
+
+/** The OOM kills of one pod within the window. A kill without a time is skipped: it cannot be placed in the window. */
+function oomKills(pod: RawPod, context: ClusterCheckContext): OomKill[] {
+  const now = context.now.getTime();
+  const kills: OomKill[] = [];
+  for (const status of containerStatuses(pod)) {
+    // `lastState` is the run before the current one. `state` is terminated while a container waits for its restart, or for good.
+    for (const termination of [status.lastState?.terminated, status.state?.terminated]) {
+      const at = parseTime(termination?.finishedAt);
+      if (isOomKill(termination) && at !== undefined && at <= now && now - at <= OOM_WINDOW_MS) {
+        kills.push({
+          subject: workloadSubject(pod),
+          pod: podName(pod),
+          container: status.name ?? "unknown",
+          at,
+          termination,
+          restarts: status.restartCount ?? 0,
+        });
+      }
+    }
+  }
+  return kills;
+}
+
+/**
+ * Containers the kernel killed for memory in the last 6 hours: the last termination's reason is
+ * `OOMKilled` or its exit code is 137. Every pod counts, also one that is Ready again, because the
+ * kill says the memory limit is too low for what the pod was doing. One Finding per workload,
+ * about its newest kill.
+ */
+export function checkOomKills(pods: readonly RawPod[], context: ClusterCheckContext): Finding[] {
+  const groups = new Map<string, OomKill[]>();
+  for (const kill of [...pods].sort(byName).flatMap((pod) => oomKills(pod, context))) {
+    groups.set(kill.subject, [...(groups.get(kill.subject) ?? []), kill]);
+  }
+  const findings: Finding[] = [];
+  for (const [subject, kills] of groups) {
+    const newest = kills.reduce((latest, kill) => (kill.at > latest.at ? kill : latest));
+    const others = new Set(kills.map((kill) => kill.pod)).size - 1;
+    const exit = newest.termination.exitCode === undefined ? "" : ` (exit code ${String(newest.termination.exitCode)})`;
+    const more = others > 0 ? ` (and ${plural(others, "more pod")})` : "";
+    findings.push(
+      finding(
+        context,
+        "oom-killed",
+        "warning",
+        subject,
+        `pod ${newest.pod}: container ${newest.container}: ${newest.termination.reason ?? "killed"}${exit} at ${new Date(newest.at).toISOString()}, ` +
+          `${plural(newest.restarts, "restart")}${more}`,
+      ),
+    );
+  }
+  return findings;
+}
+
+// --- Deployments ---
+
+/**
+ * Deployments with fewer replicas available than asked for. Critical when none is available.
+ * A Deployment scaled to zero asks for nothing and is left alone.
+ */
+export function checkDeployments(deployments: readonly RawDeployment[], context: ClusterCheckContext): Finding[] {
+  const findings: Finding[] = [];
+  for (const deployment of deployments) {
+    const desired = deployment.spec?.replicas ?? 1;
+    const available = deployment.status?.availableReplicas ?? 0;
+    if (desired <= 0 || available >= desired || deployment.metadata?.deletionTimestamp !== undefined) {
+      continue;
+    }
+    const ready = deployment.status?.readyReplicas ?? 0;
+    const updated = deployment.status?.updatedReplicas ?? 0;
+    const unavailable = condition(deployment.status?.conditions, "Available");
+    const stuck = condition(deployment.status?.conditions, "Progressing");
+    const why = [unavailable, stuck]
+      .filter((entry) => entry !== undefined && entry.status !== "True")
+      .map((entry) => reasonAndMessage(entry?.reason, entry?.message))
+      .filter((text) => text !== "")
+      .join("; ");
+    findings.push(
+      finding(
+        context,
+        "deployment-degraded",
+        available === 0 ? "critical" : "warning",
+        `deployment/${deployment.metadata?.namespace ?? "default"}/${deployment.metadata?.name ?? "unknown"}`,
+        `${String(available)} of ${plural(desired, "replica")} available (${String(ready)} ready, ${String(updated)} updated)${why === "" ? "" : `: ${why}`}`,
+      ),
+    );
+  }
+  return findings;
+}
+
+// --- CronJobs ---
+
+function ownedBy(meta: { ownerReferences?: { kind?: string; name?: string }[] } | undefined, kind: string, name: string): boolean {
+  return meta?.ownerReferences?.some((owner) => owner.kind === kind && owner.name === name) === true;
+}
+
+function newest<T>(items: readonly T[], time: (item: T) => number | undefined): T | undefined {
+  return items.reduce<T | undefined>((latest, item) => (latest === undefined || (time(item) ?? 0) >= (time(latest) ?? 0) ? item : latest), undefined);
+}
+
+/** A container of the pod that ended with an error, and how. */
+function failedExit(pod: RawPod): string | undefined {
+  for (const status of containerStatuses(pod)) {
+    const ended = status.state?.terminated ?? status.lastState?.terminated;
+    if (ended?.exitCode !== undefined && ended.exitCode !== 0) {
+      return `${ended.reason ?? "Error"}, exit code ${String(ended.exitCode)}`;
+    }
+  }
+  return undefined;
+}
+
+/** Why the newest Job of a CronJob has not succeeded, read from its newest pod: image pull, an exit code, or why it is Pending. */
+function newestJobReason(
+  cronJob: RawCronJob,
+  jobs: readonly RawJob[] | undefined,
+  pods: readonly RawPod[] | undefined,
+  events: readonly RawEvent[],
+): string {
+  if (jobs === undefined || pods === undefined) {
+    return "its Jobs and their pods could not be read";
+  }
+  const namespace = cronJob.metadata?.namespace ?? "default";
+  const owned = jobs.filter(
+    (job) => (job.metadata?.namespace ?? "default") === namespace && ownedBy(job.metadata, "CronJob", cronJob.metadata?.name ?? ""),
+  );
+  const job = newest(owned, (candidate) => parseTime(candidate.status?.startTime) ?? parseTime(candidate.metadata?.creationTimestamp));
+  const jobName = job?.metadata?.name;
+  if (job === undefined || jobName === undefined) {
+    return "none of its Jobs is left to look at";
+  }
+  const pod = newest(
+    pods.filter((candidate) => podNamespace(candidate) === namespace && ownedBy(candidate.metadata, "Job", jobName)),
+    (candidate) => parseTime(candidate.metadata?.creationTimestamp),
+  );
+  if (pod === undefined) {
+    const failed = job.status?.conditions?.find((entry) => entry.type === "Failed" && entry.status === "True");
+    const state = failed === undefined ? "has no pod to look at" : `failed (${failed.reason ?? "no reason given"}) and has no pod to look at`;
+    return `newest Job ${jobName} ${state}`;
+  }
+  const pulling = waitingWith(pod, (reason) => IMAGE_PULL_REASONS.has(reason));
+  const waiting = waitingWith(pod, () => true);
+  const exit = failedExit(pod);
+  let reason: string;
+  if (pulling !== undefined) {
+    reason = `${pulling.state?.waiting?.reason ?? "ImagePullBackOff"} (image ${pulling.image ?? "unknown"})`;
+  } else if (exit !== undefined) {
+    reason = exit;
+  } else if (pod.status?.phase === "Pending") {
+    reason = `Pending: ${pendingReason(pod, events)}`;
+  } else if (waiting !== undefined) {
+    reason = describeWaiting(waiting);
+  } else {
+    reason = `phase ${pod.status?.phase ?? "unknown"}`;
+  }
+  return `newest Job ${jobName}, pod ${podName(pod)}: ${reason}`;
+}
+
+/**
+ * The watched CronJobs that no longer do their work: suspended, or with no successful run for
+ * more than `cronStaleMinutes`. For a stale one the detail says why, from the pod of its newest Job.
+ * A CronJob that never succeeded is counted from when it was made. `jobs` or `pods` undefined
+ * means that list was not read: the detail then says so, and gives no reason.
+ */
+export function checkCronJobs(
+  cronJobs: readonly RawCronJob[],
+  jobs: readonly RawJob[] | undefined,
+  pods: readonly RawPod[] | undefined,
+  events: readonly RawEvent[],
+  context: ClusterCheckContext,
+): Finding[] {
+  const now = context.now.getTime();
+  const limit = context.thresholds.cronStaleMinutes;
+  const findings: Finding[] = [];
+  for (const watched of context.cronJobs ?? []) {
+    const subject = `cronjob/${watched.namespace}/${watched.name}`;
+    const cronJob = cronJobs.find(
+      (candidate) => (candidate.metadata?.namespace ?? "default") === watched.namespace && candidate.metadata?.name === watched.name,
+    );
+    if (cronJob === undefined) {
+      if (watched.required === true) {
+        findings.push(finding(context, "refresh-cycle-stopped", "warning", subject, "the CronJob is not in the cluster"));
+      }
+      continue;
+    }
+    const succeeded = parseTime(cronJob.status?.lastSuccessfulTime);
+    const since = succeeded ?? parseTime(cronJob.metadata?.creationTimestamp);
+    const minutes = since === undefined ? undefined : Math.floor((now - since) / MINUTE_MS);
+    const stale = minutes === undefined || minutes > limit;
+    const last = succeeded === undefined ? "it has never succeeded" : `last success ${new Date(succeeded).toISOString()}`;
+    if (cronJob.spec?.suspend === true) {
+      findings.push(finding(context, "refresh-cycle-stopped", "warning", subject, `the CronJob is suspended (spec.suspend is true); ${last}`));
+    } else if (stale) {
+      const gap = minutes === undefined ? "no successful run" : `no successful run for ${String(minutes)} min`;
+      const detail = `${gap} (limit ${String(limit)} min); ${last}; ${newestJobReason(cronJob, jobs, pods, events)}`;
+      findings.push(finding(context, "refresh-cycle-stopped", "warning", subject, detail));
+    }
+  }
+  return findings;
+}
+
+// --- log signals ---
+
+/** `logs/<namespace>/<label selector>`: the pods whose logs were counted. */
+export function logSubject(namespace: string, labelSelector: string): string {
+  return `logs/${namespace}/${labelSelector}`;
+}
+
+/**
+ * One warning per pattern that showed in the logs of a selector's pods. The Finding's kind is the
+ * pattern's name. It carries the count and the times of the first and the last line, and nothing
+ * of the lines themselves: they can hold a student's login.
+ */
+export function checkLogSignals(readings: readonly LogSignalReading[], context: ClusterCheckContext): Finding[] {
+  const window = `${String(Math.round(LOG_WINDOW_SECONDS / 60))} min`;
+  const findings: Finding[] = [];
+  for (const { namespace, labelSelector, result } of readings) {
+    for (const signal of result.signals) {
+      if (signal.count <= 0) {
+        continue;
+      }
+      const times = signal.firstAt === undefined || signal.lastAt === undefined ? "" : `, first ${signal.firstAt}, last ${signal.lastAt}`;
+      findings.push(
+        makeFinding({
+          cluster: context.cluster,
+          kind: signal.name,
+          severity: "warning",
+          subject: logSubject(namespace, labelSelector),
+          detail:
+            `${plural(signal.count, "log line")} in the last ${window} matched ${signal.name}${times} ` +
+            `(${plural(result.pods, "pod")}, ${plural(result.lines, "line")} read)`,
+          firstSeen: context.now,
+        }),
+      );
+    }
+  }
+  return findings;
+}
+
 // --- PVCs ---
 
 function gib(bytes: number): string {
@@ -465,9 +764,15 @@ export function checkCertificates(ingressTLS: readonly IngressTLS[], context: Cl
 
 /** Every rule over one snapshot. */
 export function clusterFindings(snapshot: ClusterSnapshot, context: ClusterCheckContext): Finding[] {
+  const pods = snapshot.pods ?? [];
+  const events = snapshot.events ?? [];
   return [
     ...checkNodes(snapshot.nodes ?? [], context),
-    ...checkPods(snapshot.pods ?? [], snapshot.events ?? [], context),
+    ...checkPods(pods, events, context),
+    ...checkOomKills(pods, context),
+    ...checkDeployments(snapshot.deployments ?? [], context),
+    ...(snapshot.cronJobs === undefined ? [] : checkCronJobs(snapshot.cronJobs, snapshot.jobs, snapshot.pods, events, context)),
+    ...checkLogSignals(snapshot.logSignals ?? [], context),
     ...checkPVCs(snapshot.pvcs ?? [], context),
     ...checkCertificates(snapshot.ingressTLS ?? [], context),
   ];
@@ -497,26 +802,45 @@ function describeFailures(failures: readonly FailedRead[]): string {
  */
 export async function scoutCluster(reader: ClusterReader, context: ClusterCheckContext): Promise<Finding[]> {
   const failures: FailedRead[] = [];
+  let reads = 0;
   // The async wrapper also turns a reader that throws before returning a promise into a rejection.
-  const read = async <T>(what: string, list: () => Promise<T[]>): Promise<T[]> => {
+  const read = async <T>(what: string, look: () => Promise<T>): Promise<T | undefined> => {
+    reads += 1;
     try {
-      return await list();
+      return await look();
     } catch (error) {
       failures.push({ what, error });
-      return [];
+      return undefined;
     }
   };
+  /** A read that the context does not ask for is not made, and its result is an empty list. */
+  const readIf = <T>(wanted: boolean, what: string, look: () => Promise<T[]>): Promise<T[] | undefined> =>
+    wanted ? read(what, look) : Promise.resolve([]);
 
-  const [nodes, pods, events, pvcs, ingressTLS] = await Promise.all([
+  const watchesCronJobs = (context.cronJobs ?? []).length > 0;
+  const patterns = context.logSignals?.patterns ?? [];
+  const selectors = patterns.length > 0 ? (context.logSignals?.selectors ?? []) : [];
+
+  const [nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logReadings] = await Promise.all([
     read("nodes", () => reader.listNodes()),
     read("pods", () => reader.listPods()),
     read("events", () => reader.listEvents()),
     read("pvcs", () => reader.listPVCs()),
     read("ingress TLS", () => reader.listIngressTLS()),
+    read("deployments", () => reader.listDeployments()),
+    readIf(watchesCronJobs, "cronjobs", () => reader.listCronJobs()),
+    readIf(watchesCronJobs, "jobs", () => reader.listJobs()),
+    Promise.all(
+      selectors.map(async ({ namespace, labelSelector }): Promise<LogSignalReading | undefined> => {
+        const result = await read(`logs of ${namespace}/${labelSelector}`, () => reader.readLogSignals({ namespace, labelSelector, patterns }));
+        return result === undefined ? undefined : { namespace, labelSelector, result };
+      }),
+    ),
   ]);
+  const logSignals = logReadings.filter((reading) => reading !== undefined);
 
   const subject = `cluster/${context.cluster}`;
-  const nothingRead = failures.length === 5;
+  const nothingRead = failures.length === reads;
   if (nothingRead && failures.some(({ error }) => error instanceof ClusterUnreachableError)) {
     return [
       finding(
@@ -529,7 +853,7 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     ];
   }
 
-  const findings = clusterFindings({ nodes, pods, events, pvcs, ingressTLS }, context);
+  const findings = clusterFindings({ nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logSignals }, context);
   if (failures.length > 0) {
     findings.unshift(
       finding(

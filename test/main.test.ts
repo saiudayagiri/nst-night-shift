@@ -8,7 +8,7 @@ import { buildCrew, MODEL_ID, type Crew, type TickResult } from "../src/crew.ts"
 import { LOCK_FILE } from "../src/lock.ts";
 import { main, type CrewFactory, type MainOptions } from "../src/main.ts";
 import { fileTickStore, newTick, type TickRef } from "../src/ticks.ts";
-import { fakeWorld, ISSUES_REPO, SITE_URLS, T0, TICK_MS, TRACKER_REPO, type FakeWorld } from "./helpers/fake-world.ts";
+import { fakeWorld, ISSUES_REPO, SITE_URLS, T0, TICK_MS, WORLD_CONFIG, type FakeWorld } from "./helpers/fake-world.ts";
 import { readRunLog, type LogEntry } from "./workflow/helpers.ts";
 
 let dir: string;
@@ -24,7 +24,7 @@ let built: { dryRun: boolean; dataDir: string }[];
 /** Every report the stub crew was asked for. */
 let reported: { request: ReportRequest; preview: boolean }[];
 
-const config = { clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }], urls: SITE_URLS, repo: TRACKER_REPO, issuesRepo: ISSUES_REPO };
+const config = WORLD_CONFIG;
 
 /** A tick as the crew reports it when nothing was found. */
 function quiet(tick: TickRef, extra: Partial<TickResult> = {}): TickResult {

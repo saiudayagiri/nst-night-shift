@@ -3,8 +3,18 @@ import type { TrackerFetch } from "../../src/checks/tracker.ts";
 import { parseConfig, type Config } from "../../src/config.ts";
 import type { CrewOptions } from "../../src/crew.ts";
 import { githubIssues } from "../../src/tools/github.ts";
-import type { DependabotAnswer, PullRequest, RepoReader, Review, WorkflowRun } from "../../src/tools/github-read.ts";
-import { ClusterUnreachableError, type ClusterReader, type RawNode, type RawPod } from "../../src/tools/k8s.ts";
+import type { DependabotAnswer, JobLogAnswer, PullRequest, RepoReader, Review, WorkflowJob, WorkflowRun } from "../../src/tools/github-read.ts";
+import {
+  ClusterUnreachableError,
+  type ClusterReader,
+  type LogSignalRequest,
+  type LogSignals,
+  type RawCronJob,
+  type RawDeployment,
+  type RawJob,
+  type RawNode,
+  type RawPod,
+} from "../../src/tools/k8s.ts";
 import { fakeGitHub, type FakeGitHub } from "./fake-github.ts";
 
 /**
@@ -22,12 +32,28 @@ import { fakeGitHub, type FakeGitHub } from "./fake-github.ts";
  *
  * That is 6 candidates and, after the Verifier and the grouping, 5 Findings.
  *
+ * The tracker diagnostics of task 10a find nothing here: the cluster has no Deployment and no
+ * CronJob, its logs match no pattern, and the refresh workflow is not diagnosed
+ * (`diagnostics.refreshWorkflow` is null). `fakeWorld({ diagnostics })` turns them on.
+ *
  * This file has no test framework in it: the crash test's child process loads it too.
  */
 
 export const TRACKER_REPO = "nst-sdc/Open-Source-Tracker-NST";
 export const ISSUES_REPO = "saiudayagiri/nst-night-shift";
 export const SITE_URLS = ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"];
+/**
+ * The config of the world, as a test writes it to a file for `main`. The refresh workflow is not
+ * diagnosed (task 10a): the night stays the five problems that the tests of the loop, the report
+ * and the crash count on. `fakeWorld({ diagnostics })` builds a world that does diagnose it.
+ */
+export const WORLD_CONFIG = {
+  clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }],
+  urls: SITE_URLS,
+  repo: TRACKER_REPO,
+  issuesRepo: ISSUES_REPO,
+  diagnostics: { refreshWorkflow: null },
+};
 /** The time of the first tick the tests run. */
 export const T0 = Date.parse("2026-12-18T12:00:00.000Z");
 export const TICK_MS = 30 * 60_000;
@@ -46,6 +72,15 @@ export interface SiteAnswer {
 export interface FakeCluster {
   nodes: RawNode[];
   pods: RawPod[];
+  deployments: RawDeployment[];
+  cronJobs: RawCronJob[];
+  jobs: RawJob[];
+  /** What the pods' logs count to, whatever the selector. */
+  logSignals: LogSignals;
+  /** Every request to count log lines, in order. */
+  readonly logReads: LogSignalRequest[];
+  /** Runs before the log lines are counted, with the number of the request, from 1. */
+  beforeLogs: ((read: number) => void) | undefined;
   /** Set to make every read fail the way a cluster that is down does. */
   down: boolean;
   /** How often the pods were listed: once per look. */
@@ -64,6 +99,10 @@ export interface FakeRepo {
   /** The reviews of each pull request by number. None: nobody has reviewed it. */
   readonly reviews: Map<number, Review[]>;
   runs: WorkflowRun[];
+  /** The jobs of each run by its id. None: the run lists no job. */
+  readonly jobs: Map<number, WorkflowJob[]>;
+  /** What each job's log shows, by the job's id. None: the log cannot be read (HTTP 404). */
+  readonly jobLogs: Map<number, JobLogAnswer>;
   alerts: DependabotAnswer;
   /** How often the open pull requests were listed: once per look. */
   pullLists: number;
@@ -108,13 +147,8 @@ function run(id: number, workflow: string, conclusion: string): WorkflowRun {
   };
 }
 
-export function fakeWorld(): FakeWorld {
-  const config = parseConfig({
-    clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }],
-    urls: SITE_URLS,
-    repo: TRACKER_REPO,
-    issuesRepo: ISSUES_REPO,
-  });
+export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): FakeWorld {
+  const config = parseConfig({ ...WORLD_CONFIG, diagnostics: overrides.diagnostics ?? WORLD_CONFIG.diagnostics });
   const github = fakeGitHub({ repo: ISSUES_REPO });
   let githubClock = T0;
 
@@ -127,6 +161,12 @@ export function fakeWorld(): FakeWorld {
       },
     ],
     pods: [],
+    deployments: [],
+    cronJobs: [],
+    jobs: [],
+    logSignals: { pods: 0, containers: 0, unread: 0, lines: 0, signals: [] },
+    logReads: [],
+    beforeLogs: undefined,
     down: false,
     podLists: 0,
   };
@@ -141,6 +181,14 @@ export function fakeWorld(): FakeWorld {
     listEvents: () => read("list events", () => []),
     listPVCs: () => read("list pvcs", () => []),
     listIngressTLS: () => read("list ingresses", () => []),
+    listDeployments: () => read("list deployments", () => cluster.deployments),
+    listCronJobs: () => read("list cronjobs", () => cluster.cronJobs),
+    listJobs: () => read("list jobs", () => cluster.jobs),
+    readLogSignals: (request) => {
+      cluster.logReads.push(request);
+      cluster.beforeLogs?.(cluster.logReads.length);
+      return cluster.down ? Promise.reject(new ClusterUnreachableError("list pods for logs", "ECONNREFUSED")) : Promise.resolve(cluster.logSignals);
+    },
   };
 
   const sites: FakeSites = { answers: new Map(), requests: [] };
@@ -175,6 +223,8 @@ export function fakeWorld(): FakeWorld {
     ],
     reviews: new Map(),
     runs: [run(9001, "Incremental Cache Refresh", "failure"), run(9002, "CI", "success")],
+    jobs: new Map(),
+    jobLogs: new Map(),
     alerts: { readable: false, reason: "HTTP 403" },
     pullLists: 0,
     beforePulls: undefined,
@@ -188,6 +238,8 @@ export function fakeWorld(): FakeWorld {
     },
     listReviews: (number) => Promise.resolve(repo.reviews.get(number) ?? []),
     listRuns: () => Promise.resolve(repo.runs),
+    listRunJobs: (runId) => Promise.resolve(repo.jobs.get(runId) ?? []),
+    readJobLog: (jobId) => Promise.resolve(repo.jobLogs.get(jobId) ?? { readable: false, reason: "HTTP 404" }),
     listDependabotAlerts: () => Promise.resolve(repo.alerts),
     rateLimit: () => undefined,
   };

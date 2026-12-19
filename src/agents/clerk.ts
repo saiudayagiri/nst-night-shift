@@ -313,6 +313,17 @@ const WHAT_IS_WRONG = new Map<string, string>([
   ["pvc-usage", "A volume is nearly full."],
   ["cert-expiring", "A TLS certificate in the cluster is close to its expiry date, or past it."],
   ["tunnel-down", "A Cloudflare tunnel is down. The sites behind it cannot be reached from outside."],
+  ["deployment-degraded", "A Deployment has fewer replicas available than it asks for."],
+  ["oom-killed", "A container was killed for using more memory than its limit allows (OOMKilled, exit code 137) within the last 6 hours."],
+  [
+    "refresh-cycle-stopped",
+    "The CronJob that refreshes the tracker's caches is suspended or has not had a successful run for too long, so the caches are going stale.",
+  ],
+  [
+    "github-rate-limited",
+    "The tracker's logs show that GitHub is turning its requests down for the rate limit, so a refresh cannot fetch new data.",
+  ],
+  ["store-write-failing", "The tracker's logs show writes to its store failing, so a refresh cannot save what it fetched."],
   ["cluster-unreachable", "The Kubernetes API of this cluster does not answer. Night Shift cannot see inside it."],
   ["cluster-read-failed", "Night Shift could not read part of this cluster, so its checks there are incomplete."],
   ["site-down", "The site does not answer."],
@@ -326,6 +337,14 @@ const WHAT_IS_WRONG = new Map<string, string>([
     "Pull requests on the tracker repo have waited longer than they should and nobody has reviewed them. This one issue follows all of them: the list below is rewritten as pull requests are reviewed and new ones start to wait.",
   ],
   ["ci-failing", "The latest run of a workflow on the tracker repo's main branch failed."],
+  [
+    "refresh-trigger-failing",
+    "The latest run of the GitHub Actions workflow that triggers the tracker's cache refresh failed. The cause below is read from the failed job's log.",
+  ],
+  [
+    "refresh-schedule-gap",
+    "No scheduled run of the GitHub Actions workflow that triggers the tracker's cache refresh has succeeded for a while. GitHub often runs a schedule hours late, so this alone is not a fault: the in-cluster CronJob is the trigger to rely on.",
+  ],
   ["dependabot-alerts", "The tracker repo has open Dependabot alerts: it depends on a package with a known vulnerability."],
   ["tracker-down", "The tracker's server does not pass its own health check."],
   [
@@ -344,6 +363,11 @@ const TITLES = new Map<string, string>([
   ["pvc-usage", "Volume nearly full"],
   ["cert-expiring", "Certificate expiring"],
   ["tunnel-down", "Tunnel down"],
+  ["deployment-degraded", "Deployment degraded"],
+  ["oom-killed", "Container killed for memory"],
+  ["refresh-cycle-stopped", "Refresh cycle stopped"],
+  ["github-rate-limited", "GitHub rate limit in the logs"],
+  ["store-write-failing", "Store writes failing in the logs"],
   ["cluster-unreachable", "Cluster unreachable"],
   ["cluster-read-failed", "Cluster read failed"],
   ["site-down", "Site down"],
@@ -354,6 +378,8 @@ const TITLES = new Map<string, string>([
   ["pr-unreviewed", "PR waiting for a review"],
   [PR_REVIEW_DIGEST, "PRs waiting for a review"],
   ["ci-failing", "CI failing"],
+  ["refresh-trigger-failing", "Refresh trigger failing"],
+  ["refresh-schedule-gap", "Refresh schedule gap"],
   ["dependabot-alerts", "Dependabot alerts"],
   ["tracker-down", "Tracker down"],
   ["tracker-stale", "Tracker data stale"],
@@ -365,6 +391,7 @@ const RESOURCE_NAMES = new Map<string, string>([
   ["replicaset", "ReplicaSet"],
   ["daemonset", "DaemonSet"],
   ["job", "Job"],
+  ["cronjob", "CronJob"],
   ["pod", "pod"],
   ["pvc", "PersistentVolumeClaim"],
   ["certificate", "cert-manager Certificate"],
@@ -428,6 +455,8 @@ type Target =
   | { readonly type: "node"; readonly name: string }
   | { readonly type: "cluster" }
   | { readonly type: "namespaced"; readonly resource: string; readonly namespace: string; readonly name: string }
+  | { readonly type: "logs"; readonly namespace: string; readonly selector: string }
+  | { readonly type: "workflow"; readonly repo: string; readonly name: string }
   | { readonly type: "pull"; readonly repo: string; readonly number: string }
   | { readonly type: "pulls"; readonly repo: string }
   | { readonly type: "ci"; readonly repo: string; readonly branch: string }
@@ -435,7 +464,7 @@ type Target =
   | { readonly type: "tracker"; readonly origin: string; readonly period: string | undefined }
   | { readonly type: "other" };
 
-/** The Repo Keeper writes `pr/<owner>/<repo>/<number>`, `ci/<owner>/<repo>/<branch>` and `dependabot/<owner>/<repo>`. */
+/** The Repo Keeper writes `pr/<owner>/<repo>/<number>`, `ci/<owner>/<repo>/<branch>`, `workflow/<owner>/<repo>/<name>` and `dependabot/<owner>/<repo>`. */
 function repoTarget(head: string, rest: readonly string[]): Target {
   const [owner, name, ...tail] = rest;
   if (owner === undefined || name === undefined || !REPO_NAME.test(`${owner}/${name}`)) {
@@ -448,6 +477,9 @@ function repoTarget(head: string, rest: readonly string[]): Target {
   }
   if (head === "ci" && tail.length > 0) {
     return { type: "ci", repo, branch: tail.join("/") };
+  }
+  if (head === "workflow" && tail.length > 0) {
+    return { type: "workflow", repo, name: tail.join("/") };
   }
   return head === "dependabot" && tail.length === 0 ? { type: "dependabot", repo } : { type: "other" };
 }
@@ -493,6 +525,11 @@ function targetOf(finding: Finding, urls: readonly string[]): Target {
   if (head === "cluster") {
     return { type: "cluster" };
   }
+  if (head === "logs") {
+    // The Cluster Scout writes `logs/<namespace>/<label selector>`, and a selector may hold a slash.
+    const selector = rest.slice(1).join("/");
+    return first !== undefined && first !== "" && selector !== "" ? { type: "logs", namespace: first, selector } : { type: "other" };
+  }
   return first !== undefined && second !== undefined && rest.length === 2
     ? { type: "namespaced", resource: head, namespace: first, name: second }
     : { type: "other" };
@@ -513,6 +550,10 @@ function whereOf(finding: Finding, target: Target): string {
       const resource = RESOURCE_NAMES.get(target.resource) ?? target.resource;
       return `${resource} ${code(target.name)} in namespace ${code(target.namespace)}, ${cluster}`;
     }
+    case "logs":
+      return `the logs of the pods ${code(target.selector)} in namespace ${code(target.namespace)}, ${cluster}`;
+    case "workflow":
+      return `workflow ${code(target.name)} of ${code(target.repo)}`;
     case "pull":
       return `pull request ${code(`#${target.number}`)} of ${code(target.repo)}`;
     case "pulls":
@@ -558,12 +599,20 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
       if (WORKLOADS.has(target.resource)) {
         const pods = target.resource === "pod" ? target.name : `${target.resource}/${target.name}`;
         commands.push(
-          finding.kind === "pod-crashloop"
+          finding.kind === "pod-crashloop" || finding.kind === "oom-killed"
             ? `${namespaced} logs ${sh(pods)} --previous --tail=50`
             : `${namespaced} get pods -o wide`,
         );
+      } else if (target.resource === "cronjob") {
+        commands.push(`${namespaced} get jobs,pods -o wide`);
       }
       return commands;
+    }
+    case "logs":
+      return [`${kubectl} -n ${sh(target.namespace)} logs -l ${sh(target.selector)} --all-containers --since=30m --tail=2000 --timestamps`];
+    case "workflow": {
+      const runs = `gh run list --repo ${sh(target.repo)} --workflow ${sh(target.name)}`;
+      return finding.kind === "refresh-schedule-gap" ? [`${runs} --event schedule --limit 10`] : [`${runs} --limit 10`];
     }
     case "pull":
       return [
@@ -663,6 +712,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
   const commands = handCheck(finding, urls);
   const usesKubectl = commands.some((command) => command.startsWith("kubectl"));
   const readsCache = target.type === "tracker" && target.period !== undefined;
+  const readsLogs = target.type === "logs";
 
   const check =
     commands.length === 0
@@ -677,6 +727,9 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
                 "",
                 "The command is a GET: it reads the cache's age and count and starts nothing. A POST to the same path starts a full rebuild, which has taken the pod down before.",
               ]
+            : []),
+          ...(readsLogs
+            ? ["", "The log lines can name people (GitHub logins). Night Shift keeps only how many lines matched and when: do not paste the lines into this issue."]
             : []),
         ];
 

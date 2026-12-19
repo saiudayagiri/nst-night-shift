@@ -1,0 +1,11 @@
+2026-12-19T19:31:02.118234567Z [refresh] incremental refresh started for 412 contributors
+2026-12-19T19:31:04.550112003Z [github] fetching events for octo-student (student.one@example.org)
+2026-12-19T19:31:05.004871220Z [github] GitHub API rate limit exceeded for user octo-student, retry after 3120 s
+2026-12-19T19:31:05.004990113Z [github] Secondary rate limit hit while fetching second-student; backing off
+2026-12-19T19:40:11.730000000Z [github] graphql rate limit exhausted (cost 5000, remaining 0) while fetching third-student
+2026-12-19T19:41:00.000000000Z [store] SummaryCacheWriteError: other side closed
+2026-12-19T19:41:00.200000000Z [store] StoreUnavailableError: could not save summary for period week
+
+2026-12-19T19:58:40.991000000Z [github] GitHub API rate limit exceeded for user fourth-student
+a line the kubelet gave no time stamp, with other side closed in it
+2026-12-19T19:59:00.000000000Z [refresh] incremental refresh finished with 3 errors

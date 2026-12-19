@@ -10,7 +10,7 @@ import { tickIdOf } from "../../src/ticks.ts";
 import { checkpointFile, loadCheckpoint } from "../../src/workflow/runner.ts";
 import { SCOUT, VERIFIER } from "../../src/workflow/spike.ts";
 import type { FakeIssue } from "../helpers/fake-github.ts";
-import { ISSUES_REPO, SITE_URLS, T0, TICK_MS, TRACKER_REPO } from "../helpers/fake-world.ts";
+import { T0, TICK_MS, TRACKER_REPO, WORLD_CONFIG } from "../helpers/fake-world.ts";
 import { readRunLog, type LogEntry } from "./helpers.ts";
 
 const SPIKE = fileURLToPath(new URL("../../src/workflow/spike.ts", import.meta.url));
@@ -175,8 +175,7 @@ describe("a tick whose process is killed with SIGKILL during the Verifier step",
     dataDir = mkdtempSync(join(tmpdir(), "night-shift-crash-tick-"));
     holdFile = join(dataDir, "hold-verifier");
     children = [];
-    const config = { clusters: [{ name: "pune", kubeconfig: "/secrets/pune.kubeconfig" }], urls: SITE_URLS, repo: TRACKER_REPO, issuesRepo: ISSUES_REPO };
-    writeFileSync(join(dataDir, "config.json"), JSON.stringify(config));
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify(WORLD_CONFIG));
   });
 
   afterEach(() => {

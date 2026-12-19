@@ -9,10 +9,21 @@ import {
   ClusterUnreachableError,
   clusterReaderFromKubeconfig,
   clusterReaderOver,
+  MAX_LOG_CONTAINERS,
   type KubeReadApis,
+  type LogPattern,
 } from "../../src/tools/k8s.ts";
 
 const source = readFileSync(new URL("../../src/tools/k8s.ts", import.meta.url), "utf8");
+/** A tracker pod's log as the kubelet serves it with time stamps. It names (made-up) students, as the real one does. */
+const trackerLog = readFileSync(new URL("../fixtures/cluster/tracker.log", import.meta.url), "utf8");
+
+/** The default patterns of the config (docs/TIRION_TASKS.md, task 10a). */
+const patterns: LogPattern[] = [
+  { name: "github-rate-limited", contains: ["GitHub API rate limit exceeded", "Secondary rate limit", "GraphQL rate limit exhausted"] },
+  { name: "store-write-failing", contains: ["other side closed", "SummaryCacheWriteError", "StoreUnavailableError"] },
+];
+const trackerPods = { namespace: "opensource-tracker", labelSelector: "app=opensource-tracker", patterns };
 
 /** What the client returns: full objects, with Date objects for times. */
 const lists = {
@@ -112,9 +123,71 @@ const lists = {
       },
     ],
   },
+  deployments: {
+    items: [
+      {
+        metadata: { name: "opensource-tracker", namespace: "opensource-tracker", annotations: { "deployment.kubernetes.io/revision": "7" } },
+        spec: {
+          replicas: 2,
+          template: { spec: { containers: [{ name: "tracker", image: "tracker:1", env: [{ name: "GITHUB_TOKEN", value: "ghp_s3cret" }] }] } },
+        },
+        status: {
+          replicas: 2,
+          readyReplicas: 1,
+          availableReplicas: 1,
+          updatedReplicas: 2,
+          observedGeneration: 7,
+          conditions: [{ type: "Available", status: "False", reason: "MinimumReplicasUnavailable", lastUpdateTime: new Date("2026-12-19T19:00:00Z") }],
+        },
+      },
+    ],
+  },
+  cronjobs: {
+    items: [
+      {
+        metadata: { name: "opensource-tracker-refresh", namespace: "opensource-tracker", creationTimestamp: new Date("2026-11-02T09:00:00Z") },
+        spec: {
+          schedule: "*/15 * * * *",
+          suspend: false,
+          jobTemplate: { spec: { template: { spec: { containers: [{ name: "refresh", image: "curlimages/curl", args: ["-H", "x-cron-secret: s3cret"] }] } } } },
+        },
+        status: {
+          lastScheduleTime: new Date("2026-12-19T19:45:00Z"),
+          lastSuccessfulTime: new Date("2026-12-19T18:15:00Z"),
+          active: [{ kind: "Job", name: "opensource-tracker-refresh-29436705" }],
+        },
+      },
+    ],
+  },
+  jobs: {
+    items: [
+      {
+        metadata: {
+          name: "opensource-tracker-refresh-29436705",
+          namespace: "opensource-tracker",
+          ownerReferences: [{ kind: "CronJob", name: "opensource-tracker-refresh", uid: "99" }],
+        },
+        spec: { backoffLimit: 3 },
+        status: {
+          startTime: new Date("2026-12-19T19:45:00Z"),
+          failed: 4,
+          conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded", lastTransitionTime: new Date("2026-12-19T19:50:00Z") }],
+        },
+      },
+    ],
+  },
+  /** What `listNamespacedPod` returns for the log selector: two pods, the first with a sidecar. */
+  logPods: {
+    items: [
+      { metadata: { name: "tracker-b" }, spec: { containers: [{ name: "tracker" }] } },
+      { metadata: { name: "tracker-a" }, spec: { containers: [{ name: "tracker" }, { name: "sidecar" }] } },
+    ],
+  },
 };
 
-function fakeApis(overrides: Partial<Record<keyof typeof lists, () => Promise<unknown>>> = {}) {
+type LogRead = (request: { name: string; container?: string; tailLines?: number; sinceSeconds?: number }) => Promise<unknown>;
+
+function fakeApis(overrides: Partial<Record<keyof typeof lists, () => Promise<unknown>>> & { log?: LogRead } = {}) {
   const list = (name: keyof typeof lists) => vi.fn(overrides[name] ?? (() => Promise.resolve(lists[name])));
   const calls = {
     listNode: list("nodes"),
@@ -123,9 +196,19 @@ function fakeApis(overrides: Partial<Record<keyof typeof lists, () => Promise<un
     listPersistentVolumeClaimForAllNamespaces: list("pvcs"),
     listIngressForAllNamespaces: list("ingresses"),
     listClusterCustomObject: list("certificates"),
+    listDeploymentForAllNamespaces: list("deployments"),
+    listCronJobForAllNamespaces: list("cronjobs"),
+    listJobForAllNamespaces: list("jobs"),
+    listNamespacedPod: list("logPods"),
+    // Only the main container of pod tracker-a has anything to say.
+    readNamespacedPodLog: vi.fn<LogRead>(
+      overrides.log ?? ((request) => Promise.resolve(request.name === "tracker-a" && request.container === "tracker" ? trackerLog : "")),
+    ),
   };
   const apis = {
     core: calls,
+    apps: calls,
+    batch: calls,
     networking: calls,
     customObjects: calls,
   } as unknown as KubeReadApis;
@@ -276,6 +359,168 @@ describe("clusterReaderOver", () => {
 
     await expect(clusterReaderOver(apis).listIngressTLS()).rejects.toBeInstanceOf(ClusterUnreachableError);
   });
+
+  it("lists Deployments, CronJobs and Jobs with only their counts, times, conditions and owners", async () => {
+    const reader = clusterReaderOver(fakeApis().apis);
+    const read = [await reader.listDeployments(), await reader.listCronJobs(), await reader.listJobs()];
+
+    expect(read).toEqual([
+      [
+        {
+          metadata: { name: "opensource-tracker", namespace: "opensource-tracker", labels: {} },
+          spec: { replicas: 2 },
+          status: {
+            replicas: 2,
+            readyReplicas: 1,
+            availableReplicas: 1,
+            updatedReplicas: 2,
+            conditions: [{ type: "Available", status: "False", reason: "MinimumReplicasUnavailable" }],
+          },
+        },
+      ],
+      [
+        {
+          metadata: { name: "opensource-tracker-refresh", namespace: "opensource-tracker", creationTimestamp: "2026-11-02T09:00:00.000Z", labels: {} },
+          spec: { schedule: "*/15 * * * *", suspend: false },
+          status: { lastScheduleTime: "2026-12-19T19:45:00.000Z", lastSuccessfulTime: "2026-12-19T18:15:00.000Z", active: 1 },
+        },
+      ],
+      [
+        {
+          metadata: {
+            name: "opensource-tracker-refresh-29436705",
+            namespace: "opensource-tracker",
+            labels: {},
+            ownerReferences: [{ kind: "CronJob", name: "opensource-tracker-refresh" }],
+          },
+          status: { startTime: "2026-12-19T19:45:00.000Z", failed: 4, conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded" }] },
+        },
+      ],
+    ]);
+    // No pod template leaves the reader: that is where env values and the cron secret's header are.
+    expect(JSON.stringify(read)).not.toMatch(/s3cret|GITHUB_TOKEN|x-cron-secret|template|annotations/);
+  });
+});
+
+describe("clusterReaderOver: log signals", () => {
+  it("counts the lines that hold a pattern, whatever the case, with the first and the last time", async () => {
+    const { apis } = fakeApis();
+
+    expect(await clusterReaderOver(apis).readLogSignals(trackerPods)).toEqual({
+      pods: 2,
+      containers: 3,
+      unread: 0,
+      lines: 10,
+      signals: [
+        { name: "github-rate-limited", count: 4, firstAt: "2026-12-19T19:31:05.004Z", lastAt: "2026-12-19T19:58:40.991Z" },
+        // A line that holds two of a signal's pieces counts once. The line without a time stamp counts and moves no time.
+        { name: "store-write-failing", count: 3, firstAt: "2026-12-19T19:41:00.000Z", lastAt: "2026-12-19T19:41:00.200Z" },
+      ],
+    });
+  });
+
+  it("returns counts and times and not one word of a log line", async () => {
+    const result = await clusterReaderOver(fakeApis().apis).readLogSignals(trackerPods);
+    const returned = JSON.stringify(result);
+
+    expect(trackerLog).toMatch(/octo-student/);
+    expect(returned).not.toMatch(/student|example\.org|rate limit|closed|refresh|\[github\]|contributors/i);
+    expect(Object.keys(result).sort()).toEqual(["containers", "lines", "pods", "signals", "unread"]);
+    expect(result.signals.flatMap((signal) => Object.keys(signal))).toEqual(["name", "count", "firstAt", "lastAt", "name", "count", "firstAt", "lastAt"]);
+  });
+
+  it("asks for the pods of the selector, then for each container's last 30 minutes and at most 2000 lines, with time stamps", async () => {
+    const { apis, calls } = fakeApis();
+
+    await clusterReaderOver(apis).readLogSignals(trackerPods);
+
+    expect(calls.listNamespacedPod.mock.calls).toEqual([[{ namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }]]);
+    const log = { namespace: "opensource-tracker", sinceSeconds: 1800, tailLines: 2000, timestamps: true };
+    expect(calls.readNamespacedPodLog.mock.calls).toEqual([
+      [{ ...log, name: "tracker-a", container: "sidecar" }],
+      [{ ...log, name: "tracker-a", container: "tracker" }],
+      [{ ...log, name: "tracker-b", container: "tracker" }],
+    ]);
+  });
+
+  it.each<[number | undefined, number]>([
+    [undefined, 2000],
+    [500, 500],
+    [2001, 2000],
+    [1_000_000, 2000],
+    [0, 1],
+    [12.7, 12],
+  ])("cuts a request for %s lines to %i", async (asked, sent) => {
+    const { apis, calls } = fakeApis();
+
+    await clusterReaderOver(apis).readLogSignals({ ...trackerPods, ...(asked === undefined ? {} : { tailLines: asked }), sinceSeconds: 600 });
+
+    expect(calls.readNamespacedPodLog.mock.calls.map(([request]) => [request.tailLines, request.sinceSeconds])).toEqual(Array(3).fill([sent, 600]));
+  });
+
+  it("reports zero for every pattern when the logs are quiet or no pod matches", async () => {
+    const quiet = [
+      { name: "github-rate-limited", count: 0 },
+      { name: "store-write-failing", count: 0 },
+    ];
+
+    expect(await clusterReaderOver(fakeApis({ log: () => Promise.resolve("2026-12-19T19:59:00Z all is well\n") }).apis).readLogSignals(trackerPods)).toEqual({
+      pods: 2,
+      containers: 3,
+      unread: 0,
+      lines: 3,
+      signals: quiet,
+    });
+    const none = fakeApis({ logPods: () => Promise.resolve({ items: [] }) });
+    expect(await clusterReaderOver(none.apis).readLogSignals(trackerPods)).toEqual({ pods: 0, containers: 0, unread: 0, lines: 0, signals: quiet });
+    expect(none.calls.readNamespacedPodLog).not.toHaveBeenCalled();
+  });
+
+  it.each([400, 404])("skips a container that has no log to read (HTTP %i) and counts the rest", async (code) => {
+    const { apis } = fakeApis({
+      log: (request) => (request.container === "sidecar" ? Promise.reject(Object.assign(new Error("container is waiting to start"), { code })) : Promise.resolve(trackerLog)),
+    });
+
+    expect(await clusterReaderOver(apis).readLogSignals(trackerPods)).toMatchObject({
+      pods: 2,
+      containers: 2,
+      unread: 1,
+      lines: 20,
+      signals: [{ count: 8 }, { count: 6 }],
+    });
+  });
+
+  it("rejects when a log cannot be read for another reason, without the error's text", async () => {
+    const forbidden = fakeApis({ log: () => Promise.reject(Object.assign(new Error("pods/log is forbidden for system:serviceaccount:night-shift"), { code: 403 })) });
+    const down = fakeApis({ logPods: () => Promise.reject(Object.assign(new Error("connect to 10.0.0.1:6443"), { code: "ECONNREFUSED" })) });
+
+    const denied: unknown = await clusterReaderOver(forbidden.apis).readLogSignals(trackerPods).catch((caught: unknown) => caught);
+    expect(denied).toBeInstanceOf(ClusterReadError);
+    expect(denied).toMatchObject({ status: 403, message: "read pod log: HTTP 403" });
+    await expect(clusterReaderOver(down.apis).readLogSignals(trackerPods)).rejects.toMatchObject({
+      name: "ClusterUnreachableError",
+      message: "list pods for logs: ECONNREFUSED",
+    });
+  });
+
+  it("reads no more containers than its limit, and counts the rest as unread", async () => {
+    const many = { items: Array.from({ length: MAX_LOG_CONTAINERS + 5 }, (_value, index) => ({ metadata: { name: `tracker-${String(index).padStart(2, "0")}` }, spec: { containers: [{ name: "tracker" }] } })) };
+    const { apis, calls } = fakeApis({ logPods: () => Promise.resolve(many) });
+
+    const result = await clusterReaderOver(apis).readLogSignals(trackerPods);
+
+    expect(result).toMatchObject({ pods: 25, containers: 20, unread: 5 });
+    expect(calls.readNamespacedPodLog).toHaveBeenCalledTimes(MAX_LOG_CONTAINERS);
+  });
+
+  it("leaves a pod without a name and an answer that is not text out of the count", async () => {
+    const { apis } = fakeApis({
+      logPods: () => Promise.resolve({ items: [{ spec: { containers: [{ name: "tracker" }] } }, { metadata: { name: "tracker-a" }, spec: { containers: [{ name: "tracker" }] } }] }),
+      log: () => Promise.resolve({ not: "text" }),
+    });
+
+    expect(await clusterReaderOver(apis).readLogSignals(trackerPods)).toMatchObject({ pods: 2, containers: 1, unread: 0, lines: 0 });
+  });
 });
 
 /** The real `@kubernetes/client-node`, a real kubeconfig file, and a local HTTP server that plays the API. */
@@ -364,6 +609,50 @@ describe("clusterReaderFromKubeconfig", () => {
         },
       ],
     },
+    "/apis/apps/v1/deployments": {
+      kind: "DeploymentList",
+      apiVersion: "apps/v1",
+      items: [
+        {
+          metadata: { name: "opensource-tracker", namespace: "opensource-tracker" },
+          spec: { replicas: 2, selector: { matchLabels: { app: "opensource-tracker" } }, template: { spec: { containers: [{ name: "tracker", image: "tracker:1" }] } } },
+          status: { replicas: 2, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 2 },
+        },
+      ],
+    },
+    "/apis/batch/v1/cronjobs": {
+      kind: "CronJobList",
+      apiVersion: "batch/v1",
+      items: [
+        {
+          metadata: { name: "opensource-tracker-refresh", namespace: "opensource-tracker" },
+          spec: { schedule: "*/15 * * * *", suspend: true, jobTemplate: { spec: { template: { spec: { containers: [{ name: "refresh", image: "curlimages/curl" }] } } } } },
+          status: { lastSuccessfulTime: "2026-12-19T18:15:00Z" },
+        },
+      ],
+    },
+    "/apis/batch/v1/jobs": {
+      kind: "JobList",
+      apiVersion: "batch/v1",
+      items: [
+        {
+          metadata: {
+            name: "opensource-tracker-refresh-29436705",
+            namespace: "opensource-tracker",
+            ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name: "opensource-tracker-refresh", uid: "99" }],
+          },
+          spec: { template: { spec: { containers: [{ name: "refresh", image: "curlimages/curl" }] } } },
+          status: { startTime: "2026-12-19T19:45:00Z", active: 1 },
+        },
+      ],
+    },
+    "/api/v1/namespaces/opensource-tracker/pods": {
+      kind: "PodList",
+      apiVersion: "v1",
+      items: [{ metadata: { name: "tracker-0", namespace: "opensource-tracker" }, spec: { containers: [{ name: "tracker", image: "tracker:1" }] } }],
+    },
+    // A string is served as plain text, the way the API serves a pod's log.
+    "/api/v1/namespaces/opensource-tracker/pods/tracker-0/log": trackerLog,
   };
 
   let dir: string;
@@ -371,6 +660,8 @@ describe("clusterReaderFromKubeconfig", () => {
   let server: Server;
   /** `METHOD path` of every request the fake API received. */
   let requests: string[];
+  /** The query of the last request to each path. */
+  let queries: Record<string, Record<string, string>>;
   let authorizations: Set<string | undefined>;
   /** Paths the fake API answers with this status instead. */
   let failWith: Record<string, number>;
@@ -407,16 +698,18 @@ describe("clusterReaderFromKubeconfig", () => {
     dir = mkdtempSync(join(tmpdir(), "night-shift-k8s-"));
     kubeconfigPath = join(dir, "test.kubeconfig");
     requests = [];
+    queries = {};
     authorizations = new Set();
     failWith = {};
     server = createServer((request, response) => {
-      const path = new URL(request.url ?? "/", "http://localhost").pathname;
+      const { pathname: path, searchParams } = new URL(request.url ?? "/", "http://localhost");
       requests.push(`${request.method ?? ""} ${path}`);
+      queries[path] = Object.fromEntries(searchParams);
       authorizations.add(request.headers.authorization);
       const code = failWith[path] ?? (path in routes ? 200 : 404);
       const body = code === 200 ? routes[path] : { kind: "Status", apiVersion: "v1", status: "Failure", code };
-      response.writeHead(code, { "content-type": "application/json" });
-      response.end(JSON.stringify(body));
+      response.writeHead(code, { "content-type": typeof body === "string" ? "text/plain" : "application/json" });
+      response.end(typeof body === "string" ? body : JSON.stringify(body));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     writeKubeconfig();
@@ -494,6 +787,67 @@ describe("clusterReaderFromKubeconfig", () => {
     expect([...authorizations]).toEqual(["Bearer test-token"]);
   });
 
+  it("reads Deployments, CronJobs, Jobs and the log signals through the real client, with GET requests only", async () => {
+    const reader = clusterReaderFromKubeconfig(kubeconfigPath);
+
+    expect(await reader.listDeployments()).toEqual([
+      {
+        metadata: { name: "opensource-tracker", namespace: "opensource-tracker", labels: {} },
+        spec: { replicas: 2 },
+        status: { replicas: 2, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 2 },
+      },
+    ]);
+    expect(await reader.listCronJobs()).toEqual([
+      {
+        metadata: { name: "opensource-tracker-refresh", namespace: "opensource-tracker", labels: {} },
+        spec: { schedule: "*/15 * * * *", suspend: true },
+        status: { lastSuccessfulTime: "2026-12-19T18:15:00.000Z" },
+      },
+    ]);
+    expect(await reader.listJobs()).toEqual([
+      {
+        metadata: {
+          name: "opensource-tracker-refresh-29436705",
+          namespace: "opensource-tracker",
+          labels: {},
+          ownerReferences: [{ kind: "CronJob", name: "opensource-tracker-refresh" }],
+        },
+        status: { startTime: "2026-12-19T19:45:00.000Z", active: 1 },
+      },
+    ]);
+    expect(await reader.readLogSignals(trackerPods)).toEqual({
+      pods: 1,
+      containers: 1,
+      unread: 0,
+      lines: 10,
+      signals: [
+        { name: "github-rate-limited", count: 4, firstAt: "2026-12-19T19:31:05.004Z", lastAt: "2026-12-19T19:58:40.991Z" },
+        { name: "store-write-failing", count: 3, firstAt: "2026-12-19T19:41:00.000Z", lastAt: "2026-12-19T19:41:00.200Z" },
+      ],
+    });
+
+    expect(requests).toEqual([
+      "GET /apis/apps/v1/deployments",
+      "GET /apis/batch/v1/cronjobs",
+      "GET /apis/batch/v1/jobs",
+      "GET /api/v1/namespaces/opensource-tracker/pods",
+      "GET /api/v1/namespaces/opensource-tracker/pods/tracker-0/log",
+    ]);
+    expect(queries["/api/v1/namespaces/opensource-tracker/pods"]).toEqual({ labelSelector: "app=opensource-tracker" });
+    expect(queries["/api/v1/namespaces/opensource-tracker/pods/tracker-0/log"]).toEqual({
+      container: "tracker",
+      sinceSeconds: "1800",
+      tailLines: "2000",
+      timestamps: "true",
+    });
+  });
+
+  it("skips a container whose log the API has not got (the client's HTTP 400)", async () => {
+    failWith["/api/v1/namespaces/opensource-tracker/pods/tracker-0/log"] = 400;
+
+    expect(await clusterReaderFromKubeconfig(kubeconfigPath).readLogSignals(trackerPods)).toMatchObject({ pods: 1, containers: 0, unread: 1, lines: 0 });
+  });
+
   it("maps the client's HTTP 401 to a ClusterReadError that is not unreachable", async () => {
     failWith["/api/v1/nodes"] = 401;
     const error: unknown = await clusterReaderFromKubeconfig(kubeconfigPath)
@@ -566,7 +920,7 @@ describe("read-only guard on src/tools/k8s.ts", () => {
   /** Any Secret read: `listSecretForAllNamespaces`, `readNamespacedSecret`, ... */
   const secretRead = /\b(list|read|get|watch)\w*secret\w*/gi;
   /** Every method called on a client API object. */
-  const clientCall = /\bloaded\.(?:core|networking|customObjects)\.(\w+)/g;
+  const clientCall = /\bloaded\.(\w+)\.(\w+)/g;
 
   it("never mentions a create, patch, replace, delete, exec or connect method", () => {
     expect(source.match(writeVerb) ?? []).toEqual([]);
@@ -576,11 +930,37 @@ describe("read-only guard on src/tools/k8s.ts", () => {
     expect(source.match(secretRead) ?? []).toEqual([]);
   });
 
-  it("calls only list methods on the client", () => {
-    const methods = [...source.matchAll(clientCall)].map((match) => match[1]);
+  it("calls only list methods on the client, and the one read of a pod's log", () => {
+    const calls = [...source.matchAll(clientCall)].map((match) => `${match[1] ?? ""}.${match[2] ?? ""}`);
 
-    expect(methods).toHaveLength(6);
-    expect(methods.filter((method) => method?.startsWith("list") !== true)).toEqual([]);
+    // Every call the module makes, in the order of the source. A new one has to be added here by hand.
+    expect(calls).toEqual([
+      "customObjects.listClusterCustomObject",
+      "core.listNode",
+      "core.listPodForAllNamespaces",
+      "core.listEventForAllNamespaces",
+      "core.listPersistentVolumeClaimForAllNamespaces",
+      "networking.listIngressForAllNamespaces",
+      "apps.listDeploymentForAllNamespaces",
+      "batch.listCronJobForAllNamespaces",
+      "batch.listJobForAllNamespaces",
+      "core.listNamespacedPod",
+      "core.readNamespacedPodLog",
+    ]);
+    // Exactly one call is not a list: the GET of a pod's log, which the `view` role allows.
+    expect(calls.filter((call) => !/^\w+\.list[A-Z]/.test(call))).toEqual(["core.readNamespacedPodLog"]);
+    // The client is reached through `loaded` and nothing else, so the list above is all of it.
+    expect(source.match(/\b(?:core|apps|batch|networking|customObjects)\.\w+\(/g)).toHaveLength(calls.length);
+  });
+
+  it("reads a log only to count: with a bound on the lines, and never following or going back to an earlier container", () => {
+    const logCall = /readNamespacedPodLog\(\{([^}]*)\}\)/.exec(source)?.[1] ?? "";
+
+    expect(logCall.split(",").map((part) => part.trim().split(":")[0]).sort()).toEqual(["container", "name", "namespace", "sinceSeconds", "tailLines", "timestamps"]);
+    expect(source).toContain("Math.min(MAX_LOG_TAIL_LINES,");
+    expect(source).toContain("export const MAX_LOG_TAIL_LINES = 2000;");
+    expect(source).toContain("export const LOG_WINDOW_SECONDS = 1800;");
+    expect(source).not.toMatch(/\b(?:follow|previous)\b\s*:/);
   });
 
   it("would catch each forbidden kind of call", () => {
@@ -603,5 +983,7 @@ describe("read-only guard on src/tools/k8s.ts", () => {
     }
     expect("api.listSecretForAllNamespaces()".match(secretRead)).not.toBeNull();
     expect("api.readNamespacedSecret(request)".match(secretRead)).not.toBeNull();
+    // Another read next to the pod log would show in the list of calls: it matches the same pattern.
+    expect([..."loaded.core.readNamespacedConfigMap(request)".matchAll(clientCall)].map((match) => match[2])).toEqual(["readNamespacedConfigMap"]);
   });
 });

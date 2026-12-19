@@ -2,10 +2,10 @@ import type { GitHubFetch, GitHubRequest, GitHubResponse } from "../../src/tools
 
 /**
  * The readable side of a GitHub repository, in memory: pull requests with their reviews, workflow
- * runs and Dependabot alerts. The real read-only client runs over its `fetch`, so a test covers the
- * check, the client and the requests on the wire together.
+ * runs with their jobs and the jobs' logs, and Dependabot alerts. The real read-only client runs
+ * over its `fetch`, so a test covers the check, the client and the requests on the wire together.
  *
- * It answers the four routes the reader may use, to GET only. Any other method or path gets a 404
+ * It answers the six routes the reader may use, to GET only. Any other method or path gets a 404
  * and is listed in `unexpected`, which the tests assert is empty.
  *
  * Its answers carry more than the reader may use (a pull request's text, the people asked for a
@@ -46,6 +46,16 @@ export interface FakeRun {
   created_at: string;
   /** `owner/name` of the repository the commit is in. Default: the repository itself. */
   head_repository?: string;
+  /** The jobs of the run. Default: none. */
+  jobs?: FakeJob[];
+}
+
+export interface FakeJob {
+  id: number;
+  name: string | null;
+  conclusion: string | null;
+  /** The job's log as plain text, the way GitHub serves it. Undefined: the log is gone (HTTP 410). */
+  log?: string;
 }
 
 export interface FakeAlert {
@@ -76,9 +86,11 @@ export interface FakeRepoApi {
   readonly alerts: FakeAlert[];
   /** What the alerts route answers with. 403 plays a token that may not read them. */
   alertsStatus: number;
+  /** What the job log route answers with. 403 plays a token that may not read logs. */
+  logStatus: number;
   /** Every request, in order. */
   readonly requests: RecordedRead[];
-  /** Requests that are not a GET to one of the four routes. */
+  /** Requests that are not a GET to one of the six routes. */
   readonly unexpected: string[];
   /** What the next answer's `x-ratelimit-remaining` counts down from. */
   remaining: number;
@@ -91,16 +103,24 @@ export interface FakeRepoApi {
 export const PULLS = "GET /repos/{repo}/pulls";
 export const REVIEWS = "GET /repos/{repo}/pulls/{number}/reviews";
 export const RUNS = "GET /repos/{repo}/actions/runs";
+export const RUN_JOBS = "GET /repos/{repo}/actions/runs/{number}/jobs";
+export const JOB_LOG = "GET /repos/{repo}/actions/jobs/{number}/logs";
 export const ALERTS = "GET /repos/{repo}/dependabot/alerts";
 
 const FIXED_NOW = Date.parse("2026-12-19T20:00:00.000Z");
+
+/** The routes with an id in their path: what is before it, the id, what is after it. */
+const NUMBERED_ROUTES = [/^(\/pulls\/)(\d+)(\/reviews)$/, /^(\/actions\/runs\/)(\d+)(\/jobs)$/, /^(\/actions\/jobs\/)(\d+)(\/logs)$/];
 
 function answer(status: number, body: unknown, headers: Readonly<Record<string, string>>): GitHubResponse {
   const lower = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
   return {
     status,
     headers: { get: (name) => lower.get(name.toLowerCase()) ?? null },
-    json: () => (body === undefined ? Promise.reject(new SyntaxError("Unexpected end of JSON input")) : Promise.resolve(body)),
+    // A body that is a string is plain text, as a job's log is: it does not parse as JSON.
+    json: () =>
+      body === undefined || typeof body === "string" ? Promise.reject(new SyntaxError("Unexpected end of JSON input")) : Promise.resolve(body),
+    text: () => Promise.resolve(typeof body === "string" ? body : JSON.stringify(body ?? "")),
   };
 }
 
@@ -119,6 +139,7 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
     runs: [],
     alerts: [],
     alertsStatus: 200,
+    logStatus: 200,
     requests: [],
     unexpected: [],
     remaining: 5000,
@@ -186,9 +207,11 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
 
   function route(method: string, path: string): { name: string; id: string } {
     const rest = path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
-    const reviews = rest === undefined ? null : /^\/pulls\/(\d+)\/reviews$/.exec(rest);
-    if (reviews !== null) {
-      return { name: `${method} /repos/{repo}/pulls/{number}/reviews`, id: reviews[1] ?? "" };
+    for (const pattern of NUMBERED_ROUTES) {
+      const match = rest === undefined ? null : pattern.exec(rest);
+      if (match !== null) {
+        return { name: `${method} /repos/{repo}${match[1] ?? ""}{number}${match[3] ?? ""}`, id: match[2] ?? "" };
+      }
     }
     return { name: `${method} ${rest === undefined ? path : `/repos/{repo}${rest}`}`, id: "" };
   }
@@ -217,6 +240,21 @@ export function fakeRepoApi(options: { readonly repo?: string; readonly now?: ()
           .filter((run) => request.query.status === undefined || run.status === request.query.status)
           .toSorted((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
         return { status: 200, body: { total_count: matching.length, workflow_runs: page(matching, request.query).map(runJson) } };
+      }
+      case RUN_JOBS: {
+        const run = api.runs.find((candidate) => String(candidate.id) === id);
+        const jobs = (run?.jobs ?? []).map((job) => ({ id: job.id, run_id: run?.id, name: job.name, status: "completed", conclusion: job.conclusion, steps: [] }));
+        return run === undefined ? { status: 404, body: { message: "Not Found" } } : { status: 200, body: { total_count: jobs.length, jobs } };
+      }
+      case JOB_LOG: {
+        const job = api.runs.flatMap((run) => run.jobs ?? []).find((candidate) => String(candidate.id) === id);
+        if (api.logStatus !== 200) {
+          return { status: api.logStatus, body: { message: "Must have admin rights to Repository." } };
+        }
+        if (job === undefined) {
+          return { status: 404, body: { message: "Not Found" } };
+        }
+        return job.log === undefined ? { status: 410, body: { message: "Gone" } } : { status: 200, body: job.log };
       }
       case ALERTS:
         return api.alertsStatus === 200
