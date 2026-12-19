@@ -72,3 +72,29 @@ What actually goes wrong with the tracker (nst-sdc/Open-Source-Tracker-NST, name
 > 4. Services: besides config URLs, discover hosts from Ingress rules in each cluster (read-only) and probe them too, with a config `ignoreHosts` list. A host that appears or disappears is reported in the morning report, not as an issue.
 > 5. `issuesRepo` can be `nst-sdc/Open-Source-Tracker-NST` (label `night-shift`); document in README the token needed (fine-grained, owner nst-sdc, that repo, Issues read/write; the org may need to approve it).
 > Keep lint, typecheck and npm test green. Do not commit. Summarize.
+
+## 10c. Watch every deploy (added 19 Dec)
+
+How the tracker deploys: a merge to main runs the workflow "Build, push and roll out" (build-and-push.yml). It builds the image, pushes it, pins the new tag in k8s/02-deployment.yaml and commits "chore(deploy): roll out <sha> [skip ci]". Rancher Fleet applies that to the Pune cluster (namespace opensource-tracker, Deployment opensource-tracker). Nobody checks that Fleet rolled it out or that the new version is healthy.
+
+> Read the docs. Do Task 10c only.
+> 1. Config `deployTargets`: list of { repo, workflow, manifestPath, cluster, namespace, deployment, containerName?, url? }. Default one entry for the tracker as above (url https://os.nstsdc.org).
+> 2. Each tick, per target (read-only GitHub client; new GET routes only: the workflow's runs, a commit, file contents at a ref): find deploys since the last tick: successful runs of the workflow on main → the merged PR (number, title) and the image tag pinned at the newest roll-out commit. Remember the last seen deploy in $DATA_DIR state.
+> 3. Follow each deploy for 45 min after the roll-out commit, using the cluster reader (read-only):
+>    - `deploy-build-failing` (critical): the workflow's latest run on main failed (name the PR).
+>    - `deploy-not-rolled-out` (critical): 15 min after the roll-out commit the Deployment's image tag is still the old one. Add Fleet's view if readable: GET the fleet.cattle.io Bundle / BundleDeployment for that namespace and include its ready state and message (the "invalid ownership metadata" case has happened before).
+>    - `deploy-stuck` (critical): rollout not complete after 15 min (updatedReplicas < replicas or available < replicas, ProgressDeadlineExceeded, new pods in ImagePullBackOff, which happens when pods land on nodes n8-n11 that cannot reach Docker Hub).
+>    - `deploy-regressed` (critical): within 45 min new pods crash-loop, get OOMKilled, or the target url / tracker health turns bad when it was fine before the deploy. The finding names the PR and links it, and the runbook says how to roll back (revert the PR, or pin the previous tag in k8s/02-deployment.yaml).
+>    - A deploy that goes cleanly is not an issue: it is listed in the morning report under "Deploys" with PR, tag, time to roll out.
+> 4. Diagnostician: a site/tracker failure that starts within 45 min of a deploy gets that deploy as its likely root cause.
+> 5. Runbooks for each new kind. Fixtures and tests for every rule. Keep lint, typecheck and npm test green. Do not commit. Summarize.
+
+## 10d. Rishihood: user runs and the dashboard connection (added 19 Dec)
+
+cluster.airis.org.in is the Rishihood cluster dashboard (cluster-watch). Students run jobs, apps and workspaces in namespaces `s-<name>`. Its Cloudflare tunnel drops in ~30 s bursts when the control machine loses internet (seen as 1033/530); a 30-min tick misses those.
+
+> Read the docs. Do Task 10d only.
+> 1. Pulse prober: a light loop inside the same process, every `pulseSeconds` (default 30), GET on configured `pulseUrls` (default https://cluster.airis.org.in, https://cluster.nstsdc.org, https://os.nstsdc.org/api/health) with a 5 s timeout. It only appends {url, ts, ok, status, ms} to $DATA_DIR/pulse/YYYY-MM-DD.jsonl; no model, no GitHub. The tick reads the pulse since the last tick and makes `site-flapping` (warning) when a url had ≥ 2 separate outages or ≥ 2 min total down in the window, with count, total downtime and longest outage. Combine with cluster findings: cloudflared/coredns pods on the control node restarting at the same times → likely cause "control machine losing internet".
+> 2. User runs on clusters with `userNamespacePrefix` (default `s-`): `user-run-stopped` when, since the last tick, a Job failed (backoffLimit reached / DeadlineExceeded), a pod was OOMKilled or Evicted or Preempted, a workspace/app Deployment went to 0 available, or a pod was killed because its node went NotReady. `user-run-waiting` when a pod has been Pending > 30 min (e.g. asks for 2 GPUs but every machine has one 24 GB card; or quota). Each has reason and a plain "what to do" for the student (more memory in the dashboard; ask for ≤ 1 card; use Run again; wait for node).
+> 3. PRIVACY: namespaces carry student names. Findings about user runs must NEVER go to a GitHub issue or the posted morning-report comment by namespace. The public side gets only counts per cluster and reason ("3 user runs stopped on rishihood: OOMKilled 2, node down 1"). The per-namespace detail goes to $DATA_DIR/private/user-runs-YYYY-MM-DD.jsonl and to an optional `userRunWebhook` (env USER_RUN_WEBHOOK_URL; POST JSON; off by default) so the dashboard or an admin channel can tell the student. Test that no `s-` namespace ever reaches the Clerk or the posted report.
+> 4. Runbooks for the new kinds. Tests for every rule. Keep lint, typecheck and npm test green. Do not commit. Summarize.
