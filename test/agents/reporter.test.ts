@@ -174,6 +174,11 @@ function busyNight(): void {
   });
 }
 
+/** The problems as the tests below compare them: the fingerprint is only there for grouping. */
+function withoutFingerprints(problems: readonly object[]): object[] {
+  return problems.map((problem) => Object.fromEntries(Object.entries(problem).filter(([key]) => key !== "fingerprint")));
+}
+
 describe("gatherFacts: the ticks of the window", () => {
   it("counts the ticks after `from` up to and with `to`, by the tick's own time", () => {
     tick("22:00");
@@ -334,7 +339,7 @@ describe("gatherFacts: what needs a human and what fixed itself", () => {
       f: { number: 9, url: issueUrl(9) },
     });
 
-    expect(facts().needsHuman).toEqual([
+    expect(withoutFingerprints(facts().needsHuman)).toEqual([
       { severity: "critical", title: "Node not Ready: node/pune-w-2 (pune)", issue: { number: 2, url: issueUrl(2) }, since: ist("17:30"), newTonight: false },
       { severity: "critical", title: "Tunnel down: deployment/edge/cloudflared (pune)", issue: { number: 6, url: issueUrl(6) }, since: ist("01:00"), newTonight: true },
       { severity: "warning", title: "Site slow: site/os.nstsdc.org (sites)", issue: { number: 5, url: issueUrl(5) }, since: ist("23:00"), newTonight: true },
@@ -408,7 +413,7 @@ describe("gatherFacts: what needs a human and what fixed itself", () => {
     const night = facts();
 
     expect(night.run.dryRun).toBe(true);
-    expect(night.needsHuman).toEqual([
+    expect(withoutFingerprints(night.needsHuman)).toEqual([
       { severity: "critical", title: "Node not Ready: node/pune-w-2 (pune)", since: ist("22:30"), newTonight: false },
       { severity: "warning", title: "tracker-stale: tracker/os.nstsdc.org/all (tracker)", since: ist("23:00"), newTonight: true },
     ]);

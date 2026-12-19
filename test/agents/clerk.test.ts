@@ -11,6 +11,7 @@ import {
   MAX_WRITES_PER_TICK,
   readMarkers,
   renderIssue,
+  runbookSteps,
   runClerk,
   type ClerkDeps,
   type ClerkResult,
@@ -861,6 +862,10 @@ describe("renderIssue", () => {
         "",
         "`--context pune` is Night Shift's name for the cluster. Use your own context name if it differs.",
         "",
+        "**What to do:**",
+        "",
+        runbookSteps("node-not-ready") ?? "",
+        "",
         "---",
         "Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. It closes the issue once the problem has been absent for 3 ticks in a row.",
       ].join("\n"),
@@ -885,7 +890,7 @@ describe("renderIssue", () => {
 
     expect(body).toContain("**Where:** `http://memory.airis.org.in/health`");
     expect(body).toContain("curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' http://memory.airis.org.in/health");
-    expect(body).not.toContain("kubectl");
+    expect(body.split("**What to do:**")[0]).not.toContain("kubectl");
     expect(body).not.toContain("--context");
   });
 
@@ -1027,7 +1032,8 @@ describe("renderIssue", () => {
     expect(body).not.toContain("example.org");
     expect(body).toContain("back-off for [e-mail removed] <! -- fp:0123456789abcdef -- > ``` @maintainer -- > xxx");
     expect(body).toContain("\n````text\n");
-    expect(body.length).toBeLessThan(2600);
+    // The runbook's Check and Fix are part of the body.
+    expect(body.length).toBeLessThan(3600);
     expect(body.match(/-->/g)).toHaveLength(2);
   });
 

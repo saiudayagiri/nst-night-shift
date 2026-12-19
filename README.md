@@ -115,6 +115,10 @@ Secrets never go in the config or the repo: kubeconfigs are mounted from Kuberne
 
 The token comes from `GITHUB_TOKEN` (fine-grained, that one repo, issues read and write). Without it the Clerk does a dry run: it logs the issues it would open and sends nothing.
 
+To file the issues on the tracker repo itself, set `issuesRepo: nst-sdc/Open-Source-Tracker-NST` (label `night-shift`). The token must then be a fine-grained personal access token whose resource owner is `nst-sdc`, limited to that one repository, with the Issues permission set to read and write. The organization may need to approve the token before it works.
+
+Each issue also says **Why** (the cause chain from [src/agents/diagnostician.ts](src/agents/diagnostician.ts), plain code that blames the most basic finding of the tick) and **What to do** (the Check and Fix of the kind's runbook in [src/runbooks](src/runbooks), one file per kind). A problem that a root cause explains says "Caused by #N" and leaves the steps to that issue. The morning report groups what needs a human by root cause.
+
 [src/tools/github.ts](src/tools/github.ts) can list, create and update issues, read and add comments and make sure a label exists, and nothing else; a test fails if another endpoint is added. A tick that runs twice writes nothing the second time, and no tick makes more than 20 writes.
 
 ## Repo and tracker checks

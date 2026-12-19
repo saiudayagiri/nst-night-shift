@@ -21,6 +21,7 @@ import {
   type ToolDefinition,
 } from "@future-agi/omega-core";
 import { z } from "zod";
+import { diagnose, locatorFromConfig } from "./agents/diagnostician.ts";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
@@ -479,9 +480,11 @@ export function buildCrew(options: CrewOptions): Crew {
    * What the Clerk files: the model's triage when there is a valid one, else the Findings as the
    * Verifier left them. Every way the model can fail ends here, in a log line.
    */
+  const locator = locatorFromConfig(config);
+
   function settleTriage(tickId: string, verified: VerifierOutput, answer: string | undefined): { findings: Finding[]; triage: TriageSummary } {
     const untriaged = (status: TriageSummary["status"], reason: string): { findings: Finding[]; triage: TriageSummary } => ({
-      findings: verified.findings,
+      findings: diagnose(verified.findings, locator),
       triage: { status, reason, severityChanges: 0, causes: 0 },
     });
     if (!verified.askModel) {
@@ -501,7 +504,7 @@ export function buildCrew(options: CrewOptions): Crew {
     }
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
     return {
-      findings: outcome.findings,
+      findings: diagnose(outcome.findings, locator),
       triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
     };
   }
@@ -609,7 +612,14 @@ export function buildCrew(options: CrewOptions): Crew {
           now: tick.now,
           status,
           resumed: resumedFrom !== undefined,
-          findings: outcome.findings.map(({ fingerprint, cluster, kind, severity, subject }) => ({ fingerprint, scope: cluster, kind, severity, subject })),
+          findings: outcome.findings.map(({ fingerprint, cluster, kind, severity, subject, rootCause }) => ({
+            fingerprint,
+            scope: cluster,
+            kind,
+            severity,
+            subject,
+            ...(rootCause === undefined ? {} : { root: rootCause }),
+          })),
           dropped: outcome.dropped.length,
           uncheckedScopes: outcome.uncheckedScopes,
           triage: outcome.triage,

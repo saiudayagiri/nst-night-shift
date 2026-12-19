@@ -41,6 +41,7 @@ describe("parseConfig", () => {
   it("fills in the default thresholds, the default issues repo, the default tracker, the default diagnostics and the default schedule", () => {
     expect(parseConfig(valid)).toEqual({
       ...valid,
+      urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
@@ -182,6 +183,18 @@ describe("loadConfig", () => {
     return path;
   }
 
+  it("takes a cluster for a URL, the tracker and the refresh, and rejects one that is not in clusters", () => {
+    const config = parseConfig({
+      ...valid,
+      urls: [{ url: "https://os.nstsdc.org", cluster: "pune" }, "https://cluster.nstsdc.org"],
+      tracker: { cluster: "pune" },
+    });
+    expect(config.urls).toEqual(["https://os.nstsdc.org", "https://cluster.nstsdc.org"]);
+    expect(config.urlClusters).toEqual({ "https://os.nstsdc.org": "pune" });
+    expect(() => parseConfig({ ...valid, urls: [{ url: "https://os.nstsdc.org", cluster: "nowhere" }] })).toThrow(/nowhere is not in clusters/);
+    expect(() => parseConfig({ ...valid, tracker: { cluster: "nowhere" } })).toThrow(/nowhere is not in clusters/);
+  });
+
   it("loads config/example.yaml", async () => {
     const example = fileURLToPath(new URL("../config/example.yaml", import.meta.url));
 
@@ -192,10 +205,16 @@ describe("loadConfig", () => {
       ],
       urls: ["https://os.nstsdc.org", "https://cluster.nstsdc.org", "https://memory.airis.org.in"],
       repo: "nst-sdc/Open-Source-Tracker-NST",
+      urlClusters: {
+        "https://os.nstsdc.org": "pune",
+        "https://cluster.nstsdc.org": "pune",
+        "https://memory.airis.org.in": "rishihood",
+      },
       issuesRepo,
-      tracker: defaultTracker,
+      tracker: { ...defaultTracker, cluster: "pune" },
       // The example names the cluster the tracker runs in, so a CronJob that is missing there is a finding.
       diagnostics: {
+        cluster: "pune",
         cronJobs: [{ cluster: "pune", namespace: "opensource-tracker", name: "opensource-tracker-refresh" }],
         logs: { selectors: [{ cluster: "pune", namespace: "opensource-tracker", labelSelector: "app=opensource-tracker" }], patterns: defaultPatterns },
         refreshWorkflow: "Incremental Cache Refresh",
@@ -210,6 +229,7 @@ describe("loadConfig", () => {
 
     await expect(loadConfig(path)).resolves.toEqual({
       ...valid,
+      urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
@@ -231,6 +251,7 @@ describe("loadConfig", () => {
 
     await expect(loadConfig(path)).resolves.toEqual({
       ...valid,
+      urlClusters: {},
       issuesRepo,
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,

@@ -9,7 +9,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && cp -R src/prompts dist/",
+    "build": "tsc -p tsconfig.build.json && cp -R src/prompts src/runbooks dist/",
     "tick": "node src/main.ts --once",
     "start": "node src/main.ts",
     "typecheck": "tsc --noEmit",

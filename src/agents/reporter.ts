@@ -67,6 +67,9 @@ export interface IssueLink {
 }
 
 export interface OpenProblem {
+  /** The problem's fingerprint, and the fingerprint of the root of its cause chain (the Diagnostician's) when known. */
+  readonly fingerprint?: string;
+  readonly root?: string;
   readonly severity: "critical" | "warning";
   readonly title: string;
   /** Undefined after a dry-run night: no issue was opened. */
@@ -162,7 +165,14 @@ export interface NightFacts {
 
 // --- reading the run log ---
 
-const findingLineSchema = z.object({ fingerprint: z.string(), scope: z.string(), kind: z.string(), severity: z.string(), subject: z.string() });
+const findingLineSchema = z.object({
+  fingerprint: z.string(),
+  scope: z.string(),
+  kind: z.string(),
+  severity: z.string(),
+  subject: z.string(),
+  root: z.string().optional(),
+});
 
 /** The part of a `tick.finished` line the report counts from. */
 const finishedSchema = z.object({
@@ -315,6 +325,8 @@ function problemsFromState(state: ClerkState, fromMs: number): OpenProblem[] {
     const absentTicks = state.absent[fingerprint]?.ticks ?? 0;
     return [
       {
+        fingerprint,
+        ...(issue.root === undefined ? {} : { root: issue.root }),
         severity: issue.severity,
         title: shown(issue.title ?? `issue ${String(issue.number)}`),
         issue: { number: issue.number, url: issue.url },
@@ -341,7 +353,16 @@ function problemsFromLog(night: NightLog): OpenProblem[] {
     const title = night.dryTitles.get(dryKey(last?.id ?? "", finding.fingerprint)) ?? `${finding.kind}: ${finding.subject} (${finding.scope})`;
     // Seen by the window's first tick: it may be older than the window, so it is not called new.
     const newTonight = first !== undefined && first !== done[0];
-    return [{ severity: finding.severity, title: shown(title), since: first === undefined ? null : iso(first.now), newTonight }];
+    return [
+      {
+        fingerprint: finding.fingerprint,
+        ...(finding.root === undefined ? {} : { root: finding.root }),
+        severity: finding.severity,
+        title: shown(title),
+        since: first === undefined ? null : iso(first.now),
+        newTonight,
+      },
+    ];
   });
 }
 
@@ -696,13 +717,28 @@ function needsHumanLines(facts: NightFacts): string[] {
     return ["Nothing. No critical or warning issue is open."];
   }
   const zone = zoneName(timeZone);
-  const lines = needsHuman.slice(0, MAX_LISTED).map((problem) => {
+  const line = (problem: OpenProblem, bullet: string): string => {
     const where = problem.issue === undefined ? "" : ` ${link(problem.issue)}`;
     const since = problem.since === null ? "" : `, since ${dayAndClock(problem.since, timeZone)} ${zone}`;
     const gone = problem.absentTicks === undefined ? "" : `, not seen in the last ${count(problem.absentTicks, "tick")}`;
-    return `- **${problem.severity}**${where} ${code(problem.title)}${since}${problem.newTonight ? " (new tonight)" : ""}${gone}`;
+    return `${bullet}**${problem.severity}**${where} ${code(problem.title)}${since}${problem.newTonight ? " (new tonight)" : ""}${gone}`;
+  };
+  // Grouped by root cause: the root's line, then what it explains, indented. A problem with no chain stands alone.
+  const shownProblems = needsHuman.slice(0, MAX_LISTED);
+  const rootOf = (problem: OpenProblem): string | undefined => problem.root ?? problem.fingerprint;
+  const groups = new Map<string, OpenProblem[]>();
+  for (const problem of shownProblems) {
+    const key = rootOf(problem) ?? `alone-${String(groups.size)}`;
+    groups.set(key, [...(groups.get(key) ?? []), problem]);
+  }
+  const lines = [...groups.entries()].flatMap(([key, members]) => {
+    const head = members.find((problem) => problem.fingerprint === key);
+    if (head === undefined || members.length === 1) {
+      return members.map((problem) => line(problem, "- "));
+    }
+    return [line(head, "- "), ...members.filter((problem) => problem !== head).map((problem) => line(problem, "  - caused by it: "))];
   });
-  const more = needsHuman.length - lines.length;
+  const more = needsHuman.length - shownProblems.length;
   return [
     ...lines,
     ...(more > 0 ? [`- and ${String(more)} more open ${code(NIGHT_SHIFT_LABEL)} ${more === 1 ? "issue" : "issues"}`] : []),

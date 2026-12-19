@@ -31,6 +31,10 @@ export interface Finding {
   readonly likelyCause?: string | undefined;
   /** Fingerprints of the other findings of the tick that the triage model put down to the same cause. */
   readonly related?: readonly string[] | undefined;
+  /** Set by the Diagnostician (code, not the model): the fingerprint of the root of this finding's cause chain. Its own fingerprint when it is the root. */
+  readonly rootCause?: string | undefined;
+  /** Set by the Diagnostician: one plain line on why this is happening. */
+  readonly why?: string | undefined;
 }
 
 export const FINGERPRINT = /^[0-9a-f]{16}$/;
@@ -46,6 +50,8 @@ export const findingSchema = z.object({
   firstSeen: z.string(),
   likelyCause: z.string().optional(),
   related: z.array(z.string().regex(FINGERPRINT)).readonly().optional(),
+  rootCause: z.string().regex(FINGERPRINT).optional(),
+  why: z.string().optional(),
 });
 
 /** How many steps `to` is above `from`: 1 from warning to critical, -2 from critical to info. */

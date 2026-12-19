@@ -53,6 +53,8 @@ const thresholdsSchema = z.strictObject({
   cronStaleMinutes: z.number().positive().default(60),
 });
 
+const clusterName = z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes");
+
 /** The tracker whose leaderboard cache is watched. Night Shift only ever reads it. */
 const trackerSchema = z.strictObject({
   /** Where the tracker is served, without a path: its API is under `/api` there. */
@@ -60,6 +62,8 @@ const trackerSchema = z.strictObject({
     .url({ protocol: /^https?$/, error: "expected an http(s) URL" })
     .refine((url) => /^https?:\/\/[^/?#]+\/?$/.test(url), { error: "expected an origin without a path, such as https://os.nstsdc.org" })
     .default("https://os.nstsdc.org"),
+  /** The cluster the tracker runs in, by its name in `clusters`. Without it, a cluster problem is never blamed for the tracker's findings. */
+  cluster: clusterName.optional(),
   /** The leaderboard periods whose cache is checked, as the tracker names them. */
   periods: z
     .array(z.string().regex(/^[\w-]+$/, "use letters, digits, dashes and underscores"))
@@ -69,7 +73,6 @@ const trackerSchema = z.strictObject({
 });
 
 const K8S_NAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
-const clusterName = z.string().regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes");
 const namespaceName = z.string().regex(K8S_NAME, "expected a Kubernetes namespace name");
 
 /** A CronJob that keeps the tracker's caches fresh. Only its status is read. */
@@ -116,6 +119,8 @@ const logSignalsSchema = z.strictObject({
 
 /** What is looked at to say why the tracker's caches are not refreshed. All of it is read-only. */
 const diagnosticsSchema = z.strictObject({
+  /** The cluster the refresh runs in (for the repo findings about the refresh workflow). Default: `tracker.cluster`. */
+  cluster: clusterName.optional(),
   /** The CronJobs whose last success is watched (`refresh-cycle-stopped`). */
   cronJobs: z.array(cronJobSchema).default([{ namespace: "opensource-tracker", name: "opensource-tracker-refresh" }]),
   logs: logSignalsSchema.prefault({}),
@@ -152,6 +157,8 @@ const scheduleSchema = z.strictObject({
   quietHours: z.strictObject({ start: clockTime.default("22:00"), end: clockTime.default("07:00") }).prefault({}),
 });
 
+const httpUrl = z.url({ protocol: /^https?$/, error: "expected an http(s) URL" });
+
 const configShape = z.strictObject({
   clusters: z
     .array(clusterSchema)
@@ -159,10 +166,13 @@ const configShape = z.strictObject({
     .refine((clusters) => !hasDuplicates(clusters.map((cluster) => cluster.name)), {
       error: "cluster names must be unique",
     }),
+  /** Each entry is a URL, or `{ url, cluster }` to say which cluster serves it. */
   urls: z
-    .array(z.url({ protocol: /^https?$/, error: "expected an http(s) URL" }))
+    .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional() })]))
     .min(1, "list at least one URL")
-    .refine((urls) => !hasDuplicates(urls), { error: "URLs must be unique" }),
+    .refine((urls) => !hasDuplicates(urls.map((entry) => (typeof entry === "string" ? entry : entry.url))), { error: "URLs must be unique" }),
+  /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
+  urlClusters: z.record(z.string(), clusterName).optional(),
   /** The tracker repo to watch, as `owner/name`. */
   repo: z.string().regex(REPO, "expected owner/name"),
   /**
@@ -179,16 +189,28 @@ const configShape = z.strictObject({
 /** A diagnostic that names a cluster must name one that is read, or it would never be looked at. */
 const configSchema = configShape.superRefine((config, context) => {
   const known = new Set(config.clusters.map((cluster) => cluster.name));
-  const named = [
+  const named: { cluster: string | undefined; path: (string | number)[] }[] = [
     ...config.diagnostics.cronJobs.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "cronJobs", index, "cluster"] })),
     ...config.diagnostics.logs.selectors.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "logs", "selectors", index, "cluster"] })),
   ];
+  config.urls.forEach((entry, index) => {
+    named.push({ cluster: typeof entry === "string" ? undefined : entry.cluster, path: ["urls", index, "cluster"] });
+  });
+  named.push(
+    { cluster: config.tracker.cluster, path: ["tracker", "cluster"] },
+    { cluster: config.diagnostics.cluster, path: ["diagnostics", "cluster"] },
+  );
   for (const { cluster, path } of named) {
     if (cluster !== undefined && !known.has(cluster)) {
       context.addIssue({ code: "custom", path, message: `${cluster} is not in clusters` });
     }
   }
-});
+}).transform((config) => ({
+  ...config,
+  urls: config.urls.map((entry) => (typeof entry === "string" ? entry : entry.url)),
+  /** The cluster that serves a URL, for the URLs that say so. */
+  urlClusters: { ...config.urlClusters, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.cluster !== undefined ? [[entry.url, entry.cluster]] : []))) },
+}));
 
 export type Config = z.infer<typeof configSchema>;
 export type ClusterConfig = Config["clusters"][number];

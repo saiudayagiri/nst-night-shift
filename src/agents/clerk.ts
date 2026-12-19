@@ -154,6 +154,8 @@ const stateSchema = z.object({
       title: z.string().optional(),
       severity: z.enum(SEVERITIES).optional(),
       since: z.string().optional(),
+      /** Fingerprint of the root of this problem's cause chain (the Diagnostician's). The Reporter groups by it. */
+      root: z.string().optional(),
     }),
   ),
   /** Ticks in a row a fingerprint with an open issue has been absent, and the last tick counted. */
@@ -210,8 +212,20 @@ export function fileClerkStore(dataDir: string = defaultDataDir()): ClerkStore &
 }
 
 /** An open issue as the state file keeps it. */
-function openIssue(issue: Pick<Issue, "number" | "url" | "title">, severity: Severity | undefined, since: string): ClerkState["issues"][string] {
-  return { number: issue.number, url: issue.url, title: issue.title, since, ...(severity === undefined ? {} : { severity }) };
+function openIssue(
+  issue: Pick<Issue, "number" | "url" | "title">,
+  severity: Severity | undefined,
+  since: string,
+  root?: string,
+): ClerkState["issues"][string] {
+  return {
+    number: issue.number,
+    url: issue.url,
+    title: issue.title,
+    since,
+    ...(severity === undefined ? {} : { severity }),
+    ...(root === undefined ? {} : { root }),
+  };
 }
 
 function emptyState(tickId: string): ClerkState {
@@ -421,6 +435,41 @@ function fenced(language: string, text: string): string {
   const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${language}\n${text}\n${fence}`;
+}
+
+const RUNBOOK_DIR = new URL("../runbooks/", import.meta.url);
+
+/** Every kind of Finding a title is known for: each of them must have a runbook (`src/runbooks/<kind>.md`). */
+export function knownKinds(): string[] {
+  return [...TITLES.keys()];
+}
+
+/** The runbook file of a kind, whole. Undefined when there is none. */
+export function runbookOf(kind: string): string | undefined {
+  if (!/^[a-z0-9-]+$/.test(kind)) {
+    return undefined;
+  }
+  try {
+    return readFileSync(new URL(`${kind}.md`, RUNBOOK_DIR), "utf8").trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The "Check" and "Fix" sections of the runbook, as issue Markdown (headings become bold lines). */
+export function runbookSteps(kind: string): string | undefined {
+  const sections = (runbookOf(kind) ?? "").split(/^## /m).slice(1);
+  const wanted = sections.filter((section) => /^(Check|Fix)\b/.test(section));
+  if (wanted.length === 0) {
+    return undefined;
+  }
+  return wanted
+    .map((section) => {
+      const [title = "", ...rest] = section.trimEnd().split("\n");
+      return `**${title}**\n${rest.join("\n")}`;
+    })
+    .join("\n\n")
+    .replaceAll("<!--", "<! --");
 }
 
 function code(text: string): string {
@@ -652,6 +701,8 @@ export interface RenderOptions {
   readonly note?: IssueNote | undefined;
   /** What `finding.related` points at, in that order. */
   readonly related?: readonly RelatedIssue[] | undefined;
+  /** The root of the finding's cause chain when it is another finding: this issue then says "Caused by" and leaves the steps to the root's issue. */
+  readonly cause?: RelatedIssue | undefined;
   readonly urls?: readonly string[];
   readonly closeAfterAbsentTicks?: number;
 }
@@ -704,6 +755,28 @@ function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[]): s
   ];
 }
 
+/** The Diagnostician's chain: why this happens, and which issue is the root when it is not this one. */
+function whyLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
+  if (finding.why === undefined) {
+    return [];
+  }
+  const caused =
+    cause === undefined
+      ? []
+      : ["", `**Caused by ${cause.number === undefined ? "" : `#${String(cause.number)} `}**${code(cause.title)}`];
+  return ["", `**Why:** ${plain(finding.why)}`, ...caused];
+}
+
+/** The runbook's Check and Fix. A finding caused by another one points at the root's issue instead of repeating the steps. */
+function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
+  if (cause !== undefined) {
+    const where = cause.number === undefined ? `the issue ${code(cause.title)}` : `#${String(cause.number)}`;
+    return ["", "**What to do:** fix the root cause first. The steps are in " + where + "; this problem should clear with it."];
+  }
+  const steps = runbookSteps(finding.kind);
+  return steps === undefined ? [] : ["", "**What to do:**", "", steps];
+}
+
 /** The issue for a Finding: what is wrong, where, since when, how to check it by hand, and the two hidden lines. */
 export function renderIssue(finding: Finding, options: RenderOptions): RenderedIssue {
   const urls = options.urls ?? [];
@@ -745,11 +818,13 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "**What the check saw:**",
     "",
     fenced("text", shownDetail(finding)),
+    ...whyLines(finding, options.cause),
     ...likelyCauseLines(finding, options.related ?? []),
     "",
     "**How to check it by hand:**",
     "",
     ...check,
+    ...whatToDoLines(finding, options.cause),
     "",
     "---",
     `Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. ` +
@@ -917,12 +992,26 @@ function relatedIssues(
   });
 }
 
+/** The root of the finding's cause chain, when it is another finding of this tick: its title and issue number so far. */
+function causeIssue(
+  finding: Finding,
+  present: ReadonlyMap<string, Finding>,
+  numberOf: (fingerprint: string) => number | undefined,
+): RelatedIssue | undefined {
+  if (finding.rootCause === undefined || finding.rootCause === finding.fingerprint) {
+    return undefined;
+  }
+  const root = present.get(finding.rootCause);
+  return root === undefined ? undefined : { title: issueTitle(root), number: numberOf(root.fingerprint) };
+}
+
 function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], log: ClerkLog): ClerkResult {
   // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
   const present = new Map(findings.map((finding) => [finding.fingerprint, finding]));
   for (const finding of findings) {
     const related = relatedIssues(finding, present, () => undefined);
-    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related });
+    const cause = causeIssue(finding, present, () => undefined);
+    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related, cause });
     log.info("clerk.dry_run", {
       tickId: tick.id,
       would: "create issue",
@@ -1019,6 +1108,9 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const relatedOf = (finding: Finding): RelatedIssue[] =>
     relatedIssues(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
+  const causeOf = (finding: Finding): RelatedIssue | undefined =>
+    causeIssue(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
+
   for (const finding of findings) {
     if (!tracked.has(finding.fingerprint)) {
       plan.push({ type: "create", rank: 0, fingerprint: finding.fingerprint, finding });
@@ -1054,8 +1146,8 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
           }
         : marker?.note;
       const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
-      openIssues[fingerprint] = openIssue(issue, finding.severity, since);
-      const rendered = renderIssue(finding, { ...rendering, since, note, related: relatedOf(finding) });
+      openIssues[fingerprint] = openIssue(issue, finding.severity, since, finding.rootCause);
+      const rendered = renderIssue(finding, { ...rendering, since, note, related: relatedOf(finding), cause: causeOf(finding) });
       const labels = wantedLabels(issue.labels, finding.severity);
       const rewrite = marker?.hash !== rendered.marker.hash;
       const relabel = !sameLabels(labels, issue.labels);
@@ -1073,7 +1165,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
 
     // Absent. A re-run of the tick that already counted it does not count it twice.
-    openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt);
+    openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt, state.issues[fingerprint]?.root);
     const before = state.absent[fingerprint] ?? { ticks: 0, lastTick: "" };
     const unknown = marker !== undefined && blind.has(marker.scope);
     const counted =
@@ -1140,12 +1232,12 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         tally.unchanged += 1;
         return;
       }
-      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding) });
+      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding) });
       await ensureLabels(rendered.labels);
       spend();
       const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });
       const ref = { fingerprint, number: issue.number, url: issue.url };
-      state.issues[fingerprint] = openIssue(issue, work.finding.severity, work.finding.firstSeen);
+      state.issues[fingerprint] = openIssue(issue, work.finding.severity, work.finding.firstSeen, work.finding.rootCause);
       record(key);
       tally.created.push(ref);
       log.info("clerk.issue_created", { ...base, ...ref, key, severity: work.finding.severity, title: rendered.title });
