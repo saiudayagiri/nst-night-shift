@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { extname, resolve } from "node:path";
+import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -351,12 +351,30 @@ export function parseConfig(raw: unknown, source = "config"): Config {
   return result.data;
 }
 
+/** The places a config file may live: the working directory, the pod's mount, and `NIGHT_SHIFT_CONFIG_DIR`. */
+function configRoots(): string[] {
+  const extra = process.env.NIGHT_SHIFT_CONFIG_DIR;
+  return [process.cwd(), "/etc/night-shift", ...(extra === undefined || extra === "" ? [] : [resolve(extra)])];
+}
+
+/** The absolute path, or a `ConfigError` when it is outside every allowed root. */
+function confine(path: string): string {
+  const resolved = resolve(path);
+  for (const root of configRoots()) {
+    const rel = relative(root, resolved);
+    if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      return resolved;
+    }
+  }
+  throw new ConfigError(`${path}: config must be inside the working directory, /etc/night-shift or NIGHT_SHIFT_CONFIG_DIR`);
+}
+
 /** Reads and validates a config file. The extension picks the format: .yaml, .yml or .json. */
 export async function loadConfig(path: string): Promise<Config> {
   if (path.includes("\0")) {
     throw new ConfigError("config path contains a NUL character");
   }
-  const resolved = resolve(path);
+  const resolved = confine(path);
   const parse = parsers.get(extname(resolved).toLowerCase());
   if (parse === undefined) {
     throw new ConfigError(`${path}: unsupported config format, use .yaml, .yml or .json`);

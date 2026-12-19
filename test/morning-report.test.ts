@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelRequest } from "@future-agi/omega-core";
 import { functionModel } from "@future-agi/omega-core/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { MORNING_REPORT_MARKER, reportMarker } from "../src/agents/reporter.ts";
 import { buildCrew, MODEL_ID } from "../src/crew.ts";
 import { main } from "../src/main.ts";
@@ -103,6 +103,7 @@ function reportText(): string {
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "night-shift-night-"));
+  vi.stubEnv("NIGHT_SHIFT_CONFIG_DIR", dir);
   dataDir = join(dir, "data");
   const configFile = join(dir, "night-shift.json");
   writeFileSync(configFile, JSON.stringify(WORLD_CONFIG));
@@ -155,6 +156,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(() => {
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 

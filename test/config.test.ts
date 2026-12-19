@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigError, loadConfig, parseConfig } from "../src/config.ts";
 
 const valid = {
@@ -255,9 +255,11 @@ describe("loadConfig", () => {
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "night-shift-config-"));
+    vi.stubEnv("NIGHT_SHIFT_CONFIG_DIR", dir);
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await rm(dir, { recursive: true, force: true });
   });
 

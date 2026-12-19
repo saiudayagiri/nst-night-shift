@@ -156,7 +156,7 @@ describe("a tick whose process is killed with SIGKILL during the Verifier step",
 
   /** Starts Night Shift for one tick, with the wall clock at `now`. */
   function startTick(now: number): Started {
-    return startNode(TICK, { DATA_DIR: dataDir, FIXTURE_HOLD_FILE: holdFile, FIXTURE_NOW: String(now) }, children);
+    return startNode(TICK, { DATA_DIR: dataDir, NIGHT_SHIFT_CONFIG_DIR: dataDir, FIXTURE_HOLD_FILE: holdFile, FIXTURE_NOW: String(now) }, children);
   }
 
   function logged(event: string, step?: string): LogEntry[] {

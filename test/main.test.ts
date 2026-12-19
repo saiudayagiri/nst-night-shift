@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { functionModel } from "@future-agi/omega-core/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fileReporterStore, pendingReport, scheduleReport, type ReportRequest, type ReportResult } from "../src/agents/reporter.ts";
 import { buildCrew, MODEL_ID, type Crew, type TickResult } from "../src/crew.ts";
 import { LOCK_FILE } from "../src/lock.ts";
@@ -103,6 +103,7 @@ function logged(event: string): LogEntry[] {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "night-shift-main-"));
+  vi.stubEnv("NIGHT_SHIFT_CONFIG_DIR", dir);
   dataDir = join(dir, "data");
   configFile = join(dir, "night-shift.json");
   writeFileSync(configFile, JSON.stringify(config));
@@ -114,6 +115,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 

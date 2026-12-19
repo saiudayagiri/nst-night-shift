@@ -105,6 +105,8 @@ import { defineHarness, runAgent } from "@future-agi/omega-sdk";
 
 The config is a YAML or JSON file that lists the clusters (name and kubeconfig path), the URLs to probe, the tracker repo, the repo the issues go to (`issuesRepo`, default `saiudayagiri/nst-night-shift`), the tracker to read (`tracker.url` and `tracker.periods`, default `https://os.nstsdc.org` and `all`, `week`, `month`) and optional thresholds.
 The optional `diagnostics` section names what the tracker diagnostics look at: the CronJobs to watch, the pods whose logs are counted and the patterns to count, and the refresh workflow (see below).
+The config file must be inside the working directory, `/etc/night-shift`, or the directory in `NIGHT_SHIFT_CONFIG_DIR` (when set); other paths are rejected.
+
 Start from [config/example.yaml](config/example.yaml). `loadConfig()` in [src/config.ts](src/config.ts) validates it and reports every problem it finds.
 
 Secrets never go in the config or the repo: kubeconfigs are mounted from Kubernetes Secrets and tokens come from the environment.

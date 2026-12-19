@@ -135,7 +135,30 @@ export function pinnedTag(manifest: string, target: Pick<DeployTarget, "deployme
   } catch {
     // Fall through to the plain look at the text.
   }
-  return imageTag(/^[ \t]*-?[ \t]*image:[ \t]*["']?([^\s"']+)/m.exec(manifest)?.[1]);
+  return imageTag(imageInText(manifest));
+}
+
+/** The value of the first `image:` line (optionally a list item, optionally quoted), found without a backtracking pattern. */
+export function imageInText(text: string): string | undefined {
+  for (const line of text.split("\n")) {
+    let rest = line.trimStart();
+    if (rest.startsWith("-")) {
+      rest = rest.slice(1).trimStart();
+    }
+    if (!rest.startsWith("image:")) {
+      continue;
+    }
+    rest = rest.slice("image:".length).trimStart();
+    if (rest.startsWith('"') || rest.startsWith("'")) {
+      rest = rest.slice(1);
+    }
+    const end = rest.search(/[\s"']/);
+    const value = end === -1 ? rest : rest.slice(0, end);
+    if (value !== "") {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 /** The pull request a commit on main came from: a merge commit, or a squash commit ending in `(#123)`. */

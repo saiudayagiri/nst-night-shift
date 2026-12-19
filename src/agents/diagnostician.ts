@@ -304,12 +304,14 @@ function diagnoseSlow(finding: Finding, all: readonly Finding[], clusterOf: Clus
   return { ...finding, rootCause: finding.fingerprint, why: `Cause unknown, see the p95 trend of this journey.${note}` };
 }
 
+const NO_SLOW_CONTEXT: SlowContext = { journeys: [], pressure: [] };
+
 /** Gives every finding its `rootCause` and `why`. The order and the other fields are kept. */
 export function diagnose(
   findings: readonly Finding[],
   clusterOf: ClusterLocator = defaultLocator,
   deploys: readonly DeployRef[] = [],
-  slow: SlowContext = { journeys: [], pressure: [] },
+  slow: SlowContext = NO_SLOW_CONTEXT,
 ): Finding[] {
   return findings.map((finding) => {
     if (finding.kind === "slow-request") {
