@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { KubeConfig } from "@kubernetes/client-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ClusterReadError,
@@ -1001,6 +1002,32 @@ describe("clusterReaderFromKubeconfig", () => {
     expect(error).toBeInstanceOf(ClusterUnreachableError);
     expect((error as Error).message).toMatch(/^list nodes: \w+$/);
     expect((error as Error).message).not.toContain("127.0.0.1");
+  });
+
+  it.each([undefined, "in-cluster"])("reads through the pod's ServiceAccount (loadFromCluster) for kubeconfig %s", async (value) => {
+    const fromCluster = vi.spyOn(KubeConfig.prototype, "loadFromCluster").mockImplementation(function (this: KubeConfig) {
+      this.loadFromFile(kubeconfigPath);
+    });
+    try {
+      expect(await clusterReaderFromKubeconfig(value).listNodes()).toHaveLength(1);
+      expect(fromCluster).toHaveBeenCalledTimes(1);
+    } finally {
+      fromCluster.mockRestore();
+    }
+  });
+
+  it("reports an unusable in-cluster setup as unreachable, without the parser's text", async () => {
+    const fromCluster = vi.spyOn(KubeConfig.prototype, "loadFromCluster").mockImplementation(() => {
+      throw Object.assign(new Error("token s3cret"), { code: "ENOENT" });
+    });
+    try {
+      await expect(clusterReaderFromKubeconfig("in-cluster").listNodes()).rejects.toMatchObject({
+        name: "ClusterUnreachableError",
+        message: "load kubeconfig: kubeconfig cannot be used (ENOENT)",
+      });
+    } finally {
+      fromCluster.mockRestore();
+    }
   });
 
   it("reports a missing kubeconfig as unreachable on each read, and works once the file is there", async () => {

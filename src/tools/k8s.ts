@@ -906,20 +906,28 @@ export function clusterReaderOver(
   };
 }
 
+/** The `kubeconfig` value (or no value) that means: use the pod's ServiceAccount. */
+export const IN_CLUSTER = "in-cluster";
+
 /**
- * A ClusterReader for the cluster a kubeconfig file points at, through `@kubernetes/client-node`.
+ * A ClusterReader for the cluster a kubeconfig file points at (or, with `in-cluster` or no path, the cluster this pod runs in), through `@kubernetes/client-node`.
  *
  * The kubeconfig is not opened until the first read. A missing or broken one rejects that read
  * with a ClusterUnreachableError and is tried again on the next. The error never repeats the
  * parser's text, which can quote the kubeconfig (and so a token).
  */
-export function clusterReaderFromKubeconfig(kubeconfigPath: string, options: ClusterReaderOptions = {}): ClusterReader {
+export function clusterReaderFromKubeconfig(kubeconfigPath: string | undefined, options: ClusterReaderOptions = {}): ClusterReader {
   let apis: KubeReadApis | undefined;
 
   function load(): KubeReadApis {
     try {
       const kubeconfig = new KubeConfig();
-      kubeconfig.loadFromFile(kubeconfigPath);
+      if (kubeconfigPath === undefined || kubeconfigPath === IN_CLUSTER) {
+        // The pod's own ServiceAccount (token and CA under /var/run/secrets), bound to `view` only.
+        kubeconfig.loadFromCluster();
+      } else {
+        kubeconfig.loadFromFile(kubeconfigPath);
+      }
       return {
         core: kubeconfig.makeApiClient(CoreV1Api),
         apps: kubeconfig.makeApiClient(AppsV1Api),

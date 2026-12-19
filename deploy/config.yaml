@@ -1,0 +1,47 @@
+# ConfigMap night-shift-config, mounted at /etc/night-shift. No secrets here (tokens come from the Secret night-shift-secrets).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: night-shift-config
+  namespace: night-shift
+data:
+  config.yaml: |
+    clusters:
+      # The cluster Night Shift runs in, read with the pod's own ServiceAccount (the `view` ClusterRole).
+      - name: rishihood
+        kubeconfig: in-cluster
+        userNamespacePrefix: s-
+      # pune is not read yet. Its read-only kubeconfig will be a Secret mounted at /etc/night-shift/kube/pune
+      # (see deploy/README.md); then add: - { name: pune, kubeconfig: /etc/night-shift/kube/pune/kubeconfig }
+      # The URLs, journeys and tracker below already name pune, so its problems are blamed on the right sites later.
+    urls:
+      - { url: https://os.nstsdc.org, cluster: pune }
+      - { url: https://cluster.nstsdc.org, cluster: pune }
+      - { url: https://cluster.airis.org.in, cluster: rishihood }
+      - { url: https://memory.airis.org.in, cluster: rishihood }
+    pulseSeconds: 30
+    pulseUrls:
+      - https://cluster.airis.org.in
+      - https://cluster.nstsdc.org
+      - https://os.nstsdc.org/api/health
+    journeys:
+      - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune }
+      - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune }
+      - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune }
+      - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune }
+      - { name: pune-dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
+      - { name: rishihood-dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
+      - { name: memory-airis, url: "https://memory.airis.org.in", cluster: rishihood }
+    repo: nst-sdc/Open-Source-Tracker-NST
+    issuesRepo: saiudayagiri/nst-night-shift
+    tracker:
+      url: https://os.nstsdc.org
+      cluster: pune
+    diagnostics:
+      # The tracker's CronJob and pods are on pune: nothing to read there until pune is a configured cluster.
+      cronJobs: []
+      logs:
+        selectors: []
+      refreshWorkflow: Incremental Cache Refresh
+    # The tracker's deploy (Open-Source-Tracker-NST, namespace opensource-tracker) runs on pune: off until then.
+    deployTargets: []

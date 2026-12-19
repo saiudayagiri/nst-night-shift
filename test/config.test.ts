@@ -111,7 +111,7 @@ describe("parseConfig", () => {
 
     expect(parseConfig({ ...valid, journeys: [journey] }).journeys).toEqual([{ ...journey, everySeconds: 60, warnMs: 3000, critMs: 10_000 }]);
     expect(parseConfig({ ...valid, journeys: [] }).journeys).toEqual([]);
-    expect(() => parseConfig({ ...valid, journeys: [{ ...journey, cluster: "nowhere" }] })).toThrow(/nowhere is not in clusters/);
+    expect(parseConfig({ ...valid, journeys: [{ ...journey, cluster: "nowhere" }] }).journeys[0]?.cluster).toBe("nowhere");
     expect(() => parseConfig({ ...valid, journeys: [journey, journey] })).toThrow(/unique/);
     expect(() => parseConfig({ ...valid, journeys: [{ ...journey, warnMs: 5000, critMs: 4000 }] })).toThrow(/critMs/);
     expect(() => parseConfig({ ...valid, journeys: [{ ...journey, url: "ftp://x" }] })).toThrow(/http/);
@@ -195,7 +195,7 @@ describe("parseConfig", () => {
       { ...valid, clusters: [...valid.clusters, ...valid.clusters] },
       /cluster names must be unique/,
     ],
-    ["a cluster without a kubeconfig", { ...valid, clusters: [{ name: "pune" }] }, /kubeconfig/],
+    ["an empty kubeconfig", { ...valid, clusters: [{ name: "pune", kubeconfig: "" }] }, /kubeconfig/],
     ["an upper-case cluster name", { ...valid, clusters: [{ ...valid.clusters[0], name: "Pune" }] }, /lowercase/],
     ["a cluster named like another check's scope", { ...valid, clusters: [{ ...valid.clusters[0], name: "sites" }] }, /taken by the other checks/],
     ["a tick interval under 5 minutes", { ...valid, schedule: { tickMinutes: 1 } }, /tickMinutes/],
@@ -277,8 +277,11 @@ describe("loadConfig", () => {
     });
     expect(config.urls).toEqual(["https://os.nstsdc.org", "https://cluster.nstsdc.org"]);
     expect(config.urlClusters).toEqual({ "https://os.nstsdc.org": "pune" });
-    expect(() => parseConfig({ ...valid, urls: [{ url: "https://os.nstsdc.org", cluster: "nowhere" }] })).toThrow(/nowhere is not in clusters/);
-    expect(() => parseConfig({ ...valid, tracker: { cluster: "nowhere" } })).toThrow(/nowhere is not in clusters/);
+    // A URL, a journey and the tracker may name a cluster that is not read.
+    expect(parseConfig({ ...valid, urls: [{ url: "https://os.nstsdc.org", cluster: "nowhere" }] }).urlClusters).toEqual({ "https://os.nstsdc.org": "nowhere" });
+    expect(parseConfig({ ...valid, tracker: { cluster: "nowhere" } }).tracker.cluster).toBe("nowhere");
+    expect(() => parseConfig({ ...valid, diagnostics: { cluster: "nowhere" } })).toThrow(/nowhere is not in clusters/);
+    expect(parseConfig({ ...valid, clusters: [{ name: "rishihood", kubeconfig: "in-cluster" }, { name: "x" }] }).clusters[1]?.kubeconfig).toBeUndefined();
   });
 
   it("loads config/example.yaml", async () => {

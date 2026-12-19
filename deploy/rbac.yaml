@@ -1,0 +1,20 @@
+# Night Shift reads clusters and nothing else: the built-in `view` ClusterRole, no other RBAC.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: night-shift
+  namespace: night-shift
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: night-shift-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: night-shift
+    namespace: night-shift

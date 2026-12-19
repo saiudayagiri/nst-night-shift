@@ -25,8 +25,11 @@ const clusterSchema = z.strictObject({
     .string()
     .regex(/^[a-z0-9-]+$/, "use lowercase letters, digits and dashes")
     .refine((name) => !RESERVED_SCOPES.has(name), { error: "sites, repo, tracker and deploys are taken by the other checks" }),
-  /** Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo. */
-  kubeconfig: z.string().min(1, "kubeconfig path must not be empty"),
+  /**
+   * Path to a read-only kubeconfig (`view` ClusterRole). The file itself is never in the repo.
+   * `in-cluster`, or no key: use the ServiceAccount of the pod Night Shift runs in.
+   */
+  kubeconfig: z.string().min(1, "kubeconfig path must not be empty").optional(),
   /**
    * Namespaces that start with this are students' (`s-<name>`). Their runs are reported as counts
    * only, and the detail goes to `$DATA_DIR/private` and the user-run webhook. `null` switches it off.
@@ -298,14 +301,10 @@ const configSchema = configShape.superRefine((config, context) => {
     ...config.diagnostics.cronJobs.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "cronJobs", index, "cluster"] })),
     ...config.diagnostics.logs.selectors.map((entry, index) => ({ cluster: entry.cluster, path: ["diagnostics", "logs", "selectors", index, "cluster"] })),
   ];
-  config.urls.forEach((entry, index) => {
-    named.push({ cluster: typeof entry === "string" ? undefined : entry.cluster, path: ["urls", index, "cluster"] });
-  });
+  // A URL, a journey or the tracker may name a cluster that is not read: it still scopes blame (nothing to blame then).
   named.push(
-    { cluster: config.tracker.cluster, path: ["tracker", "cluster"] },
     { cluster: config.diagnostics.cluster, path: ["diagnostics", "cluster"] },
     ...(config.deployTargets ?? []).map((entry, index) => ({ cluster: entry.cluster, path: ["deployTargets", index, "cluster"] })),
-    ...(config.journeys ?? []).map((entry, index) => ({ cluster: entry.cluster, path: ["journeys", index, "cluster"] })),
   );
   for (const { cluster, path } of named) {
     if (cluster !== undefined && !known.has(cluster)) {

@@ -1,0 +1,120 @@
+# NIGHT_SHIFT_REF below is a placeholder: deploy.sh replaces it with `git rev-parse HEAD` (the commit being deployed).
+# No registry: the stock node:22-slim image runs the .ts files with Node's type stripping. The init container
+# fetches that exact commit (node:22-slim has no git, so it takes GitHub's tarball of the sha) and runs `npm ci --omit=dev`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: night-shift
+  namespace: night-shift
+  labels:
+    app: night-shift
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: night-shift
+  template:
+    metadata:
+      labels:
+        app: night-shift
+    spec:
+      serviceAccountName: night-shift
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        kubernetes.io/hostname: node3
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: fetch
+          image: node:22-slim
+          env:
+            - name: NIGHT_SHIFT_REF
+              value: NIGHT_SHIFT_REF_PLACEHOLDER
+            - name: NIGHT_SHIFT_REPO
+              value: saiudayagiri/nst-night-shift
+            - name: HOME
+              value: /tmp
+          command:
+            - sh
+            - -ec
+            - |
+              case "$NIGHT_SHIFT_REF" in *[!0-9a-f]*|"") echo "NIGHT_SHIFT_REF must be a commit sha" >&2; exit 1;; esac
+              node --input-type=module -e '
+                import { writeFileSync } from "node:fs";
+                const url = "https://codeload.github.com/" + process.env.NIGHT_SHIFT_REPO + "/tar.gz/" + process.env.NIGHT_SHIFT_REF;
+                const res = await fetch(url);
+                if (!res.ok) { console.error("fetch failed: HTTP " + res.status); process.exit(1); }
+                writeFileSync("/tmp/src.tar.gz", Buffer.from(await res.arrayBuffer()));
+              '
+              tar -xzf /tmp/src.tar.gz -C /app --strip-components=1
+              cd /app
+              npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: app, mountPath: /app }
+            - { name: tmp, mountPath: /tmp }
+      containers:
+        - name: night-shift
+          image: node:22-slim
+          workingDir: /app
+          command: [node, src/main.ts, --config, /etc/night-shift/config.yaml]
+          env:
+            - name: DATA_DIR
+              value: /data
+            - name: GITHUB_TOKEN
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_TOKEN, optional: true } }
+            - name: GITHUB_READ_TOKEN
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_READ_TOKEN, optional: true } }
+            - name: MODEL_BASE_URL
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: MODEL_BASE_URL, optional: true } }
+            - name: MODEL_NAME
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: MODEL_NAME, optional: true } }
+            - name: USER_RUN_WEBHOOK_URL
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: USER_RUN_WEBHOOK_URL, optional: true } }
+          # Alive while the lock file is touched (every 5 s by the process; stale after 20 s).
+          livenessProbe:
+            exec:
+              command: [sh, -c, 'test -n "$(find /data/night-shift.lock -mmin -1 2>/dev/null)"']
+            initialDelaySeconds: 90
+            periodSeconds: 60
+            failureThreshold: 3
+            timeoutSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: app, mountPath: /app, readOnly: true }
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/night-shift/config.yaml, subPath: config.yaml, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: app
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: night-shift-data
+        - name: config
+          configMap:
+            name: night-shift-config
