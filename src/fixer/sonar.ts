@@ -1,0 +1,187 @@
+import { z } from "zod";
+import type { FixerTarget } from "./config.ts";
+
+/** Reading SonarCloud: the open issues of a public project (a token is optional) and the text of a rule. */
+
+export const SONAR_API = "https://sonarcloud.io";
+
+/** The part of `fetch` the Fixer uses. Tests pass a fake. */
+export type SonarFetch = (
+  url: string,
+  init: { readonly headers: Readonly<Record<string, string>>; readonly signal?: AbortSignal },
+) => Promise<{ readonly ok: boolean; readonly status: number; json(): Promise<unknown> }>;
+
+const issueSchema = z.object({
+  key: z.string().min(1),
+  rule: z.string().min(1),
+  severity: z.string().default("MAJOR"),
+  component: z.string(),
+  line: z.int().optional(),
+  message: z.string().default(""),
+  type: z.string().default("CODE_SMELL"),
+  effort: z.string().optional(),
+});
+
+export type SonarIssue = z.infer<typeof issueSchema>;
+
+const issuesSchema = z.object({ issues: z.array(issueSchema), paging: z.object({ total: z.int() }).optional() });
+const ruleSchema = z.object({
+  rule: z.object({
+    name: z.string().default(""),
+    htmlDesc: z.string().optional(),
+    descriptionSections: z.array(z.object({ content: z.string() })).optional(),
+  }),
+});
+
+export class SonarError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SonarError";
+  }
+}
+
+function headersOf(token: string | undefined): Record<string, string> {
+  return token === undefined || token === "" ? { accept: "application/json" } : { accept: "application/json", authorization: `Bearer ${token}` };
+}
+
+async function getJson(fetchFn: SonarFetch, url: string, token: string | undefined): Promise<unknown> {
+  let response;
+  try {
+    response = await fetchFn(url, { headers: headersOf(token), signal: AbortSignal.timeout(30_000) });
+  } catch (cause) {
+    throw new SonarError(`sonar request failed: ${cause instanceof Error ? cause.name : "error"}`);
+  }
+  if (!response.ok) {
+    throw new SonarError(`sonar answered HTTP ${String(response.status)}`);
+  }
+  return response.json();
+}
+
+/** The open BUG and CODE_SMELL issues on the base branch. */
+export async function fetchSonarIssues(fetchFn: SonarFetch, target: FixerTarget, token: string | undefined): Promise<SonarIssue[]> {
+  const query = new URLSearchParams({
+    componentKeys: target.sonarProject,
+    branch: target.baseBranch,
+    resolved: "false",
+    types: "BUG,CODE_SMELL",
+    ps: "100",
+  });
+  const data = await getJson(fetchFn, `${SONAR_API}/api/issues/search?${query.toString()}`, token);
+  const parsed = issuesSchema.safeParse(data);
+  if (!parsed.success) {
+    throw new SonarError("sonar answered with an unexpected issue list");
+  }
+  return parsed.data.issues;
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replaceAll(/<(?:script|style)[\s\S]*?<\/(?:script|style)>/gi, " ")
+    .replaceAll(/<\/(?:p|li|h\d|pre|div)>/gi, "\n")
+    .replaceAll(/<[^>]*>/g, "")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&")
+    .replaceAll(/\n\s*\n+/g, "\n\n")
+    .trim();
+}
+
+export interface RuleText {
+  readonly name: string;
+  readonly description: string;
+}
+
+/** A rule's name and description as plain text, cut at `maxChars`. Empty text when SonarCloud cannot say. */
+export async function fetchRuleText(fetchFn: SonarFetch, rule: string, token: string | undefined, maxChars = 1500): Promise<RuleText> {
+  try {
+    const data = await getJson(fetchFn, `${SONAR_API}/api/rules/show?${new URLSearchParams({ key: rule }).toString()}`, token);
+    const parsed = ruleSchema.parse(data).rule;
+    const html = parsed.htmlDesc ?? (parsed.descriptionSections ?? []).map((section) => section.content).join("\n");
+    const text = stripHtml(html);
+    return { name: parsed.name, description: text.length > maxChars ? `${text.slice(0, maxChars)}…` : text };
+  } catch {
+    return { name: "", description: "" };
+  }
+}
+
+/** Sonar's effort text (`10min`, `1h30min`, `2d`) in minutes. A day is 8 hours. Undefined when there is none. */
+export function effortMinutes(effort: string | undefined): number | undefined {
+  if (effort === undefined) {
+    return undefined;
+  }
+  const match = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)min)?$/.exec(effort.trim());
+  if (match === null || effort.trim() === "") {
+    return undefined;
+  }
+  return Number(match[1] ?? 0) * 480 + Number(match[2] ?? 0) * 60 + Number(match[3] ?? 0);
+}
+
+const SEVERITY_ORDER = ["BLOCKER", "CRITICAL", "MAJOR", "MINOR", "INFO"];
+
+function severityRank(severity: string): number {
+  const index = SEVERITY_ORDER.indexOf(severity);
+  return index === -1 ? SEVERITY_ORDER.length : index;
+}
+
+/** The repository path of an issue's component (`project:src/a.ts` is `src/a.ts`). */
+export function fileOfComponent(component: string): string {
+  const colon = component.indexOf(":");
+  return colon === -1 ? component : component.slice(colon + 1);
+}
+
+const TEST_FILE = /(?:^|\/)(?:tests?|__tests__|__mocks__|e2e|cypress)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+export function isTestFile(path: string): boolean {
+  return TEST_FILE.test(path);
+}
+
+export function inAllowedPaths(path: string, allowed: readonly string[]): boolean {
+  if (path.split("/").includes("..") || path.startsWith("/")) {
+    return false;
+  }
+  return allowed.some((prefix) => (prefix.endsWith("/") ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`)));
+}
+
+function denied(rule: string, denylist: readonly string[]): boolean {
+  return denylist.some((entry) => entry === rule || rule.endsWith(`:${entry}`));
+}
+
+export interface Candidate {
+  readonly issue: SonarIssue;
+  readonly file: string;
+  readonly effort: number;
+}
+
+/**
+ * The issues the Fixer may work on: in an allowed path, not a test file, within the effort limit,
+ * a rule that is not denied, and a type that is a bug or a code smell. At most one per file, most
+ * severe first and then the lowest effort (then key, so the order is the same on a rerun).
+ * `handled` says whether an issue key was already worked on or has an open PR.
+ */
+export function selectCandidates(issues: readonly SonarIssue[], target: FixerTarget, handled: (key: string) => boolean): Candidate[] {
+  const kept = issues
+    .filter((issue) => issue.type === "BUG" || issue.type === "CODE_SMELL")
+    .filter((issue) => !denied(issue.rule, target.ruleDenylist))
+    .flatMap((issue): Candidate[] => {
+      const file = fileOfComponent(issue.component);
+      const effort = effortMinutes(issue.effort) ?? 0;
+      const fine = inAllowedPaths(file, target.allowedPaths) && !isTestFile(file) && effort <= target.maxEffortMinutes && !handled(issue.key);
+      return fine ? [{ issue, file, effort }] : [];
+    })
+    .sort(
+      (a, b) =>
+        severityRank(a.issue.severity) - severityRank(b.issue.severity) ||
+        a.effort - b.effort ||
+        a.issue.key.localeCompare(b.issue.key),
+    );
+  const files = new Set<string>();
+  return kept.filter((candidate) => {
+    if (files.has(candidate.file)) {
+      return false;
+    }
+    files.add(candidate.file);
+    return true;
+  });
+}

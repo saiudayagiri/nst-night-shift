@@ -43,6 +43,14 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - Migration (`state.migrated`): first tick closes open issues that are info or titled `Slow request: journey/…` with the comment "Superseded by grouped/quieter rules (Night Shift v2)"; keys `migrate-v2/*`; continues next tick if the write budget stops it.
 - Known: 3 tests in `test/crew.test.ts` ("the Reporter, run by the crew") fail at HEAD too: they depend on the real clock.
 
+## Fixer crew (Task 20a, `src/fixer/`)
+- Second Omega crew: `node src/fixer/main.ts [--config config/fixer.yaml] [--once] [--dry-run]` (`npm run fixer`; example `config/fixer.example.yaml`). Runs on the owner's Mac where `tirion` is installed and logged in. Data in `$FIXER_DATA_DIR` (default `data/fixer`): `state.json`, `runlog/`, `checkpoints/`, `ticks/`, `fixer.lock`, `repos/<owner>__<name>`, `worktrees/`, `prompts/`, `bin/askpass.sh`.
+- Workflow `fixer-tick`, four code steps in a row (`runCrashSafe`, run id = tick id): `sonar-scout` -> `tirion-worker` -> `change-checker` -> `publisher`. Each step goes by `state.json` (per issue key: status `picked|fixed|rejected|pr-open|merged|closed-needs-human`, branch, pr, attempts, sessions[], cost, reasons[], `pick`, `checked`), so a rerun does the same: worker re-runs Tirion only for `picked` issues from a clean worktree (`worktree add -B`), checker only for unchecked `fixed`, publisher commits once (skips when HEAD is ahead of base), pushes the same commit and reuses an open PR for the head branch. Issues left `picked`/`fixed` by an earlier tick are finished first (max 3 attempts). `maxPerNight` counts everything picked on the UTC day.
+- HARD RULES (tests): owner must be in `allowedOwners` (default `["saiudayagiri"]`; checked at config load and again in each step); only branches `night-shift/fix-<last 12 safe chars of key>` are pushed (`assertFixBranch`), never `baseBranch`; the GitHub writer (`src/fixer/github.ts`) has 8 routes and a test fails if it gains one (transport gained `PUT` for merge).
+- Token: only `FIXER_GITHUB_TOKEN`; git gets it through `GIT_ASKPASS` (script reads the env var), never argv or URL; tirion, lint and test run without it in their env; anything from a program is `redact`ed before log/state.
+- Dry run (flag, `DRY_RUN=1`, or no token): reads Sonar, logs `fixer.would_*`; no state file, clone, Tirion run, push or PR. Tirion result JSON: `session_id`, `outcome.status`, cost (the field name is guessed: `cost`, `cost_usd`, `usage.cost_usd`, else the stderr line); not yet run against the real CLI.
+- Part 2 (not done): gate watcher on the PR checks (`listCheckRuns`), retry (`attempt` in the PR marker), merge (`autoMerge`), morning report of fixes.
+
 ## State (`$DATA_DIR`)
 - `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`, `pulse/`, `private/`.
 

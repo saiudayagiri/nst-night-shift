@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.build.json && cp -R src/prompts src/runbooks dist/",
     "tick": "node src/main.ts --once",
     "start": "node src/main.ts",
+    "fixer": "node src/fixer/main.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --coverage",

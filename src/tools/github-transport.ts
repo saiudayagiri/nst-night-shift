@@ -18,7 +18,8 @@ export const GITHUB_API = "https://api.github.com";
 const API_VERSION = "2022-11-28";
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
-export type GitHubMethod = "GET" | "POST" | "PATCH";
+/** An HTTP verb. Each client's route table, and its guard test, say which ones that client uses. */
+export type GitHubMethod = Uppercase<string>;
 
 /** One endpoint a client may call. `write` routes are spaced out by `writeDelayMs`. */
 export interface GitHubRouteSpec {

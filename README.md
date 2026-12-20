@@ -87,6 +87,18 @@ node src/main.ts --report-now --dry-run --config config/night-shift.yaml
 
 Checks: `npm run lint`, `npm run typecheck`, `npm test`.
 
+## The Fixer (second crew)
+
+Runs on the owner's Mac, where the `tirion` CLI is installed and logged in. Each tick it picks open SonarQube issues of the target repo, has Tirion fix each in its own git worktree, checks the diff (allowed paths, size limits, lint, tests) and opens a `night-shift/fix-<key>` pull request labelled `night-shift-fix`. It refuses owners outside `allowedOwners` and never pushes the base branch.
+
+```sh
+cp config/fixer.example.yaml config/fixer.yaml
+npm run fixer -- --once --dry-run          # reads SonarCloud, changes nothing
+FIXER_GITHUB_TOKEN=... npm run fixer       # live, one tick every tickMinutes
+```
+
+State and logs: `$FIXER_DATA_DIR` (default `data/fixer`). Details: [docs/NOTES.md](docs/NOTES.md).
+
 ## Deploy
 
 Night Shift runs as one pod on the Rishihood k3s cluster. Manifests, the config map, secrets and the steps are in [deploy/README.md](deploy/README.md) (`deploy/deploy.sh`, `deploy/secrets.sh`, `deploy/logs.sh`).

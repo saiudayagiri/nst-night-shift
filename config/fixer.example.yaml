@@ -1,0 +1,31 @@
+# Night Shift Fixer config. Copy to config/fixer.yaml.
+# No secrets here: FIXER_GITHUB_TOKEN (push, PRs) and SONAR_TOKEN (optional) come from the environment.
+
+# How often a tick runs (minutes). Default 60.
+tickMinutes: 60
+
+# HARD RULE: a target whose owner is not listed here is refused (config load and again at run time).
+allowedOwners: [saiudayagiri]
+
+targets:
+  - repo: saiudayagiri/Open-Source-Tracker-NST
+    sonarProject: saiudayagiri_Open-Source-Tracker-NST
+    baseBranch: main # never pushed to; fixes go to night-shift/fix-<key>
+    allowedPaths: [app/, lib/] # a fix that touches anything else is rejected
+    testCommand: npx vitest run # optional; run in the worktree, must pass
+    lintCommand: npx eslint # optional; run on the changed files, must pass
+    maxPerNight: 3 # issues picked per UTC day
+    maxFilesChanged: 5
+    maxLinesChanged: 150 # added + deleted
+    maxEffortMinutes: 30 # Sonar's effort estimate
+    # Replaces the default list (cognitive complexity, file/function length, security-sensitive rules).
+    # An entry matches a rule key (typescript:S3776) or the key without the language (S3776).
+    ruleDenylist: [S3776, S1541, S104, S138, S2068, S5122]
+    autoMerge: true # used by part 2 (gate watcher)
+
+tirion:
+  model: claude-sonnet-5-5
+  reasoningEffort: medium
+  maxModelRequests: 30
+  timeoutSeconds: 1200
+  allowNetwork: registry.npmjs.org
