@@ -314,6 +314,8 @@ const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
 /** The only labels that leave the reader: the ones the checks use to name a workload. */
 const KEPT_LABELS = ["app", "app.kubernetes.io/name", "k8s-app", "pod-template-hash"];
+/** Kept as present-or-not, the value hidden: they mark a personal workload. */
+const OWNER_LABELS = ["nst.io/owner", "owner"];
 
 const CERTIFICATES = { group: "cert-manager.io", version: "v1", plural: "certificates" };
 const FLEET = { group: "fleet.cattle.io", version: "v1alpha1" };
@@ -454,7 +456,11 @@ function pickMeta(meta: V1ObjectMeta | undefined) {
     namespace: meta?.namespace,
     creationTimestamp: meta?.creationTimestamp,
     deletionTimestamp: meta?.deletionTimestamp,
-    labels: Object.fromEntries(KEPT_LABELS.filter((key) => key in labels).map((key) => [key, labels[key]])),
+    labels: {
+      ...Object.fromEntries(KEPT_LABELS.filter((key) => key in labels).map((key) => [key, labels[key]])),
+      // Only that an owner label exists. Its value is a person's name and never leaves the cluster.
+      ...Object.fromEntries(OWNER_LABELS.filter((key) => key in labels).map((key) => [key, "set"])),
+    },
     ownerReferences: meta?.ownerReferences?.map((owner) => ({ kind: owner.kind, name: owner.name })),
   };
 }

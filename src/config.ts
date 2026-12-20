@@ -39,6 +39,12 @@ const clusterSchema = z.strictObject({
     .regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes")
     .nullable()
     .default("s-"),
+  /**
+   * Exact namespaces whose workloads are all personal (for example `apps`, where students run apps
+   * named `<github-login>-<app>`). Treated like student namespaces: counts only in public. A workload
+   * with the label `nst.io/owner` or `owner` is personal in any namespace.
+   */
+  userNamespaces: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes")).default([]),
 });
 
 /** Defaults come from docs/PLAN.md. */

@@ -16,6 +16,9 @@ clusters:
     # Optional. Namespaces that start with this are students' (default s-; null switches it off). Their runs
     # are reported as counts only; the per-namespace detail goes to $DATA_DIR/private and USER_RUN_WEBHOOK_URL.
     userNamespacePrefix: s-
+    # Optional. Exact namespaces whose workloads are all personal (named after a person), handled like the above.
+    # A workload with the label nst.io/owner or owner is personal in any namespace.
+    userNamespaces: []
 
 # Sites to probe. An entry is a URL, or { url, cluster } to say which cluster serves it. A cluster problem
 # (node not ready, tunnel down, ...) is only blamed for the sites of that cluster; a site with no cluster is never blamed on one.

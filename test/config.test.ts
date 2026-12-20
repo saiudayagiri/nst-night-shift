@@ -50,7 +50,7 @@ const defaultPulse = {
   // The defaults have their own test below.
   journeys: expect.any(Array) as unknown,
 };
-const userPrefix = { userNamespacePrefix: "s-" };
+const userPrefix = { userNamespacePrefix: "s-", userNamespaces: [] };
 const defaultSchedule = { tickMinutes: 30, timeZone: "Asia/Kolkata", quietHours: { start: "22:00", end: "07:00" } };
 
 describe("parseConfig", () => {

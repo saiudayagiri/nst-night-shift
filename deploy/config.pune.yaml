@@ -11,6 +11,10 @@ data:
       - name: pune
         kubeconfig: in-cluster
         userNamespacePrefix: s-
+        # Students also run apps in the shared namespace `apps` (deployment/apps/<github-login>-<app>): the name is a login,
+        # so these workloads are personal: counts only in public, detail in $DATA_DIR/private. A workload with the
+        # label nst.io/owner or owner is personal in any namespace.
+        userNamespaces: [apps]
       # Example: a second cluster read through a read-only (`view`) kubeconfig kept in a Secret (see deploy/README.md):
       # - { name: rishihood, kubeconfig: /etc/night-shift/kube/rishihood/kubeconfig, userNamespacePrefix: s- }
     # How a person gets a shell with kubectl on each cluster (shown in the issues' check steps).

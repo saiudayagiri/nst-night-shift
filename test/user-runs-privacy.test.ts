@@ -155,6 +155,95 @@ describe("user runs: privacy", () => {
   });
 });
 
+describe("personal workloads outside student namespaces: privacy", () => {
+  const waiting = (reason: string) => [{ name: "c", image: "ghcr.io/x/y:1", restartCount: 50, state: { waiting: { reason } } }];
+  const NAMES = /alice123|bob456|carol-train|dave-worker/;
+
+  beforeEach(() => {
+    world.cluster.pods = [
+      { metadata: { namespace: "apps", name: "alice123-kortex-7d9f", creationTimestamp: ago(600) }, status: { phase: "Running", containerStatuses: waiting("ImagePullBackOff") } },
+      { metadata: { namespace: "apps", name: "bob456-api-1", creationTimestamp: ago(600) }, status: { phase: "Running", containerStatuses: waiting("CrashLoopBackOff") } },
+      // Not a student namespace, but the pod carries an owner label.
+      { metadata: { namespace: "research", name: "carol-train-1", creationTimestamp: ago(600), labels: { "nst.io/owner": "set" } }, status: { phase: "Running", containerStatuses: waiting("CrashLoopBackOff") } },
+      // A neighbour without a label is a normal finding.
+      { metadata: { namespace: "research", name: "shared-tool-1", creationTimestamp: ago(600) }, status: { phase: "Running", containerStatuses: waiting("CrashLoopBackOff") } },
+    ];
+    world.cluster.events = [];
+    world.cluster.deployments = [
+      { metadata: { namespace: "apps", name: "alice123-kortex" }, spec: { replicas: 1 }, status: { availableReplicas: 0 } },
+      { metadata: { namespace: "research", name: "dave-worker", labels: { owner: "set" } }, spec: { replicas: 1 }, status: { availableReplicas: 0 } },
+    ];
+  });
+
+  function personalCrew(): ReturnType<typeof buildCrew> {
+    const config = { ...world.config, clusters: world.config.clusters.map((cluster) => ({ ...cluster, userNamespaces: ["apps"] })) };
+    return buildCrew({
+      ...world.options(),
+      config,
+      dataDir,
+      model: functionModel({
+        id: MODEL_ID,
+        respond: (request) => {
+          const content = request.messages.at(-1)?.content;
+          prompts.push(typeof content === "string" ? content : "");
+          return JSON.stringify({ findings: [] });
+        },
+      }),
+    });
+  }
+
+  it("never lets a personal workload name reach GitHub, a title, the report or the model, but counts and private detail exist", async () => {
+    const night = personalCrew();
+    const result = await night.runTick(newTick(T0));
+    expect(result.error).toBeUndefined();
+    const findings = result.outcome?.findings ?? [];
+
+    expect(findings.filter((finding) => finding.kind === "user-run-stopped").map((finding) => finding.detail)).toEqual([
+      "5 user runs stopped on pune since the last tick: crash-looping 2, deployment degraded 2, image pull failing 1",
+    ]);
+    // Only the unlabelled neighbour stays a normal finding, and nothing else about personal workloads.
+    expect(findings.filter((finding) => ["pod-crashloop", "image-pull", "deployment-degraded"].includes(finding.kind)).map((finding) => finding.subject)).toEqual([
+      "pod/research/shared-tool-1",
+    ]);
+    expect(JSON.stringify(findings)).not.toMatch(NAMES);
+
+    const report = await night.runReport(reportNow(new Date(T0 + 60_000), world.config.schedule.timeZone));
+    expect(report.outcome).toBe("posted");
+    expect(world.github.issues.map((issue) => issue.title)).toContain("User runs stopped: user-runs/pune (pune)");
+    for (const text of [everythingOnGitHub(), report.text, JSON.stringify(result.outcome), prompts.join("\n"), allFiles(join(dataDir, "clerk")).map((file) => readFileSync(file, "utf8")).join("\n")]) {
+      expect(text).not.toMatch(NAMES);
+    }
+    expect(world.github.issues.some((issue) => issue.comments.length > 0)).toBe(true);
+
+    const lines = readFileSync(privateFile(dataDir, new Date(T0)), "utf8").trim().split("\n").map((line) => JSON.parse(line) as UserRun);
+    expect(lines.map((line) => `${line.namespace}/${line.name}: ${line.reason}`).sort()).toEqual([
+      "apps/alice123-kortex-7d9f: image pull failing",
+      "apps/alice123-kortex: deployment degraded",
+      "apps/bob456-api-1: crash-looping",
+      "research/carol-train-1: crash-looping",
+      "research/dave-worker: deployment degraded",
+    ]);
+    expect(lines.every((line) => line.detail !== undefined && line.advice !== "")).toBe(true);
+    const runLog = allFiles(join(dataDir, "runlog")).map((file) => readFileSync(file, "utf8")).join("\n");
+    expect(runLog).not.toMatch(NAMES);
+  });
+});
+
+describe("Night Shift's own namespace at start", () => {
+  it("files nothing about night-shift in the first 10 minutes, and the usual after that", async () => {
+    world.cluster.pods = [
+      { metadata: { namespace: "night-shift", name: "ollama-0", creationTimestamp: new Date(Date.now() - 600_000).toISOString() }, status: { phase: "Running", containerStatuses: [{ name: "c", restartCount: 9, state: { waiting: { reason: "CrashLoopBackOff" } } }] } },
+    ];
+    world.cluster.events = [];
+    world.cluster.deployments = [];
+    const night = crew();
+    const crashes = (tickAt: number) =>
+      night.runTick(newTick(tickAt)).then((result) => result.outcome?.findings.filter((finding) => finding.subject === "pod/night-shift/ollama-0").length);
+    expect(await crashes(Date.now() + 60_000)).toBe(0);
+    expect(await crashes(Date.now() + 11 * 60_000)).toBe(1);
+  });
+});
+
 describe("user-run sink", () => {
   const run = (key: string): UserRun => ({ key, cluster: "c", namespace: "s-x", name: "p", kind: "user-run-stopped", reason: "OOMKilled", advice: "more memory", at: new Date(T0).toISOString() });
   const log = { info: () => undefined, warn: () => undefined };

@@ -19,7 +19,7 @@ import {
   type RawPVC,
   type RawTermination,
 } from "../tools/k8s.ts";
-import { userRunFindings, userRunsOf, withoutUserNamespaces, type UserRun } from "./user-runs.ts";
+import { personalRun, splitPersonal, userRunFindings, userRunsOf, type UserRun, type UserRunReason } from "./user-runs.ts";
 
 /**
  * The Cluster Scout's rules. Plain code turns what a ClusterReader returned into Findings;
@@ -94,6 +94,8 @@ export interface ClusterCheckContext {
    * Without it nothing is treated as a user namespace.
    */
   readonly userNamespacePrefix?: string;
+  /** Namespaces whose workloads are all personal (for example `apps`), like a student namespace but not named by a prefix. */
+  readonly userNamespaces?: readonly string[];
   /** How far back a stopped user run counts: one tick interval. Default: 30 minutes. */
   readonly userRunWindowMs?: number;
   /** Gets the user runs, with their namespaces. It is for `$DATA_DIR/private` and the webhook, never for a Finding. */
@@ -790,6 +792,38 @@ export function checkCertificates(ingressTLS: readonly IngressTLS[], context: Cl
 
 // --- one cluster ---
 
+/** How a generic finding of a personal workload is told in the private run, and which public count it joins. */
+const PERSONAL_REASONS: Readonly<Partial<Record<ClusterFindingKind, UserRunReason>>> = {
+  "image-pull": "image pull failing",
+  "pod-crashloop": "crash-looping",
+  "oom-killed": "OOMKilled",
+  "pod-pending": "pending too long",
+  "deployment-degraded": "deployment degraded",
+  "pod-restarts": "restarting often",
+};
+
+/**
+ * The generic pod, OOM and Deployment rules over personal workloads, as private runs. The Findings
+ * the rules make name the workload, so they are never returned: only the run (private) is kept,
+ * and any kind that has no count is dropped.
+ */
+function personalRuns(snapshot: ClusterSnapshot, context: ClusterCheckContext): UserRun[] {
+  const pods = snapshot.pods ?? [];
+  const podFindings = checkPods(pods, snapshot.events ?? [], context);
+  const seen = new Set(podFindings.map((found) => found.fingerprint));
+  const found = [...podFindings, ...checkOomKills(pods, context).filter((item) => !seen.has(item.fingerprint)), ...checkDeployments(snapshot.deployments ?? [], context)];
+  const runs = new Map<string, UserRun>();
+  for (const item of found) {
+    const reason = PERSONAL_REASONS[item.kind as ClusterFindingKind];
+    const [, namespace, ...name] = item.subject.split("/");
+    if (reason !== undefined && namespace !== undefined && name.length > 0) {
+      const run = personalRun(context.cluster, context.now, namespace, name.join("/"), item.kind === "pod-pending" ? "user-run-waiting" : "user-run-stopped", reason, item.detail);
+      runs.set(run.key, run);
+    }
+  }
+  return [...runs.values()];
+}
+
 /** Every rule over one snapshot. */
 export function clusterFindings(snapshot: ClusterSnapshot, context: ClusterCheckContext): Finding[] {
   const pods = snapshot.pods ?? [];
@@ -861,7 +895,7 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     read("ingress TLS", () => reader.listIngressTLS()),
     read("deployments", () => reader.listDeployments()),
     readIf(watchesCronJobs, "cronjobs", () => reader.listCronJobs()),
-    readIf(watchesCronJobs || prefix !== undefined, "jobs", () => reader.listJobs()),
+    readIf(watchesCronJobs || prefix !== undefined || (context.userNamespaces ?? []).length > 0, "jobs", () => reader.listJobs()),
     Promise.all(
       selectors.map(async ({ namespace, labelSelector }): Promise<LogSignalReading | undefined> => {
         const result = await read(`logs of ${namespace}/${labelSelector}`, () => reader.readLogSignals({ namespace, labelSelector, patterns }));
@@ -886,13 +920,14 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
   }
 
   const snapshot = { nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logSignals };
-  let userFindings: Finding[] = [];
-  if (prefix !== undefined) {
-    const runs = userRunsOf(snapshot, { cluster: context.cluster, prefix, now: context.now, windowMs: context.userRunWindowMs ?? 30 * MINUTE_MS });
-    context.onUserRuns?.(runs);
-    userFindings = userRunFindings(runs, context);
-  }
-  const findings = [...clusterFindings(prefix === undefined ? snapshot : withoutUserNamespaces(snapshot, prefix), context), ...userFindings];
+  // Personal workloads never reach the generic rules: they become counts here and detail in the private sink.
+  const { rest, personal } = splitPersonal(snapshot, { prefix, namespaces: context.userNamespaces });
+  const runs = [
+    ...(prefix === undefined ? [] : userRunsOf(snapshot, { cluster: context.cluster, prefix, now: context.now, windowMs: context.userRunWindowMs ?? 30 * MINUTE_MS })),
+    ...personalRuns(personal, context),
+  ];
+  context.onUserRuns?.(runs);
+  const findings = [...clusterFindings(rest, context), ...userRunFindings(runs, context)];
   if (failures.length > 0) {
     findings.unshift(
       finding(

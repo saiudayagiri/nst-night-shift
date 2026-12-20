@@ -392,8 +392,13 @@ export function crewFromEnv(
  * Builds the crew. Build it the same way in the process that starts a tick and in the one that
  * continues it: a checkpoint holds data, and the steps, the agents and the model id come from here.
  */
+/** Night Shift's own namespace, and how long after the start its problems (Ollama starting) are not filed. */
+const OWN_NAMESPACE = "night-shift";
+const OWN_STARTUP_MS = 10 * 60_000;
+
 export function buildCrew(options: CrewOptions): Crew {
   const { config } = options;
+
   const dataDir = options.dataDir ?? defaultDataDir();
   const log = options.log ?? createRunLog({ dataDir, ...(options.now === undefined ? {} : { now: options.now }) });
   const history = fileHistory({ dataDir, log });
@@ -761,6 +766,12 @@ interface Checks {
 }
 
 function createChecks(options: CrewOptions, history: History, deployStore: DeployStore, where: { dataDir: string; userRuns: UserRunSink }): Checks {
+  const startedAt = Date.now();
+  /** A finding about our own namespace in the first 10 minutes after the start. Subjects read `<type>/<namespace>/...`. */
+  const inOwnStartup = (found: { subject: string }, now: Date): boolean => {
+    const age = now.getTime() - startedAt;
+    return age >= 0 && age < OWN_STARTUP_MS && found.subject.split("/")[1] === OWN_NAMESPACE;
+  };
   const { config } = options;
   const readers = new Map<string, ClusterReader>();
   function readerOf(cluster: ClusterConfig): ClusterReader {
@@ -884,14 +895,11 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
       thresholds: config.thresholds,
       ...(anHourAgo === undefined ? {} : { restartsAnHourAgo: anHourAgo.counts }),
       ...diagnosticsOf(config.diagnostics, target.name),
-      ...(target.userNamespacePrefix === null
-        ? {}
-        : {
-            userNamespacePrefix: target.userNamespacePrefix,
-            userRunWindowMs: config.schedule.tickMinutes * 60_000,
-            onUserRuns: (found: readonly UserRun[]) => void runs.push(...found),
-          }),
-    });
+      ...(target.userNamespacePrefix === null ? {} : { userNamespacePrefix: target.userNamespacePrefix }),
+      userNamespaces: target.userNamespaces,
+      userRunWindowMs: config.schedule.tickMinutes * 60_000,
+      onUserRuns: (found: readonly UserRun[]) => void runs.push(...found),
+    }).then((all) => all.filter((found) => !inOwnStartup(found, now)));
     if (save) {
       await where.userRuns.record(runs, now);
     }

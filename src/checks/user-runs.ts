@@ -15,8 +15,19 @@ export const DEFAULT_USER_NAMESPACE_PREFIX = "s-";
 /** A pod Pending longer than this is `user-run-waiting`. */
 export const USER_RUN_WAITING_MINUTES = 30;
 
-export type StoppedReason = "job failed" | "deadline exceeded" | "OOMKilled" | "evicted" | "preempted" | "node down" | "no replicas available";
-export type WaitingReason = "waiting for GPU" | "waiting for quota" | "waiting for room";
+export type StoppedReason =
+  | "job failed"
+  | "deadline exceeded"
+  | "OOMKilled"
+  | "evicted"
+  | "preempted"
+  | "node down"
+  | "no replicas available"
+  | "image pull failing"
+  | "crash-looping"
+  | "restarting often"
+  | "deployment degraded";
+export type WaitingReason = "waiting for GPU" | "waiting for quota" | "waiting for room" | "pending too long";
 export type UserRunReason = StoppedReason | WaitingReason;
 
 /** What to tell the student. Each starts from the reason, never from a fault of theirs. */
@@ -31,6 +42,11 @@ const ADVICE: Readonly<Record<UserRunReason, string>> = {
   "waiting for GPU": "It asks for more GPUs than any machine has (every machine has one 24 GB card). Ask for at most 1 card.",
   "waiting for quota": "The quota of this account is used up. Stop a run you no longer need, or ask an admin.",
   "waiting for room": "No machine has free room for it yet. Wait for a run to finish, or ask for less.",
+  "image pull failing": "Kubernetes can't pull the image. Check the image name and tag, and that the image is public or has a pull secret.",
+  "crash-looping": "A container keeps crashing. Read its logs in the dashboard, fix the error and start it again.",
+  "restarting often": "A container restarted many times in the last hour. Read its logs and check its memory and health checks.",
+  "deployment degraded": "Fewer replicas are running than asked for. Check its pods and logs.",
+  "pending too long": "The pod has been Pending longer than expected. Check the resources it asks for, or wait for room.",
 };
 
 /** One stopped or waiting run. It names a namespace: it must never reach GitHub. */
@@ -45,6 +61,19 @@ export interface UserRun {
   readonly advice: string;
   /** ISO time of the event. For a waiting run, the time of the tick that saw it. */
   readonly at: string;
+  /** Private detail of a personal workload (the generic rule's text). Names pods and images: never public. */
+  readonly detail?: string;
+}
+
+/** Which workloads are personal: namespaces `<prefix>…`, the listed namespaces, and anything with an owner label. */
+export interface UserScope {
+  readonly prefix?: string | undefined;
+  readonly namespaces?: readonly string[] | undefined;
+}
+
+/** One problem of a personal workload outside the student namespaces (`apps`, owner label). */
+export function personalRun(cluster: string, now: Date, namespace: string, name: string, kind: UserRun["kind"], reason: UserRunReason, detail: string): UserRun {
+  return { key: `${cluster}/${namespace}/${name}/${reason}`, cluster, namespace, name, kind, reason, advice: ADVICE[reason], at: now.toISOString(), detail };
 }
 
 export interface UserRunSnapshot {
@@ -66,22 +95,65 @@ export function isUserNamespace(namespace: string | undefined, prefix: string): 
   return prefix !== "" && namespace?.startsWith(prefix) === true;
 }
 
-/** The snapshot's lists without the objects of user namespaces. A list that is not there stays not there. */
-export function withoutUserNamespaces<T extends Partial<Record<"pods" | "events" | "pvcs" | "deployments" | "jobs" | "ingressTLS", readonly unknown[] | undefined>>>(
-  snapshot: T,
-  prefix: string,
-): T {
-  const outside = (namespace: string | undefined): boolean => !isUserNamespace(namespace, prefix);
-  const metaOf = (item: unknown): string | undefined => (item as { metadata?: { namespace?: string } }).metadata?.namespace;
-  return {
-    ...snapshot,
-    pods: snapshot.pods?.filter((item) => outside(metaOf(item))),
-    pvcs: snapshot.pvcs?.filter((item) => outside(metaOf(item))),
-    deployments: snapshot.deployments?.filter((item) => outside(metaOf(item))),
-    jobs: snapshot.jobs?.filter((item) => outside(metaOf(item))),
-    events: snapshot.events?.filter((item) => outside((item as RawEvent).involvedObject?.namespace)),
-    ingressTLS: snapshot.ingressTLS?.filter((item) => outside((item as { namespace?: string }).namespace)),
+interface Meta {
+  namespace?: string;
+  name?: string;
+  labels?: Record<string, string>;
+  ownerReferences?: { kind?: string; name?: string }[];
+}
+
+const OWNER_LABELS = ["nst.io/owner", "owner"];
+const metaOf = (item: unknown): Meta => (item as { metadata?: Meta }).metadata ?? {};
+const hasOwnerLabel = (meta: Meta): boolean => OWNER_LABELS.some((label) => meta.labels !== undefined && label in meta.labels);
+
+type Lists = Partial<Record<"pods" | "events" | "pvcs" | "deployments" | "jobs" | "ingressTLS", readonly unknown[] | undefined>>;
+
+/**
+ * Splits a snapshot. `rest` has nothing personal: no student namespace, no listed namespace, no
+ * workload with an owner label (also a pod of a Deployment that has one). `personal` has the
+ * workloads that are personal but not in a student namespace (`userRunsOf` has those); the
+ * generic rules run on it and their Findings become private runs. A list that is not there stays not there.
+ */
+export function splitPersonal<T extends Lists>(snapshot: T, scope: UserScope): { rest: T; personal: T } {
+  const prefix = scope.prefix ?? "";
+  const listed = new Set(scope.namespaces ?? []);
+  const labeled = new Set((snapshot.deployments ?? []).map(metaOf).filter(hasOwnerLabel).map((meta) => `${meta.namespace ?? ""}/${meta.name ?? ""}`));
+  const classify = (item: unknown): "student" | "personal" | "rest" => {
+    const meta = metaOf(item);
+    if (isUserNamespace(meta.namespace, prefix)) {
+      return "student";
+    }
+    const owner = meta.ownerReferences?.[0];
+    const hash = meta.labels?.["pod-template-hash"];
+    const deployment =
+      owner?.kind === "ReplicaSet" && owner.name !== undefined && hash !== undefined && owner.name.endsWith(`-${hash}`) ? owner.name.slice(0, -(hash.length + 1)) : undefined;
+    return (meta.namespace !== undefined && listed.has(meta.namespace)) || hasOwnerLabel(meta) || (deployment !== undefined && labeled.has(`${meta.namespace ?? ""}/${deployment}`))
+      ? "personal"
+      : "rest";
   };
+  const byNamespace = (namespace: string | undefined): "student" | "personal" | "rest" =>
+    isUserNamespace(namespace, prefix) ? "student" : namespace !== undefined && listed.has(namespace) ? "personal" : "rest";
+  const pick = <I>(items: readonly I[] | undefined, which: "personal" | "rest", sort: (item: I) => "student" | "personal" | "rest") =>
+    items?.filter((item) => sort(item) === which);
+  const side = (which: "personal" | "rest"): T => ({
+    ...snapshot,
+    pods: pick(snapshot.pods, which, classify),
+    deployments: pick(snapshot.deployments, which, classify),
+    jobs: pick(snapshot.jobs, which, classify),
+    pvcs: pick(snapshot.pvcs, which, (item) => (which === "personal" ? "student" : byNamespace(metaOf(item).namespace))),
+    ingressTLS: pick(snapshot.ingressTLS, which, (item) => (which === "personal" ? "student" : byNamespace((item as { namespace?: string }).namespace))),
+    // Events only add words to a pod's detail. The personal side may see all but the students'.
+    events: snapshot.events?.filter((item) => {
+      const kind = byNamespace((item as RawEvent).involvedObject?.namespace);
+      return which === "personal" ? kind !== "student" : kind === "rest";
+    }),
+  });
+  return { rest: side("rest"), personal: side("personal") };
+}
+
+/** The snapshot's lists without the objects of user namespaces. A list that is not there stays not there. */
+export function withoutUserNamespaces<T extends Lists>(snapshot: T, prefix: string): T {
+  return splitPersonal(snapshot, { prefix }).rest;
 }
 
 // --- reading the objects ---
