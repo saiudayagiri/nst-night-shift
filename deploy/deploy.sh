@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Deploys the commit at HEAD to the Rishihood k3s cluster through `ssh nst-rn1 'sudo -n k3s kubectl ...'`.
+# Deploys the commit at HEAD to a target cluster: TARGET=rishihood (default; `ssh nst-rn1 'sudo -n k3s kubectl ...'`)
+# or TARGET=pune (`ssh nst-cluster kubectl ...`). See deploy/target.sh.
 # Refuses when the working tree is dirty or HEAD is not pushed. DRY=1: --dry-run=server, nothing changes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-KUBECTL_REMOTE=${KUBECTL_REMOTE:-"sudo -n k3s kubectl"}
-HOST=${NST_HOST:-nst-rn1}
+# shellcheck source=deploy/target.sh
+. deploy/target.sh
 
 kubectl_apply() {
   # shellcheck disable=SC2029
@@ -33,14 +34,14 @@ if [ "${DRY:-}" = "1" ]; then
   echo "dry run (server side): nothing will change"
 fi
 
-echo "deploying $REF"
+echo "deploying $REF to $TARGET (node $NODE)"
 # Order matters: namespace first, then what lives in it. The Deployment gets the commit to fetch.
 kubectl_apply < deploy/namespace.yaml
 kubectl_apply < deploy/rbac.yaml
-kubectl_apply < deploy/config.yaml
+kubectl_apply < "$CONFIG"
 kubectl_apply < deploy/pvc.yaml
-kubectl_apply < deploy/ollama.yaml
-sed "s/NIGHT_SHIFT_REF_PLACEHOLDER/$REF/" deploy/deployment.yaml | kubectl_apply
+for_target deploy/ollama.yaml | kubectl_apply
+for_target deploy/deployment.yaml | sed "s/NIGHT_SHIFT_REF_PLACEHOLDER/$REF/" | kubectl_apply
 
 if [ "${DRY:-}" = "1" ]; then
   exit 0
@@ -49,5 +50,5 @@ kubectl_remote -n night-shift rollout status deployment/night-shift --timeout=60
 echo
 echo "The model is pulled once, by hand (it is the only download; skip it if qwen2.5:3b is already on the PVC):"
 echo "  ssh $HOST '$KUBECTL_REMOTE -n night-shift delete job ollama-pull --ignore-not-found'"
-echo "  ssh $HOST '$KUBECTL_REMOTE apply -f -' < deploy/ollama-pull.yaml"
+echo "  TARGET=$TARGET; sed 's|hostname: node3|hostname: $NODE|' deploy/ollama-pull.yaml | ssh $HOST '$KUBECTL_REMOTE apply -f -'"
 echo "  ssh $HOST '$KUBECTL_REMOTE -n night-shift logs -f job/ollama-pull'"

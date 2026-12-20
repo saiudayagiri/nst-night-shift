@@ -1,0 +1,63 @@
+# The Pune target (TARGET=pune): ConfigMap night-shift-config, mounted at /etc/night-shift. No secrets here (tokens come from the Secret night-shift-secrets).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: night-shift-config
+  namespace: night-shift
+data:
+  config.yaml: |
+    clusters:
+      # The cluster Night Shift runs in, read with the pod's own ServiceAccount (the `view` ClusterRole).
+      - name: pune
+        kubeconfig: in-cluster
+        userNamespacePrefix: s-
+      # Example: a second cluster read through a read-only (`view`) kubeconfig kept in a Secret (see deploy/README.md):
+      # - { name: rishihood, kubeconfig: /etc/night-shift/kube/rishihood/kubeconfig, userNamespacePrefix: s- }
+    # How a person gets a shell with kubectl on each cluster (shown in the issues' check steps).
+    access:
+      pune: "ssh nst-cluster, then kubectl"
+      rishihood: "ssh nst-rn1, then sudo -n k3s kubectl"
+    urls:
+      # `label` is the name the morning report uses.
+      - { url: https://os.nstsdc.org, cluster: pune, label: Tracker }
+      - { url: https://cluster.nstsdc.org, cluster: pune, label: Pune dashboard }
+      - { url: https://cluster.airis.org.in, cluster: rishihood, label: Rishihood dashboard }
+      - { url: https://memory.airis.org.in, cluster: rishihood, label: Team Memory }
+    pulseSeconds: 30
+    # Light on the fragile tracker (os.nstsdc.org): only its health route is pulsed, and its journeys run every 5 minutes.
+    pulseUrls:
+      - https://cluster.airis.org.in
+      - https://cluster.nstsdc.org
+      - https://os.nstsdc.org/api/health
+    # Slow requests are filed once per host (night-shift issue `Slow request: host/<host>`), with a table of its journeys.
+    journeys:
+      - { name: tracker-home, label: Tracker home page, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 300 }
+      - { name: tracker-leaderboard-api, label: Leaderboard API, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune, everySeconds: 300 }
+      - { name: tracker-organizations, label: Organizations page, url: "https://os.nstsdc.org/organizations", cluster: pune, everySeconds: 300 }
+      - { name: tracker-contributors, label: Contributors page, url: "https://os.nstsdc.org/contributors", cluster: pune, everySeconds: 300 }
+      - { name: pune-dashboard, label: Pune dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
+      - { name: rishihood-dashboard, label: Rishihood dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
+      - { name: memory-airis, label: Team Memory, url: "https://memory.airis.org.in", cluster: rishihood }
+    repo: nst-sdc/Open-Source-Tracker-NST
+    issuesRepo: saiudayagiri/nst-night-shift
+    tracker:
+      url: https://os.nstsdc.org
+      cluster: pune
+    diagnostics:
+      # The tracker runs in this cluster (namespace opensource-tracker): its refresh CronJob and pod logs are read.
+      cluster: pune
+      cronJobs:
+        - { cluster: pune, namespace: opensource-tracker, name: opensource-tracker-refresh }
+      logs:
+        selectors:
+          - { cluster: pune, namespace: opensource-tracker, labelSelector: app=opensource-tracker }
+      refreshWorkflow: Incremental Cache Refresh
+    # The tracker's deploy (Open-Source-Tracker-NST, namespace opensource-tracker) runs in this cluster.
+    deployTargets:
+      - repo: nst-sdc/Open-Source-Tracker-NST
+        workflow: Build, push and roll out
+        manifestPath: k8s/02-deployment.yaml
+        cluster: pune
+        namespace: opensource-tracker
+        deployment: opensource-tracker
+        url: https://os.nstsdc.org

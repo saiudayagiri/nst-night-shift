@@ -184,7 +184,7 @@ describe("chaos.sh", () => {
     expect(statSync(new URL("chaos.sh", dir)).mode & 0o111).not.toBe(0);
     execFileSync("bash", ["-n", new URL("chaos.sh", dir).pathname]);
     const text = read("chaos.sh");
-    for (const word of ["up)", "check)", "down)", "sudo -n k3s kubectl", "nst-rn1", "--ignore-not-found"]) {
+    for (const word of ["up)", "check)", "down)", "deploy/target.sh", "$KUBECTL_REMOTE", "--ignore-not-found"]) {
       expect(text).toContain(word);
     }
   });

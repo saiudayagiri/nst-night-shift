@@ -3,9 +3,11 @@
 # checkpoint without duplicating issues. Prints the open night-shift issue count before and after (needs `gh`, logged in,
 # or GITHUB_TOKEN; ISSUES_REPO defaults to the config's issuesRepo).
 set -euo pipefail
-HOST=${NST_HOST:-nst-rn1}
+cd "$(dirname "$0")/.."
+# shellcheck source=deploy/target.sh
+. deploy/target.sh
 ISSUES_REPO=${ISSUES_REPO:-saiudayagiri/nst-night-shift}
-K="ssh $HOST sudo -n k3s kubectl -n night-shift"
+K="ssh $HOST $KUBECTL_REMOTE -n night-shift"
 
 count_issues() {
   gh issue list --repo "$ISSUES_REPO" --label night-shift --state open --limit 500 --json number --jq length

@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAllDocuments, parse } from "yaml";
 import { parseConfig } from "../src/config.ts";
@@ -7,6 +9,7 @@ import { parseConfig } from "../src/config.ts";
 const dir = new URL("../deploy/", import.meta.url);
 const files = readdirSync(dir).sort();
 const manifests = files.filter((name) => name.endsWith(".yaml"));
+const PUNE_CONFIG = "config.pune.yaml";
 
 interface Doc {
   kind: string;
@@ -21,7 +24,7 @@ function docsOf(name: string): Doc[] {
   }
   return documents.map((document) => document.toJS() as Doc);
 }
-const all = manifests.flatMap((name) => docsOf(name).map((doc) => ({ name, doc })));
+const all = manifests.filter((name) => name !== PUNE_CONFIG).flatMap((name) => docsOf(name).map((doc) => ({ name, doc })));
 const CLUSTER_SCOPED = new Set(["Namespace", "ClusterRoleBinding", "ClusterRole"]);
 
 function first<T>(list: readonly T[]): T {
@@ -48,7 +51,7 @@ function nightShift(kind: string): Doc | undefined {
 
 describe("deploy manifests", () => {
   it("parse, and every namespaced object is in night-shift", () => {
-    expect(manifests).toEqual(["config.yaml", "deployment.yaml", "namespace.yaml", "ollama-pull.yaml", "ollama.yaml", "pvc.yaml", "rbac.yaml"]);
+    expect(manifests).toEqual(["config.pune.yaml", "config.yaml", "deployment.yaml", "namespace.yaml", "ollama-pull.yaml", "ollama.yaml", "pvc.yaml", "rbac.yaml"]);
     for (const { name, doc } of all) {
       expect(doc.kind, name).toBeTruthy();
       if (!CLUSTER_SCOPED.has(doc.kind)) {
@@ -223,7 +226,7 @@ describe("deploy scripts", () => {
   const scripts = files.filter((name) => name.endsWith(".sh"));
 
   it("are executable bash scripts that parse", () => {
-    expect(scripts).toEqual(["deploy.sh", "logs.sh", "pull-the-plug.sh", "secrets.sh"]);
+    expect(scripts).toEqual(["deploy.sh", "logs.sh", "pull-the-plug.sh", "secrets.sh", "target.sh"]);
     for (const name of scripts) {
       expect(statSync(new URL(name, dir)).mode & 0o111, name).not.toBe(0);
       execFileSync("bash", ["-n", new URL(name, dir).pathname]);
@@ -251,4 +254,86 @@ describe("deploy scripts", () => {
   function shellcheck(): void {
     execFileSync("shellcheck", scripts.map((name) => new URL(name, dir).pathname));
   }
+});
+
+function targetVars(target: string, extra: Record<string, string> = {}): Record<string, string> {
+  const out = execFileSync(
+    "bash",
+    ["-c", '. deploy/target.sh; printf "%s\\n" "$HOST" "$KUBECTL_REMOTE" "$NODE" "$CONFIG" "$CLUSTER"'],
+    { cwd: new URL("../", import.meta.url).pathname, env: { PATH: process.env.PATH ?? "", TARGET: target, ...extra }, encoding: "utf8" },
+  ).split("\n");
+  return { host: out[0] ?? "", kubectl: out[1] ?? "", node: out[2] ?? "", config: out[3] ?? "", cluster: out[4] ?? "" };
+}
+
+describe("deploy targets", () => {
+  it("has a table: rishihood is the default, pune uses nst-cluster, plain kubectl and nst-n7", () => {
+    const rishihood = { host: "nst-rn1", kubectl: "sudo -n k3s kubectl", node: "node3", config: "deploy/config.yaml", cluster: "rishihood" };
+    expect(targetVars("rishihood")).toEqual(rishihood);
+    expect(targetVars("")).toEqual(rishihood);
+    expect(targetVars("pune")).toEqual({ host: "nst-cluster", kubectl: "kubectl", node: "nst-n7", config: "deploy/config.pune.yaml", cluster: "pune" });
+    expect(() => targetVars("mars")).toThrow();
+  });
+
+  it("never picks nst-n8..nst-n11", () => {
+    const text = readFileSync(new URL("target.sh", dir), "utf8");
+    for (const target of ["rishihood", "pune"]) {
+      expect(targetVars(target).node).not.toMatch(/^nst-n(8|9|10|11)$/);
+    }
+    expect(text).toMatch(/nst-n8 \| nst-n9 \| nst-n10 \| nst-n11\)/);
+    expect(text.match(/NODE=/g)).toHaveLength(2);
+  });
+
+  it("replaces the nodeSelector in every manifest that pins node3", () => {
+    for (const name of ["deployment.yaml", "ollama.yaml", "ollama-pull.yaml"]) {
+      const out = execFileSync("bash", ["-c", `. deploy/target.sh; for_target deploy/${name}`], {
+        cwd: new URL("../", import.meta.url).pathname,
+        env: { PATH: process.env.PATH ?? "", TARGET: "pune" },
+        encoding: "utf8",
+      });
+      expect(out, name).toContain("kubernetes.io/hostname: nst-n7");
+      expect(out, name).not.toMatch(/hostname: node3/);
+    }
+  });
+
+  it("has a config.pune.yaml the program accepts, with the in-cluster cluster named pune and the tracker checks on", () => {
+    const [doc] = docsOf(PUNE_CONFIG) as unknown as { kind: string; metadata: { name: string; namespace: string }; data: Record<string, string> }[];
+    expect(doc?.metadata).toEqual({ name: "night-shift-config", namespace: "night-shift" });
+    const config = parseConfig(parse(doc?.data["config.yaml"] ?? ""), PUNE_CONFIG);
+    expect(config.clusters.map((cluster) => [cluster.name, cluster.kubeconfig, cluster.userNamespacePrefix])).toEqual([["pune", "in-cluster", "s-"]]);
+    expect(config.access?.pune).toBe("ssh nst-cluster, then kubectl");
+    expect(config.urlClusters["https://cluster.airis.org.in"]).toBe("rishihood");
+    expect(config.pulseUrls).toContain("https://cluster.airis.org.in");
+    expect(config.diagnostics.cronJobs).toEqual([expect.objectContaining({ cluster: "pune", namespace: "opensource-tracker", name: "opensource-tracker-refresh" })]);
+    expect(config.deployTargets.map((target) => [target.cluster, target.namespace])).toEqual([["pune", "opensource-tracker"]]);
+    expect(config.journeys.length).toBeGreaterThan(0);
+  });
+
+  it("deploy.sh TARGET=pune in dry mode talks to nst-cluster with plain kubectl and pins nst-n7", () => {
+    const bin = mkdtempSync(join(tmpdir(), "nst-deploy-"));
+    const log = join(bin, "ssh.log");
+    const fake = (name: string, body: string): void => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(bin, name), 0o755);
+    };
+    fake("ssh", `echo "ARGS $*" >> "${log}"; cat >> "${log}"`);
+    fake("git", 'case "$1" in status) ;; rev-parse) echo abc123 ;; branch) echo origin/main ;; esac');
+    const out = execFileSync("bash", ["deploy/deploy.sh"], {
+      cwd: new URL("../", import.meta.url).pathname,
+      env: { PATH: `${bin}:${process.env.PATH ?? ""}`, TARGET: "pune", DRY: "1" },
+      encoding: "utf8",
+    });
+    const calls = readFileSync(log, "utf8");
+    expect(out).toContain("deploying abc123 to pune (node nst-n7)");
+    expect(calls).toContain("ARGS nst-cluster kubectl apply --dry-run=server -f -");
+    const argLines = calls.split("\n").filter((line) => line.startsWith("ARGS "));
+    expect(argLines.length).toBeGreaterThan(3);
+    for (const line of argLines) {
+      expect(line).toMatch(/^ARGS nst-cluster kubectl apply --dry-run=server -f -$/);
+    }
+    expect(calls).toContain("kubernetes.io/hostname: nst-n7");
+    expect(calls).not.toContain("hostname: node3");
+    expect(calls).toContain("name: pune");
+    expect(calls).toContain("abc123");
+    expect(calls).not.toContain("NIGHT_SHIFT_REF_PLACEHOLDER");
+  });
 });

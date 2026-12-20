@@ -1,4 +1,46 @@
-# Deploying Night Shift to the Rishihood k3s cluster
+# Deploying Night Shift to the Rishihood k3s cluster (or Pune)
+
+`deploy.sh`, `secrets.sh`, `logs.sh`, `pull-the-plug.sh` and `chaos/chaos.sh` take `TARGET=rishihood|pune` (default
+`rishihood`, so nothing changes for existing use). The table lives in `deploy/target.sh`:
+
+| TARGET | ssh host | kubectl | node (nodeSelector) | config |
+| --- | --- | --- | --- | --- |
+| `rishihood` | `nst-rn1` | `sudo -n k3s kubectl` | `node3` | `deploy/config.yaml` |
+| `pune` | `nst-cluster` | `kubectl` (no sudo) | `nst-n7` | `deploy/config.pune.yaml` |
+
+The manifests say `node3`; the scripts replace the `kubernetes.io/hostname` value for the target when applying
+(`deployment.yaml`, `ollama.yaml`, `ollama-pull.yaml`). `nst-n8`..`nst-n11` cannot reach Docker Hub: `target.sh` refuses them.
+The commands below are written for rishihood; for Pune put `TARGET=pune` in front and use the host and kubectl of the table.
+
+## Deploying to Pune
+
+```sh
+TARGET=pune DRY=1 deploy/deploy.sh      # optional; the first run fails on objects in the not yet existing namespace
+TARGET=pune deploy/deploy.sh
+GITHUB_TOKEN=... GITHUB_READ_TOKEN=... TARGET=pune deploy/secrets.sh
+ssh nst-cluster 'kubectl -n night-shift rollout restart deployment/night-shift'
+TARGET=pune deploy/logs.sh
+```
+
+Pune reads its own cluster in-cluster (the cluster name `pune` comes from `config.pune.yaml`): the tracker namespace
+`opensource-tracker` (pods, deployments, the `opensource-tracker-refresh` CronJob, tracker logs), deploy rollouts, student
+`s-*` namespaces (counts only), sites and journeys, and the tracker repo. Rishihood is not read (no kubeconfig yet;
+`cluster.airis.org.in` is still a site and a pulse URL). `config.pune.yaml` has a commented example of a second cluster
+through a kubeconfig Secret. Pull the model once as `deploy.sh` prints at the end. Pune's `nst-n2` is NotReady: expect a
+node finding for it.
+
+## Only ONE target at a time
+
+Two running Night Shifts would both post morning reports and issues. Before deploying to one target, scale the other to 0:
+
+```sh
+# going to Pune: stop Rishihood (if its control node is unreachable it is not running anyway; repeat when it is back)
+ssh nst-rn1 'sudo -n k3s kubectl -n night-shift scale deployment/night-shift --replicas=0'
+# going back to Rishihood: stop Pune
+ssh nst-cluster 'kubectl -n night-shift scale deployment/night-shift --replicas=0'
+```
+
+`deploy.sh` sets replicas back to 1 on its own target.
 
 Target: the Rishihood k3s cluster, namespace `night-shift`, pinned to **node3** (never the control node, never the
 tainted nodes). Storage is `local-path`, so the PVC lives on node3. There is no local kubeconfig: every command goes

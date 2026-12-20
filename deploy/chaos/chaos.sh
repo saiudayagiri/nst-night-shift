@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# End-to-end chaos test on the Rishihood k3s cluster (Task 12). See deploy/chaos/README.md.
+# End-to-end chaos test on the TARGET cluster (rishihood by default, or pune) (Task 12). See deploy/chaos/README.md.
 #   chaos.sh up     apply the fake problems, merge the overlay into the night-shift config, restart night-shift
 #   chaos.sh check  print a PASS/FAIL table of what Night Shift found since `up`; exit 1 on any FAIL
 #   chaos.sh down   delete both namespaces, restore deploy/config.yaml, restart night-shift (idempotent)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-KUBECTL_REMOTE=${KUBECTL_REMOTE:-"sudo -n k3s kubectl"}
-HOST=${NST_HOST:-nst-rn1}
+# shellcheck source=deploy/target.sh
+. deploy/target.sh
 ISSUES_REPO=${ISSUES_REPO:-saiudayagiri/nst-night-shift}
 TOOL=(node deploy/chaos/tool.ts)
 
@@ -30,9 +30,11 @@ cmd_up() {
   merged=$(mktemp)
   trap 'rm -f "$merged"' RETURN
   # Validates the merged config before anything is applied.
-  "${TOOL[@]}" merge deploy/config.yaml deploy/chaos/config-overlay.yaml "$up_at" > "$merged"
-  kubectl_apply < deploy/chaos/workloads.yaml
-  kubectl_apply < deploy/chaos/student.yaml
+  sed "s/cluster: rishihood/cluster: $CLUSTER/" deploy/chaos/config-overlay.yaml > "$merged.overlay"
+  "${TOOL[@]}" merge "$CONFIG" "$merged.overlay" "$up_at" > "$merged"
+  rm -f "$merged.overlay"
+  for_target deploy/chaos/workloads.yaml | kubectl_apply
+  for_target deploy/chaos/student.yaml | kubectl_apply
   kubectl_apply < "$merged"
   restart_night_shift
   echo
@@ -74,7 +76,7 @@ cmd_check() {
 
 cmd_down() {
   kubectl_remote delete namespace night-shift-chaos s-chaos-test --ignore-not-found --wait=false
-  kubectl_apply < deploy/config.yaml
+  kubectl_apply < "$CONFIG"
   restart_night_shift
   echo
   echo "chaos is down. Its issues close by themselves 3 ticks after the problems are gone (30-minute ticks again: up to 90 minutes)."
