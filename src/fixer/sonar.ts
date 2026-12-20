@@ -160,9 +160,11 @@ export interface RuleText {
 }
 
 /** A rule's name and description as plain text, cut at `maxChars`. Empty text when SonarCloud cannot say. */
-export async function fetchRuleText(fetchFn: SonarFetch, rule: string, token: string | undefined, maxChars = 1500): Promise<RuleText> {
+export async function fetchRuleText(fetchFn: SonarFetch, rule: string, token: string | undefined, maxChars = 1500, organization?: string): Promise<RuleText> {
   try {
-    const data = await getJson(fetchFn, `${SONAR_API}/api/rules/show?${new URLSearchParams({ key: rule }).toString()}`, token);
+    // SonarCloud's rules/show answers nothing without the organization.
+    const query = new URLSearchParams({ key: rule, ...(organization === undefined || organization === "" ? {} : { organization }) });
+    const data = await getJson(fetchFn, `${SONAR_API}/api/rules/show?${query.toString()}`, token);
     const parsed = ruleSchema.parse(data).rule;
     const html = parsed.htmlDesc ?? (parsed.descriptionSections ?? []).map((section) => section.content).join("\n");
     const text = stripHtml(html);

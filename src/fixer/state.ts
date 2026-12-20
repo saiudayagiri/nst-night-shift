@@ -7,7 +7,7 @@ import { z } from "zod";
  * the steps go by when a tick is resumed, and what part 2 (gate watcher, retry, merge, report) reads.
  */
 
-export const ISSUE_STATUSES = ["picked", "fixed", "rejected", "pr-open", "merged", "closed-needs-human", "closed-by-human"] as const;
+export const ISSUE_STATUSES = ["picked", "setup-failed", "fixed", "rejected", "pr-open", "merged", "closed-needs-human", "closed-by-human"] as const;
 
 export const pickSchema = z.object({
   key: z.string(),
@@ -43,6 +43,10 @@ const issueStateSchema = z.object({
     .object({ files: z.array(z.string()), lines: z.int(), diffstat: z.string(), lint: z.string(), test: z.string() })
     .optional(),
   tirionStatus: z.string().optional(),
+  /** How Tirion's last run ended (one line); set when it exited non-zero. */
+  tirionSummary: z.string().optional(),
+  /** The tick whose failed Tirion run left its worktree for a look; the next tick removes it. */
+  worktreeKept: z.string().optional(),
   /** What the gate watcher saw last. `closing` and `merging` are written before the act, so a rerun knows who closed or merged the PR. */
   gate: z
     .object({
@@ -116,7 +120,7 @@ export function fileFixerState(dataDir: string): FixerState {
       Object.values(read().issues).filter((entry) => entry.repo === repo && entry.pickedAt.startsWith(day) && entry.pickedTick !== exceptTick).length,
     unfinished: (repo, exceptTick) =>
       Object.values(read().issues).filter(
-        (entry) => entry.repo === repo && entry.pickedTick !== exceptTick && (entry.status === "picked" || entry.status === "fixed"),
+        (entry) => entry.repo === repo && entry.pickedTick !== exceptTick && (entry.status === "picked" || entry.status === "fixed" || entry.status === "setup-failed"),
       ),
     forTick: (repo, tickId) => Object.values(read().issues).filter((entry) => entry.repo === repo && entry.pickedTick === tickId),
   };

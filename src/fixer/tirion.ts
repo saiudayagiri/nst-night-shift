@@ -54,6 +54,8 @@ export function tirionArgs(promptFile: string, tirion: FixerConfig["tirion"], re
 const resultSchema = z.looseObject({
   session_id: z.string().optional(),
   outcome: z.looseObject({ status: z.string().optional() }).optional(),
+  final_text: z.string().optional(),
+  summary: z.string().optional(),
   cost: z.union([z.number(), z.looseObject({ usd: z.number().optional(), total_usd: z.number().optional() })]).optional(),
   cost_usd: z.number().optional(),
   usage: z.looseObject({ cost_usd: z.number().optional() }).optional(),
@@ -63,6 +65,16 @@ export interface TirionOutcome {
   readonly sessionId: string | undefined;
   readonly status: string | undefined;
   readonly cost: number;
+  /** One line saying how the run ended: the result's `summary` or `final_text`, else the last line of stderr. */
+  readonly summary: string;
+}
+
+function summaryOf(parsed: { summary?: string | undefined; final_text?: string | undefined } | undefined, stderr: string): string {
+  const fromResult = (parsed?.summary ?? parsed?.final_text ?? "").trim();
+  const lastErr = stderr.trimEnd().split("\n").at(-1) ?? "";
+  const text = fromResult === "" ? lastErr : fromResult;
+  const line = text.replaceAll(/\s+/g, " ").trim();
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
 }
 
 /** The cost from the last line of stderr, `tirion: completed in 3m, $0.42, session sess_…`. */
@@ -99,6 +111,7 @@ export function parseTirionResult(stdout: string, stderr: string): TirionOutcome
     sessionId: parsed?.session_id ?? sessionFromStderr(stderr),
     status: parsed?.outcome?.status,
     cost: nested ?? parsed?.cost_usd ?? parsed?.usage?.cost_usd ?? costFromStderr(stderr) ?? 0,
+    summary: summaryOf(parsed, stderr),
   };
 }
 

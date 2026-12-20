@@ -19,7 +19,7 @@ import {
 import { z } from "zod";
 import type { RunLog } from "../log.ts";
 import { pruneCheckpoints, runCrashSafe } from "../workflow/runner.ts";
-import { assertFixBranch, assertTargetAllowed, fixBranchOf, type FixerConfig, type FixerTarget } from "./config.ts";
+import { assertFixBranch, assertTargetAllowed, fixBranchOf, sonarOrganizationOf, type FixerConfig, type FixerTarget } from "./config.ts";
 import { lastLines, redact, type Exec, type ExecResult } from "./exec.ts";
 import type { CheckRun, FixerGitHub, PullRequest } from "./github.ts";
 import { FIX_LABEL, prMarkerLine, readGateMarker, withGateMarker, withPrMarker, type GateMarker } from "./marker.ts";
@@ -129,6 +129,14 @@ function splitCommand(command: string): string[] {
 
 // --- the pieces the steps share ---
 
+/** The setup command failed: not the fix's fault, so the issue is tried again next tick. */
+export class SetupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SetupError";
+  }
+}
+
 class StepContext {
   readonly state: FixerState;
   readonly token: string | undefined;
@@ -213,7 +221,27 @@ class StepContext {
     await this.removeWorktree(target, branch);
     mkdirSync(join(this.deps.dataDir, "worktrees", target.repo.replace("/", "__")), { recursive: true });
     await this.gitOk(repoDir, ["worktree", "add", "-B", branch, worktree, `origin/${target.baseBranch}`]);
+    await this.setup(target, worktree);
     return worktree;
+  }
+
+  /** The target's `setupCommand` in the worktree, with a shared npm cache. Throws a `SetupError` with the last 30 lines on failure. */
+  async setup(target: FixerTarget, worktree: string): Promise<void> {
+    if (target.setupCommand === undefined) {
+      return;
+    }
+    const cache = join(this.deps.dataDir, "npm-cache");
+    mkdirSync(cache, { recursive: true });
+    const [command = "", ...args] = splitCommand(target.setupCommand);
+    const run = await this.deps.exec(command, args, {
+      cwd: worktree,
+      env: { ...this.cleanEnv, npm_config_cache: cache },
+      timeoutMs: target.setupTimeoutSeconds * 1000,
+    });
+    if (run.code !== 0) {
+      const output = lastLines([run.stdout, run.stderr].filter((text) => text !== "").join("\n"), 30);
+      throw new SetupError(`setup command failed (${run.timedOut === true ? "timed out" : String(run.code)}):\n${this.safe(output)}`);
+    }
   }
 
   /** A worktree on the branch as it is on GitHub (the first fix, already pushed), for a retry. */
@@ -230,6 +258,7 @@ class StepContext {
     await this.removeWorktree(target, branch);
     mkdirSync(join(this.deps.dataDir, "worktrees", target.repo.replace("/", "__")), { recursive: true });
     await this.gitOk(repoDir, ["worktree", "add", "-B", branch, worktree, `origin/${branch}`]);
+    await this.setup(target, worktree);
     return worktree;
   }
 
@@ -279,6 +308,17 @@ function judge(runs: readonly CheckRun[], gateCheckName: string, sonar: GateStat
 async function gateWatcher(ctx: StepContext, tick: FixerTickRef): Promise<JsonValue> {
   const { deps, state, log } = ctx;
   const results: { key: string; outcome: string }[] = [];
+  // A worktree kept for a look after a failed Tirion run lives for one tick.
+  for (const entry of state.all()) {
+    if (entry.worktreeKept !== undefined && entry.worktreeKept !== tick.id && !deps.dryRun) {
+      try {
+        await ctx.removeWorktree(ctx.target(entry.pick), entry.branch);
+        state.put(Object.fromEntries(Object.entries(entry).filter(([name]) => name !== "worktreeKept")) as IssueState);
+      } catch (error) {
+        log.warn("fixer.worktree_cleanup_failed", { tickId: tick.id, key: entry.key, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+      }
+    }
+  }
   const watching = state.all().filter((entry) => entry.pr !== undefined && (entry.status === "pr-open" || (entry.status === "rejected" && entry.retry !== undefined)));
   for (const entry of watching) {
     if (deps.dryRun) {
@@ -529,7 +569,7 @@ async function scout(ctx: StepContext, tick: FixerTickRef): Promise<JsonValue> {
           continue;
         }
       }
-      const rule = await fetchRuleText(deps.sonarFetch, issue.rule, deps.env.SONAR_TOKEN);
+      const rule = await fetchRuleText(deps.sonarFetch, issue.rule, deps.env.SONAR_TOKEN, undefined, sonarOrganizationOf(target));
       const pick: FixPick = {
         key: issue.key,
         repo: target.repo,
@@ -582,12 +622,12 @@ async function worker(ctx: StepContext, tick: FixerTickRef, picks: readonly FixP
       log.info("fixer.would_run_tirion", { tickId: tick.id, key: pick.key, branch, model: deps.config.tirion.model });
       continue;
     }
-    if (entry?.status !== "picked") {
+    if (entry?.status !== "picked" && entry?.status !== "setup-failed") {
       results.push({ key: pick.key, status: entry?.status ?? "missing" });
       continue;
     }
     assertFixBranch(branch, target.baseBranch);
-    state.update(pick.key, { attempts: entry.attempts + 1 });
+    state.update(pick.key, { attempts: entry.attempts + 1, status: "picked" });
     try {
       const worktree = await ctx.prepareWorktree(target, branch);
       const promptDir = join(deps.dataDir, "prompts");
@@ -608,12 +648,21 @@ async function worker(ctx: StepContext, tick: FixerTickRef, picks: readonly FixP
         state.update(pick.key, { ...base, status: "fixed" });
         results.push({ key: pick.key, status: "fixed" });
       } else {
-        const why = run.timedOut === true ? "tirion timed out" : `tirion exited with ${String(run.code)}`;
-        state.update(pick.key, { ...base, status: "rejected", reasons: [...entry.reasons, why] });
-        await ctx.removeWorktree(target, branch);
+        const exit = run.timedOut === true ? "tirion timed out" : `tirion exited with ${String(run.code)}`;
+        const why = ctx.safe(outcome.summary === "" ? exit : `${exit}: ${outcome.summary}`);
+        log.warn("fixer.tirion.failed", { tickId: tick.id, key: pick.key, code: run.code, status: outcome.status, session: outcome.sessionId, summary: ctx.safe(outcome.summary), worktree });
+        // The worktree stays for one tick (the next gate-watcher removes it), so the reason can be looked at.
+        state.update(pick.key, { ...base, status: "rejected", reasons: [...entry.reasons, why], tirionSummary: ctx.safe(outcome.summary), worktreeKept: tick.id });
         results.push({ key: pick.key, status: "rejected" });
       }
     } catch (error) {
+      if (error instanceof SetupError) {
+        log.error("fixer.setup_failed", { tickId: tick.id, key: pick.key, error: error.message });
+        state.update(pick.key, { status: "setup-failed", reasons: [...entry.reasons, oneLine(error.message).slice(0, 300)] });
+        await ctx.removeWorktree(target, branch);
+        results.push({ key: pick.key, status: "setup-failed" });
+        continue;
+      }
       const why = `worker failed: ${ctx.safe(error instanceof Error ? error.message : String(error))}`;
       log.error("fixer.worker.failed", { tickId: tick.id, key: pick.key, error: why });
       state.update(pick.key, { status: "rejected", reasons: [...entry.reasons, why] });

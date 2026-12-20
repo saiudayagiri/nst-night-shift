@@ -218,7 +218,42 @@ describe("the change checker", () => {
     const crew = (await import("../../src/fixer/tick.ts")).buildFixer(failing);
     const result = await crew.runTick(TICK);
     expect(result.summary).toMatchObject({ rejected: 1, prs: 0 });
-    expect(fileFixerState(w.dataDir).get("AZ-key-0001")?.reasons).toContain("tirion exited with 3");
+    const entry = fileFixerState(w.dataDir).get("AZ-key-0001");
+    expect(entry?.reasons).toContain("tirion exited with 3: boom");
+    expect(entry?.tirionSummary).toBe("boom");
+    expect(entry?.worktreeKept).toBe(TICK.id);
+    expect(w.exec.gitCalls().some((args) => args[0] === "worktree" && args[1] === "remove" && args.some((arg) => arg.includes("fix-AZ-key-0001")))).toBe(true);
+    // Only the removal that prepares the worktree ran: the failed run's worktree is kept.
+    expect(w.exec.gitCalls().filter((args) => args[0] === "worktree" && args[1] === "remove")).toHaveLength(1);
+  });
+
+  it("runs the setup command before tirion, with a shared npm cache", async () => {
+    const w = world({ config: config({ setupCommand: "npm ci --no-audit" }) });
+    await w.crew.runTick(TICK);
+    const names = w.exec.calls.map((call) => `${call.command} ${call.args[0] ?? ""}`);
+    const setup = w.exec.calls.find((call) => call.command === "npm");
+    expect(setup?.args).toEqual(["ci", "--no-audit"]);
+    expect(setup?.env?.npm_config_cache).toBe(join(w.dataDir, "npm-cache"));
+    expect(names.indexOf("npm ci")).toBeGreaterThan(names.indexOf("git -c"));
+    expect(w.tirion.calls).toHaveLength(1);
+  });
+
+  it("marks the issue setup-failed, without running tirion, and tries it again next tick", async () => {
+    let fail = true;
+    const w = world({
+      config: config({ setupCommand: "npm ci" }),
+      exec: { fail: (call) => (fail && call.command === "npm" ? { code: 1, stdout: "", stderr: "ENOTFOUND registry" } : undefined) },
+    });
+    const first = await w.crew.runTick(TICK);
+    expect(first.status).toBe("succeeded");
+    expect(w.tirion.calls).toHaveLength(0);
+    const entry = fileFixerState(w.dataDir).get("AZ-key-0001");
+    expect(entry?.status).toBe("setup-failed");
+    expect(entry?.reasons.join("")).toContain("ENOTFOUND registry");
+    fail = false;
+    await w.crew.runTick({ id: "tick-2026-12-20T02-00-00Z", now: "2026-12-20T02:00:00.000Z" });
+    expect(w.tirion.calls).toHaveLength(1);
+    expect(fileFixerState(w.dataDir).get("AZ-key-0001")?.status).not.toBe("setup-failed");
   });
 });
 

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runFixerMain } from "../../src/fixer/main.ts";
+import { sonarOrganizationOf } from "../../src/fixer/config.ts";
 import { effortMinutes, fetchRuleText, fetchSonarIssues, SonarError } from "../../src/fixer/sonar.ts";
 import { parseTirionResult } from "../../src/fixer/tirion.ts";
 import { fakeExec, fakeTirion, firstTarget, issue, sonar } from "./helpers.ts";
@@ -118,9 +119,28 @@ describe("sonar and tirion readers", () => {
   });
 
   it("reads tirion's result JSON, and falls back to the stderr summary", () => {
-    expect(parseTirionResult(JSON.stringify({ session_id: "sess_a", outcome: { status: "completed" }, cost: 1.25 }), "")).toEqual({ sessionId: "sess_a", status: "completed", cost: 1.25 });
+    expect(parseTirionResult(JSON.stringify({ session_id: "sess_a", outcome: { status: "completed" }, cost: 1.25, summary: "all done" }), "")).toEqual({ sessionId: "sess_a", status: "completed", cost: 1.25, summary: "all done" });
     expect(parseTirionResult(`log line\n${JSON.stringify({ session_id: "sess_b", cost: { total_usd: 2 } })}`, "")).toMatchObject({ sessionId: "sess_b", cost: 2 });
-    expect(parseTirionResult("not json", "x\ntirion: completed in 3m, $0.42, session sess_c\n")).toEqual({ sessionId: "sess_c", status: undefined, cost: 0.42 });
-    expect(parseTirionResult("", "")).toEqual({ sessionId: undefined, status: undefined, cost: 0 });
+    expect(parseTirionResult("not json", "x\ntirion: completed in 3m, $0.42, session sess_c\n")).toEqual({
+      sessionId: "sess_c",
+      status: undefined,
+      cost: 0.42,
+      summary: "tirion: completed in 3m, $0.42, session sess_c",
+    });
+    expect(parseTirionResult("", "")).toEqual({ sessionId: undefined, status: undefined, cost: 0, summary: "" });
+    expect(parseTirionResult(JSON.stringify({ final_text: "tests\nfailed" }), "err").summary).toBe("tests failed");
+  });
+
+  it("asks for the rule with the organization", async () => {
+    const urls: string[] = [];
+    const fetchFn = (url: string) => {
+      urls.push(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ rule: { name: "n", htmlDesc: "<p>d</p>" } }) });
+    };
+    await fetchRuleText(fetchFn, "typescript:S1", undefined, 100, "saiudayagiri");
+    expect(urls[0]).toContain("key=typescript%3AS1&organization=saiudayagiri");
+    expect(sonarOrganizationOf(firstTarget())).toBe("saiudayagiri");
+    expect(sonarOrganizationOf({ sonarProject: "x", sonarOrganization: "o" })).toBe("o");
+    expect(sonarOrganizationOf({ sonarProject: "nounderscore" })).toBeUndefined();
   });
 });

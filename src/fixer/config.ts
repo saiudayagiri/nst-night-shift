@@ -46,6 +46,11 @@ const pathPrefix = z
 const targetSchema = z.strictObject({
   repo: z.string().regex(REPO, "expected owner/name"),
   sonarProject: z.string().trim().min(1),
+  /** SonarCloud organization, needed by `api/rules/show`. Default: the project key up to the first `_`. */
+  sonarOrganization: z.string().trim().min(1).optional(),
+  /** Run in the fresh worktree before Tirion (for example `npm ci`), by the Fixer itself. A failure is retried next tick. */
+  setupCommand: z.string().trim().min(1).optional(),
+  setupTimeoutSeconds: z.int().min(1).default(600),
   baseBranch: z.string().trim().min(1).default("main"),
   allowedPaths: z.array(pathPrefix).min(1, "list at least one allowed path"),
   testCommand: z.string().trim().min(1).optional(),
@@ -62,6 +67,15 @@ const targetSchema = z.strictObject({
   /** How often one issue is worked on: the first fix and the retries after a failed gate. At most 2 (the tick gives up at 3). */
   maxAttempts: z.int().min(1).max(2).default(2),
 });
+
+/** The SonarCloud organization of a target: `sonarOrganization`, else the project key before its first `_`. */
+export function sonarOrganizationOf(target: { sonarProject: string; sonarOrganization?: string | undefined }): string | undefined {
+  if (target.sonarOrganization !== undefined) {
+    return target.sonarOrganization;
+  }
+  const index = target.sonarProject.indexOf("_");
+  return index > 0 ? target.sonarProject.slice(0, index) : undefined;
+}
 
 const tirionSchema = z.strictObject({
   model: z.string().trim().min(1).default("claude-sonnet-5-5"),

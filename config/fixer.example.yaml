@@ -10,8 +10,11 @@ allowedOwners: [saiudayagiri]
 targets:
   - repo: saiudayagiri/Open-Source-Tracker-NST
     sonarProject: saiudayagiri_Open-Source-Tracker-NST
+    sonarOrganization: saiudayagiri # SonarCloud organization, needed for rule descriptions; default: the project key before the first _
     baseBranch: main # never pushed to; fixes go to night-shift/fix-<key>
     allowedPaths: [app/, lib/] # a fix that touches anything else is rejected
+    setupCommand: npm ci --no-audit --no-fund --prefer-offline --registry=https://registry.npmjs.org/ # optional; run by the Fixer in the fresh worktree before Tirion (shared npm cache in $FIXER_DATA_DIR/npm-cache)
+    setupTimeoutSeconds: 600
     testCommand: npx vitest run # optional; run in the worktree, must pass
     lintCommand: npx eslint # optional; run on the changed files, must pass
     maxPerNight: 3 # issues picked per UTC day
