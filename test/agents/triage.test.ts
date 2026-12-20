@@ -184,6 +184,15 @@ describe("triagePrompt", () => {
 });
 
 describe("applyTriage", () => {
+  it("keeps the node and the affected workloads a check recorded: the Diagnostician needs them", () => {
+    const pod = { ...finding({ cluster: "pune", kind: "pod-pending", severity: "warning", subject: "pod/n8n/postgres-0", detail: "Pending" }), node: "nst-n7" };
+    const volumes = { ...finding({ cluster: "pune", kind: "volume-mount-failed", severity: "critical", subject: "node/nst-n7/volumes", detail: "cannot mount" }), affects: ["pod/n8n/postgres-0"] };
+    const both = [pod, volumes];
+    const outcome = accepted(applyTriage(answer(entries(both)), both));
+
+    expect(outcome.findings.map(({ node: n, affects }) => [n, affects])).toEqual([["nst-n7", undefined], [undefined, ["pod/n8n/postgres-0"]]]);
+  });
+
   it("accepts an answer that returns every finding, and changes nothing when the model changed nothing", () => {
     const outcome = accepted(applyTriage(answer(entries(three)), three));
 

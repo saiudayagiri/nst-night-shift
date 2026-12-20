@@ -299,7 +299,7 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
     }
     const likelyCause = causeOf(entry?.likelyCause);
     const related = [...(links.get(finding.fingerprint) ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const { fingerprint, cluster, kind, subject, detail, firstSeen } = finding;
+    const { fingerprint, cluster, kind, subject, detail, firstSeen, node, affects } = finding;
     return {
       fingerprint,
       cluster,
@@ -308,6 +308,9 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
       subject,
       detail,
       firstSeen,
+      // Facts for the Diagnostician (which pod runs where, which workloads cannot mount): not the model's to change.
+      ...(node === undefined ? {} : { node }),
+      ...(affects === undefined ? {} : { affects }),
       ...(likelyCause === undefined ? {} : { likelyCause }),
       ...(related.length === 0 ? {} : { related }),
     };

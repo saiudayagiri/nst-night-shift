@@ -160,6 +160,35 @@ describe("diagnose: Pune, 20 Dec (nst-n2 down, volumes stuck on nst-n7)", () => 
   });
 });
 
+describe("diagnose: Pune 12:45, the five pods with FailedMount", () => {
+  const mounts = (node: string, affects: string[]): Finding => ({ ...f("pune", "volume-mount-failed", `node/${node}/volumes`, "cannot mount Longhorn volumes"), affects });
+  const n7 = mounts("nst-n7", ["deployment/default/sentinal-db", "pod/monitoring/loki-0", "pod/monitoring/prometheus-kube-prometheus-stack-prometheus-0", "pod/n8n/postgres-0"]);
+  const n10 = mounts("nst-n10", ["pod/monitoring/alertmanager-kube-prometheus-stack-alertmanager-0"]);
+  const pending = (subject: string, node: string): Finding => ({ ...f("pune", "pod-pending", subject, "Pending for 3000 min: ContainerCreating", "warning"), node });
+  const pods = [
+    pending("deployment/default/sentinal-db", "nst-n7"),
+    pending("pod/monitoring/alertmanager-kube-prometheus-stack-alertmanager-0", "nst-n10"),
+    pending("pod/monitoring/loki-0", "nst-n7"),
+    pending("pod/monitoring/prometheus-kube-prometheus-stack-prometheus-0", "nst-n7"),
+    pending("pod/n8n/postgres-0", "nst-n7"),
+  ];
+  const degraded = f("pune", "deployment-degraded", "deployment/default/sentinal-db", "0 of 1 available");
+  const all = [n7, n10, ...pods, degraded];
+
+  it("links every pending pod under its node's volume finding, and the degraded Deployment under the same final root", () => {
+    const out = diagnose(all, pune);
+    const rootOf = (kind: string, subject: string): string | undefined => {
+      const found = out.find((x) => x.kind === kind && x.subject === subject);
+      return all.find((x) => x.fingerprint === found?.rootCause)?.subject;
+    };
+    for (const pod of pods) {
+      expect(rootOf("pod-pending", pod.subject), pod.subject).toBe(pod.node === "nst-n7" ? "node/nst-n7/volumes" : "node/nst-n10/volumes");
+    }
+    expect(rootOf("deployment-degraded", "deployment/default/sentinal-db")).toBe("node/nst-n7/volumes");
+    expect(out.filter((x) => x.rootCause === x.fingerprint).map((x) => x.subject)).toEqual(["node/nst-n7/volumes", "node/nst-n10/volumes"]);
+  });
+});
+
 describe("the issue for a chain", () => {
   it("says Why and Caused by, and leaves the steps to the root's issue", () => {
     const [root, child] = diagnose([tunnel, stale], pune).map((x) => x);
