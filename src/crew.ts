@@ -25,7 +25,7 @@ import { diagnose, locatorFromConfig, type SlowContext } from "./agents/diagnost
 import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkDeps, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
-import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
+import { applyTriage, groupPullReviews, mergeTriaged, triageCandidates, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
 import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/cluster.ts";
 import { checkDeployTarget, DEPLOYS_SCOPE } from "./checks/deploys.ts";
@@ -100,7 +100,7 @@ export const REPORT_STEP = "summary";
 
 const INPUT = "input";
 const FINAL = "final";
-const DEFAULT_MODEL_TIMEOUT_SECONDS = 120;
+const DEFAULT_MODEL_TIMEOUT_SECONDS = 300;
 
 // --- the agents ---
 
@@ -128,7 +128,7 @@ function setting(value: string | undefined): string | undefined {
   return trimmed === undefined || trimmed === "" ? undefined : trimmed;
 }
 
-/** `MODEL_TIMEOUT_SECONDS`, or 120: how long one answer of the model may take. */
+/** `MODEL_TIMEOUT_SECONDS`, or 300: how long one answer of the model may take. */
 export function modelTimeoutMs(env: Readonly<Record<string, string | undefined>> = process.env): number {
   const seconds = Number(setting(env.MODEL_TIMEOUT_SECONDS));
   return (Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_MODEL_TIMEOUT_SECONDS) * 1000;
@@ -278,7 +278,7 @@ export interface CrewOptions {
   readonly now?: () => Date;
   /** The Shift Lead's model, registered as `MODEL_ID`. Undefined: no triage, the Findings are filed as the checks made them. */
   readonly model?: ModelProvider | undefined;
-  /** How long the `triage` step may take. Default: 120 s. */
+  /** How long the `triage` step may take. Default: 300 s. */
   readonly modelTimeoutMs?: number;
   /** The reader of a cluster. Default: `clusterReaderFromKubeconfig` on the config's path. */
   readonly clusterReader?: (cluster: ClusterConfig) => ClusterReader;
@@ -471,9 +471,9 @@ export function buildCrew(options: CrewOptions): Crew {
         skipReason = "nothing to triage";
       } else if (options.model === undefined) {
         skipReason = "no model configured (MODEL_BASE_URL and MODEL_NAME)";
-      } else if (findings.length > MAX_TRIAGE_FINDINGS) {
-        skipReason = `more than ${String(MAX_TRIAGE_FINDINGS)} findings`;
       }
+      // One call per tick, about the root findings only: linked symptoms add nothing a slow model can use.
+      const asked = skipReason === undefined ? triageCandidates(findings, locator) : [];
       const output: VerifierOutput = {
         findings,
         dropped: result.dropped,
@@ -482,7 +482,7 @@ export function buildCrew(options: CrewOptions): Crew {
         uncheckedScopes: unique([...first.flatMap((check) => check.unchecked), ...result.uncheckedScopes]),
         askModel: skipReason === undefined,
         ...(skipReason === undefined ? {} : { skipReason }),
-        prompt: skipReason === undefined ? triagePrompt(findings) : "",
+        prompt: skipReason === undefined ? triagePrompt(asked) : "",
       };
       log.info("verifier.finished", {
         tickId: tick.id,
@@ -542,14 +542,14 @@ export function buildCrew(options: CrewOptions): Crew {
       log.warn("triage.unavailable", { tickId, reason, fallback: "untriaged findings" });
       return untriaged("unavailable", reason);
     }
-    const outcome = applyTriage(answer, verified.findings);
+    const outcome = applyTriage(answer, triageCandidates(verified.findings, locator));
     if (!outcome.ok) {
       log.warn("triage.rejected", { tickId, reason: outcome.reason, fallback: "untriaged findings" });
       return untriaged("rejected", outcome.reason);
     }
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
     return {
-      findings: diagnose(outcome.findings, locator, deploys, slow),
+      findings: diagnose(mergeTriaged(verified.findings, outcome.findings), locator, deploys, slow),
       triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
     };
   }

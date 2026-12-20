@@ -102,7 +102,13 @@ describe("checkPods: CrashLoopBackOff", () => {
         "pod-crashloop",
         "critical",
         "deployment/tracker/api",
-        "pod api-6d5f8c7b9d-b7q9z: container api: CrashLoopBackOff, 40 restarts, last exit: Error, exit code 1 (and 1 more pod)",
+        "pod api-6d5f8c7b9d-b7q9z: container api: CrashLoopBackOff, 40 restarts, last exit: Error, exit code 1",
+      ],
+      [
+        "oom-killed",
+        "critical",
+        "deployment/tracker/api",
+        "pod api-6d5f8c7b9d-x2x4k: container api: CrashLoopBackOff, 42 restarts, last exit: OOMKilled, exit code 137",
       ],
       [
         "pod-crashloop",
@@ -114,7 +120,7 @@ describe("checkPods: CrashLoopBackOff", () => {
   });
 
   it("keeps the fingerprint when the restart count climbs and the pod is replaced", () => {
-    const [before] = checkPods(crashloopPods, [], context);
+    const before = checkPods(crashloopPods, [], context).find((found) => found.kind === "oom-killed");
     const replaced = structuredClone(crashloopPods.slice(0, 1));
     const pod = replaced[0];
     if (pod?.metadata === undefined) {
@@ -753,5 +759,64 @@ describe("scoutCluster", () => {
     const [first] = await scoutCluster(reader, context);
 
     expect(first?.detail).toBe("could not read: pods: TypeError");
+  });
+});
+
+describe("checkPods: OOM at container start", () => {
+  // The real status of a pod on Rishihood: the container init was OOM-killed, so Kubernetes says StartError.
+  const startOom: RawPod = {
+    metadata: {
+      name: "chaos-oom-5c7d9f8b6-q4w2e",
+      namespace: "chaos",
+      labels: { "pod-template-hash": "5c7d9f8b6" },
+      ownerReferences: [{ kind: "ReplicaSet", name: "chaos-oom-5c7d9f8b6" }],
+    },
+    status: {
+      phase: "Running",
+      containerStatuses: [
+        {
+          name: "hog",
+          restartCount: 6,
+          state: { waiting: { reason: "CrashLoopBackOff", message: "back-off 2m40s restarting failed container=hog" } },
+          lastState: {
+            terminated: {
+              reason: "StartError",
+              exitCode: 128,
+              message:
+                "failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: container init was OOM-killed (memory limit too low?): unknown",
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  it("files oom-killed instead of pod-crashloop when the message says OOM-killed", () => {
+    expect(summary(checkPods([startOom], [], context)).map(([kind, , subject]) => [kind, subject])).toEqual([
+      ["oom-killed", "deployment/chaos/chaos-oom"],
+    ]);
+  });
+
+  it("also reads 'out of memory' and exit 137 with an OOM reason, and keeps pod-crashloop for other exits", () => {
+    const withLast = (terminated: object): RawPod => {
+      const pod = structuredClone(startOom);
+      const status = pod.status?.containerStatuses?.[0];
+      if (status !== undefined) {
+        status.lastState = { terminated };
+      }
+      return pod;
+    };
+    const kinds = (pod: RawPod): string[] => checkPods([pod], [], context).map((found) => found.kind);
+
+    expect(kinds(withLast({ reason: "Error", exitCode: 1, message: "Out of memory: killed process" }))).toEqual(["oom-killed"]);
+    expect(kinds(withLast({ reason: "OOMKilled", exitCode: 137 }))).toEqual(["oom-killed"]);
+    expect(kinds(withLast({ reason: "Error", exitCode: 137 }))).toEqual(["pod-crashloop"]);
+    expect(kinds(withLast({ reason: "Error", exitCode: 1, message: "boom" }))).toEqual(["pod-crashloop"]);
+  });
+
+  it("makes one oom-killed finding per workload from clusterFindings", () => {
+    const found = clusterFindings({ pods: [startOom] }, context).filter((one) => one.kind === "oom-killed" || one.kind === "pod-crashloop");
+
+    expect(found.map((one) => one.kind)).toEqual(["oom-killed"]);
   });
 });

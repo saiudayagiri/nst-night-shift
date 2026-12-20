@@ -4,7 +4,10 @@ import {
   groupPullReviews,
   MAX_CAUSE_CHARS,
   MAX_DIGEST_LINES,
+  MAX_TRIAGE_FINDINGS,
+  mergeTriaged,
   PR_REVIEW_DIGEST,
+  triageCandidates,
   triagePrompt,
   type TriageOutcome,
 } from "../../src/agents/triage.ts";
@@ -163,7 +166,7 @@ describe("triagePrompt", () => {
           kind: PR_REVIEW_DIGEST,
           severity: "warning",
           subject: REPO,
-          detail: digest.detail.replaceAll("\n", " "),
+          detail: `${digest.detail.replaceAll("\n", " ").slice(0, 160)}…`,
         },
       ],
     });
@@ -172,7 +175,7 @@ describe("triagePrompt", () => {
   it("cuts a long detail short", () => {
     const shown = JSON.parse(triagePrompt([finding({ detail: "x".repeat(900) })])) as { findings: { detail: string }[] };
 
-    expect(shown.findings[0]?.detail).toBe(`${"x".repeat(400)}…`);
+    expect(shown.findings[0]?.detail).toBe(`${"x".repeat(160)}…`);
   });
 
   it("does not pass on an earlier tick's likely cause", () => {
@@ -366,5 +369,37 @@ describe("applyTriage", () => {
     );
 
     expect(outcome.findings).toEqual([{ ...node, likelyCause: "Likely the power." }]);
+  });
+});
+
+describe("triageCandidates and the size of the prompt", () => {
+  const locator = (one: Finding): string => one.cluster;
+
+  it("keeps only root findings, the most serious first, at most 12", () => {
+    const crash = finding({ cluster: "pune", kind: "pod-crashloop", subject: "deployment/ns/web", severity: "critical" });
+    const degraded = finding({ cluster: "pune", kind: "deployment-degraded", subject: "deployment/ns/web", severity: "critical" });
+    const many = Array.from({ length: 20 }, (_, index) => finding({ subject: `tracker/host-${String(index)}/all`, severity: index === 19 ? "critical" : "warning" }));
+    const picked = triageCandidates([degraded, ...many, crash], locator);
+
+    expect(picked).toHaveLength(MAX_TRIAGE_FINDINGS);
+    expect(picked).not.toContain(degraded);
+    expect(picked.slice(0, 2).map((one) => one.severity)).toEqual(["critical", "critical"]);
+    expect(triageCandidates([degraded, crash], locator)).toEqual([crash]);
+  });
+
+  it("merges the triaged candidates back into the full list in place", () => {
+    const a = finding({ subject: "tracker/a/all" });
+    const b = finding({ subject: "tracker/b/all" });
+    const changed = { ...a, severity: "critical" as const };
+
+    expect(mergeTriaged([a, b], [changed])).toEqual([changed, b]);
+  });
+
+  it("stays under 6,000 characters for 40 findings with long details", () => {
+    const forty = Array.from({ length: 40 }, (_, index) =>
+      finding({ cluster: "pune", kind: "pod-crashloop", subject: `deployment/some-long-namespace/some-long-workload-name-${String(index)}`, detail: "y".repeat(600) }),
+    );
+
+    expect(triagePrompt(triageCandidates(forty, locator)).length).toBeLessThan(6000);
   });
 });

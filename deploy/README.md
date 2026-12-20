@@ -25,7 +25,7 @@ readable without a token from the pod (public), or the fetch fails with an HTTP 
 ## The model (CPU, in the namespace)
 
 `deployment.yaml` sets `MODEL_BASE_URL=http://ollama.night-shift:11434/v1`, `MODEL_NAME=qwen2.5:3b` and
-`MODEL_TIMEOUT_SECONDS=180` (CPU answers are slow) as plain env: they are not secrets (edit them to use another model). `MODEL_API_KEY` stays an optional key of
+`MODEL_TIMEOUT_SECONDS=300` (CPU answers are slow) as plain env: they are not secrets (edit them to use another model). `MODEL_API_KEY` stays an optional key of
 `night-shift-secrets` (`deploy/secrets.sh`).
 Nothing is downloaded when the ollama pod starts. Pull the model once, after `deploy.sh` has applied `ollama.yaml`
 (`deploy.sh` prints these commands):

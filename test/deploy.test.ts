@@ -209,7 +209,7 @@ describe("the CPU model", () => {
 
     const app = nightShift("Deployment") as unknown as { spec: { template: { spec: { containers: Container[] } } } };
     const plain = Object.fromEntries((app.spec.template.spec.containers[0]?.env ?? []).filter((entry) => entry.value !== undefined).map((entry) => [entry.name, entry.value]));
-    expect(plain).toMatchObject({ MODEL_BASE_URL: "http://ollama.night-shift:11434/v1", MODEL_NAME: "qwen2.5:3b", MODEL_TIMEOUT_SECONDS: "180" });
+    expect(plain).toMatchObject({ MODEL_BASE_URL: "http://ollama.night-shift:11434/v1", MODEL_NAME: "qwen2.5:3b", MODEL_TIMEOUT_SECONDS: "300" });
   });
 
   it("is applied by deploy.sh, which says how to run the pull Job", () => {

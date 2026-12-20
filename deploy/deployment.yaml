@@ -82,7 +82,7 @@ spec:
             - name: MODEL_NAME
               value: qwen2.5:3b
             - name: MODEL_TIMEOUT_SECONDS
-              value: "180"
+              value: "300"
             - name: GITHUB_TOKEN
               valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_TOKEN, optional: true } }
             - name: GITHUB_READ_TOKEN

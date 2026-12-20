@@ -748,11 +748,11 @@ describe("the crew's parts", () => {
     expect(modelFromEnv({})).toBeUndefined();
   });
 
-  it("gives the model 120 seconds unless MODEL_TIMEOUT_SECONDS says otherwise", () => {
-    expect(modelTimeoutMs({})).toBe(120_000);
+  it("gives the model 300 seconds unless MODEL_TIMEOUT_SECONDS says otherwise", () => {
+    expect(modelTimeoutMs({})).toBe(300_000);
     expect(modelTimeoutMs({ MODEL_TIMEOUT_SECONDS: "45" })).toBe(45_000);
-    expect(modelTimeoutMs({ MODEL_TIMEOUT_SECONDS: "soon" })).toBe(120_000);
-    expect(modelTimeoutMs({ MODEL_TIMEOUT_SECONDS: "-1" })).toBe(120_000);
+    expect(modelTimeoutMs({ MODEL_TIMEOUT_SECONDS: "soon" })).toBe(300_000);
+    expect(modelTimeoutMs({ MODEL_TIMEOUT_SECONDS: "-1" })).toBe(300_000);
   });
 
   it("builds a crew from an empty environment: no model and no tokens", () => {

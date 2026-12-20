@@ -24,7 +24,9 @@ const RANK = new Map<string, number>([
   ["cluster-unreachable", 1],
   ["tunnel-down", 2],
   ["node-not-ready", 3],
-  ["deployment-degraded", 4],
+  // Just below the pod findings of the same workload: it is their visible effect.
+  ["deployment-degraded", 4.5],
+  ["pod-pending", 4],
   ["pod-crashloop", 4],
   ["oom-killed", 4],
   ["image-pull", 4],
@@ -51,13 +53,16 @@ const RANK = new Map<string, number>([
 
 const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regressed"];
 const APP_SIDE = ["deployment-degraded", "pod-crashloop", "oom-killed", ...DEPLOY_ROLLOUT];
+/** Findings about the pods of one workload: a degraded Deployment of the same workload is their effect. */
+const POD_LEVEL = ["pod-crashloop", "oom-killed", "image-pull", "pod-pending"];
 const SITE_CAUSES = ["cluster-unreachable", "tunnel-down", "node-not-ready", ...APP_SIDE, "image-pull"];
 
 /** For each kind: the kinds that may be its cause. An effect is only ever blamed on a lower rank. */
 const CAUSES = new Map<string, readonly string[]>([
   ["tunnel-down", ["cluster-unreachable"]],
   ["node-not-ready", ["cluster-unreachable"]],
-  ["deployment-degraded", ["cluster-unreachable", "node-not-ready"]],
+  ["deployment-degraded", ["cluster-unreachable", "node-not-ready", ...POD_LEVEL]],
+  ["pod-pending", ["cluster-unreachable", "node-not-ready"]],
   ["pod-crashloop", ["cluster-unreachable", "node-not-ready"]],
   ["oom-killed", ["cluster-unreachable", "node-not-ready"]],
   ["image-pull", ["cluster-unreachable", "node-not-ready"]],
@@ -102,6 +107,7 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
   "oom-killed",
   "pod-crashloop",
   "image-pull",
+  "pod-pending",
   "pod-restarts",
   ...DEPLOY_ROLLOUT,
 ]);
@@ -119,6 +125,7 @@ const PHRASE = new Map<string, string>([
   ["node-not-ready", "a node is not Ready"],
   ["deployment-degraded", "a Deployment has too few pods available"],
   ["pod-crashloop", "a container keeps crashing"],
+  ["pod-pending", "a pod stays Pending"],
   ["oom-killed", "a container ran out of memory"],
   ["image-pull", "a pod cannot pull its image"],
   ["deploy-build-failing", "the build of the latest merge failed, so nothing new was rolled out"],
@@ -205,7 +212,14 @@ function directCause(effect: Finding, all: readonly Finding[], clusterOf: Cluste
   }
   const allowed = new Set(allowedCauses(effect));
   return all
-    .filter((cause) => allowed.has(cause.kind) && (RANK.get(cause.kind) ?? Infinity) < rank && sameScope(cause, effect, clusterOf))
+    .filter(
+      (cause) =>
+        allowed.has(cause.kind) &&
+        (RANK.get(cause.kind) ?? Infinity) < rank &&
+        sameScope(cause, effect, clusterOf) &&
+        // A pod finding explains a degraded Deployment only when it is about the same workload.
+        (!POD_LEVEL.includes(cause.kind) || effect.kind !== "deployment-degraded" || cause.subject === effect.subject),
+    )
     .toSorted((a, b) => (RANK.get(a.kind) ?? 0) - (RANK.get(b.kind) ?? 0) || a.fingerprint.localeCompare(b.fingerprint))[0];
 }
 

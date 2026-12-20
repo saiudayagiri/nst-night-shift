@@ -191,3 +191,23 @@ describe("diagnose: a failure that starts after a deploy", () => {
     }
   });
 });
+
+describe("diagnose: a degraded Deployment and its pods", () => {
+  const degraded = f("pune", "deployment-degraded", "deployment/chaos/web", "0 of 2 available");
+
+  it.each(["pod-crashloop", "oom-killed", "image-pull", "pod-pending"])("links deployment-degraded under %s of the same workload", (kind) => {
+    const pod = f("pune", kind, "deployment/chaos/web", "pod web-1: x", "warning");
+    const out = diagnose([degraded, pod], pune);
+
+    expect(out[0]?.rootCause).toBe(pod.fingerprint);
+    expect(out[0]?.why).toContain("so a Deployment has too few pods available");
+    expect(out[1]?.rootCause).toBe(pod.fingerprint);
+  });
+
+  it("does not link to a pod finding of another workload or cluster", () => {
+    const other = f("pune", "pod-crashloop", "deployment/chaos/other");
+    const elsewhere = f("rishihood", "pod-crashloop", "deployment/chaos/web");
+
+    expect(diagnose([degraded, other, elsewhere], pune)[0]?.rootCause).toBe(degraded.fingerprint);
+  });
+});

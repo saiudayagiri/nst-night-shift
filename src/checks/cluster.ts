@@ -256,6 +256,18 @@ function describeWaiting(status: RawContainerStatus): string {
   return `container ${status.name ?? "unknown"}: ${reasonAndMessage(waiting?.reason, waiting?.message)}`;
 }
 
+/** Out of memory by reason (`OOMKilled`, exit 137 with an OOM reason) or by message ("container init was OOM-killed"). */
+function isOomTermination(termination: RawTermination | undefined): boolean {
+  if (termination === undefined) {
+    return false;
+  }
+  return (
+    termination.reason === "OOMKilled" ||
+    (termination.exitCode === OOM_EXIT_CODE && /oom/i.test(termination.reason ?? "")) ||
+    /OOM-killed|out of memory/i.test(termination.message ?? "")
+  );
+}
+
 function describeLastExit(status: RawContainerStatus): string {
   const last = status.lastState?.terminated ?? status.state?.terminated;
   if (last === undefined) {
@@ -355,11 +367,10 @@ function podProblems(pod: RawPod, events: readonly RawEvent[], context: ClusterC
   const crashing = waitingWith(pod, (reason) => reason === "CrashLoopBackOff");
   if (crashing !== undefined) {
     const restarts = plural(crashing.restartCount ?? 0, "restart");
-    add(
-      "pod-crashloop",
-      "critical",
-      `container ${crashing.name ?? "unknown"}: CrashLoopBackOff, ${restarts}${describeLastExit(crashing)}`,
-    );
+    const detail = `container ${crashing.name ?? "unknown"}: CrashLoopBackOff, ${restarts}${describeLastExit(crashing)}`;
+    // An OOM kill is the more specific cause of the loop: report it instead of the loop.
+    const killed = crashing.lastState?.terminated ?? crashing.state?.terminated;
+    add(isOomTermination(killed) ? "oom-killed" : "pod-crashloop", "critical", detail);
   } else {
     const restarts = restartsInLastHour(pod, context);
     if (restarts !== undefined && restarts > context.thresholds.podRestartsPerHour) {
@@ -783,10 +794,13 @@ export function checkCertificates(ingressTLS: readonly IngressTLS[], context: Cl
 export function clusterFindings(snapshot: ClusterSnapshot, context: ClusterCheckContext): Finding[] {
   const pods = snapshot.pods ?? [];
   const events = snapshot.events ?? [];
+  const podFindings = checkPods(pods, events, context);
+  // A crash-looping pod killed for memory is already an oom-killed finding of its workload.
+  const seen = new Set(podFindings.map((found) => found.fingerprint));
   return [
     ...checkNodes(snapshot.nodes ?? [], context),
-    ...checkPods(pods, events, context),
-    ...checkOomKills(pods, context),
+    ...podFindings,
+    ...checkOomKills(pods, context).filter((found) => !seen.has(found.fingerprint)),
     ...checkDeployments(snapshot.deployments ?? [], context),
     ...(snapshot.cronJobs === undefined ? [] : checkCronJobs(snapshot.cronJobs, snapshot.jobs, snapshot.pods, events, context)),
     ...checkLogSignals(snapshot.logSignals ?? [], context),

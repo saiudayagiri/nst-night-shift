@@ -13,7 +13,7 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 
 ## Crew and tick
 - Steps: `shift-lead` (code), four checks in one superstep (code), `verifier` (code, no model), `triage` (the only model call, skipped when nothing to triage or no model), `clerk` (code). Reporter runs after the tick in `main`.
-- `applyTriage` rejects the whole answer on bad JSON/shape, unknown/duplicate/missing fingerprint, severity moved 2 steps, bad `related`. Only `severity`, `likelyCause` (<=200 chars, one line), `related` are used. Max 40 findings sent.
+- `applyTriage` rejects the whole answer on bad JSON/shape, unknown/duplicate/missing fingerprint, severity moved 2 steps, bad `related`. Only `severity`, `likelyCause` (<=200 chars, one line), `related` are used. Only root findings (Diagnostician) are sent, max 12, details cut at 160 chars; one call per tick; `MODEL_TIMEOUT_SECONDS` default 300.
 - Tick id `tick-<time to second>`; `ticks/current.json` before step 1 (continue if younger than one interval, else `tick.abandoned`); `ticks/last.json` after. Id and `now` are in the workflow input and must be identical on rerun.
 - Lock `$DATA_DIR/night-shift.lock` (`wx`, touched every 5 s, stale after 20 s; dead same-host pid taken at once; wait 25 s then exit 1). SIGTERM releases.
 

@@ -57,6 +57,8 @@ export interface RawNode {
 export interface RawTermination {
   reason?: string;
   exitCode?: number;
+  /** Read only to tell an OOM kill from another exit; never copied into a Finding. */
+  message?: string;
   finishedAt?: string;
 }
 
@@ -465,6 +467,7 @@ function pickTermination(terminated: V1ContainerStateTerminated | undefined) {
   return terminated && {
     reason: terminated.reason,
     exitCode: terminated.exitCode,
+    message: terminated.message,
     finishedAt: terminated.finishedAt,
   };
 }

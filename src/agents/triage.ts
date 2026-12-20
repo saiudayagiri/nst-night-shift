@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { REPO_SCOPE } from "../checks/repo.ts";
+import { diagnose, type ClusterLocator } from "./diagnostician.ts";
 import { makeFinding, SEVERITIES, severitySteps, worse, type Finding, type Severity } from "../findings.ts";
 
 /**
@@ -18,11 +19,11 @@ export const PR_REVIEW_DIGEST = "pr-review-digest";
 
 /** A digest lists this many pull requests in full and only the numbers of the rest. */
 export const MAX_DIGEST_LINES = 10;
-/** More Findings than this are not sent to the model: the prompt would outgrow a small model's window. */
-export const MAX_TRIAGE_FINDINGS = 40;
+/** The model sees at most this many root Findings: a CPU model of 3B parameters needs a short prompt to answer in time. */
+export const MAX_TRIAGE_FINDINGS = 12;
 export const MAX_CAUSE_CHARS = 200;
 
-const MAX_PROMPT_DETAIL_CHARS = 400;
+const MAX_PROMPT_DETAIL_CHARS = 160;
 const PULL_SUBJECT = /^pr\/([\w.-]+\/[\w.-]+)\/(\d+)$/;
 const EMAIL = /[\w.+-]{1,256}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,16}/g;
 
@@ -92,6 +93,31 @@ export function groupPullReviews(findings: readonly Finding[]): Finding[] {
 }
 
 // --- what the model is shown ---
+
+/**
+ * The Findings the model is asked about: the roots of the Diagnostician's cause chains (linked
+ * symptoms add nothing the code has not said), the most serious first, at most MAX_TRIAGE_FINDINGS.
+ * The same input gives the same list, so the Verifier and the Clerk step agree on it.
+ */
+export function triageCandidates(findings: readonly Finding[], clusterOf?: ClusterLocator): Finding[] {
+  const roots = new Set(
+    diagnose(findings, clusterOf)
+      .filter((finding) => finding.rootCause === finding.fingerprint)
+      .map((finding) => finding.fingerprint),
+  );
+  return findings
+    .filter((finding) => roots.has(finding.fingerprint))
+    .map((finding, index) => ({ finding, index }))
+    .toSorted((a, b) => severitySteps(a.finding.severity, b.finding.severity) || a.index - b.index)
+    .slice(0, MAX_TRIAGE_FINDINGS)
+    .map(({ finding }) => finding);
+}
+
+/** The Findings with the triaged versions of the candidates put in their places. */
+export function mergeTriaged(findings: readonly Finding[], triaged: readonly Finding[]): Finding[] {
+  const byFingerprint = new Map(triaged.map((finding) => [finding.fingerprint, finding]));
+  return findings.map((finding) => byFingerprint.get(finding.fingerprint) ?? finding);
+}
 
 /**
  * The user message for the Shift Lead's model: the Findings as JSON and nothing else. The
