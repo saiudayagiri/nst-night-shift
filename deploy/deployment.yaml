@@ -76,8 +76,7 @@ spec:
           env:
             - name: DATA_DIR
               value: /data
-            # The small CPU model in this namespace (deploy/ollama.yaml). Not secrets. The optional Secret keys of the
-            # same names below, when set, come later in this list and replace these.
+            # The small CPU model in this namespace (deploy/ollama.yaml). Not secrets; to use another model, edit these.
             - name: MODEL_BASE_URL
               value: http://ollama.night-shift:11434/v1
             - name: MODEL_NAME
@@ -88,10 +87,8 @@ spec:
               valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_TOKEN, optional: true } }
             - name: GITHUB_READ_TOKEN
               valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_READ_TOKEN, optional: true } }
-            - name: MODEL_BASE_URL
-              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: MODEL_BASE_URL, optional: true } }
-            - name: MODEL_NAME
-              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: MODEL_NAME, optional: true } }
+            - name: MODEL_API_KEY
+              valueFrom: { secretKeyRef: { name: night-shift-secrets, key: MODEL_API_KEY, optional: true } }
             - name: USER_RUN_WEBHOOK_URL
               valueFrom: { secretKeyRef: { name: night-shift-secrets, key: USER_RUN_WEBHOOK_URL, optional: true } }
           # Alive while the lock file is touched (every 5 s by the process; stale after 20 s).

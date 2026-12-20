@@ -32,6 +32,15 @@ function first<T>(list: readonly T[]): T {
   return item;
 }
 
+function shellcheckInstalled(): boolean {
+  try {
+    execFileSync("shellcheck", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The Night Shift Deployment (the one that is not ollama). */
 function nightShift(kind: string): Doc | undefined {
   return all.find(({ doc }) => doc.kind === kind && doc.metadata.name === "night-shift")?.doc;
@@ -75,7 +84,7 @@ describe("deploy manifests", () => {
       spec: { template: { spec: { containers: { env: { name: string; valueFrom?: { secretKeyRef: { name: string; optional?: boolean } } }[] }[] } } };
     };
     const refs = deployment.spec.template.spec.containers[0]?.env.filter((entry) => entry.valueFrom !== undefined) ?? [];
-    expect(refs.map((entry) => entry.name)).toEqual(["GITHUB_TOKEN", "GITHUB_READ_TOKEN", "MODEL_BASE_URL", "MODEL_NAME", "USER_RUN_WEBHOOK_URL"]);
+    expect(refs.map((entry) => entry.name)).toEqual(["GITHUB_TOKEN", "GITHUB_READ_TOKEN", "MODEL_API_KEY", "USER_RUN_WEBHOOK_URL"]);
     for (const entry of refs) {
       expect(entry.valueFrom?.secretKeyRef).toMatchObject({ name: "night-shift-secrets", optional: true });
     }
@@ -141,6 +150,19 @@ describe("deploy manifests", () => {
     expect(config.pulseUrls.filter((url) => url.includes("os.nstsdc.org"))).toEqual(["https://os.nstsdc.org/api/health"]);
     for (const journey of config.journeys) {
       expect(journey.everySeconds, journey.name).toBe(journey.url.includes("os.nstsdc.org") ? 300 : 60);
+    }
+  });
+});
+
+describe("container env", () => {
+  it("never names a variable twice in one container", () => {
+    for (const { name, doc } of all) {
+      const spec = doc as unknown as { spec?: { template?: { spec?: { containers?: { name: string; env?: { name: string }[] }[]; initContainers?: { name: string; env?: { name: string }[] }[] } } } };
+      const pod = spec.spec?.template?.spec;
+      for (const container of [...(pod?.containers ?? []), ...(pod?.initContainers ?? [])]) {
+        const names = (container.env ?? []).map((entry) => entry.name);
+        expect(names.filter((entry, index) => names.indexOf(entry) !== index), `${name} ${container.name}`).toEqual([]);
+      }
     }
   });
 });
@@ -222,16 +244,11 @@ describe("deploy scripts", () => {
     expect(text).toContain("--dry-run=server");
   });
 
-  it("are shellcheck-clean when shellcheck is installed", (context) => {
-    let installed = true;
-    try {
-      execFileSync("shellcheck", ["--version"], { stdio: "ignore" });
-    } catch {
-      installed = false;
-    }
-    if (!installed) {
-      context.skip();
-    }
-    execFileSync("shellcheck", scripts.map((name) => new URL(name, dir).pathname));
+  it.skipIf(!shellcheckInstalled())("are shellcheck-clean when shellcheck is installed", () => {
+    expect(() => { shellcheck(); }).not.toThrow();
   });
+
+  function shellcheck(): void {
+    execFileSync("shellcheck", scripts.map((name) => new URL(name, dir).pathname));
+  }
 });

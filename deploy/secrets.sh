@@ -6,7 +6,7 @@
 set -euo pipefail
 
 HOST=${NST_HOST:-nst-rn1}
-KEYS=(GITHUB_TOKEN GITHUB_READ_TOKEN MODEL_BASE_URL MODEL_NAME USER_RUN_WEBHOOK_URL)
+KEYS=(GITHUB_TOKEN GITHUB_READ_TOKEN MODEL_API_KEY USER_RUN_WEBHOOK_URL)
 
 yaml=$'apiVersion: v1\nkind: Secret\nmetadata:\n  name: night-shift-secrets\n  namespace: night-shift\ntype: Opaque\ndata:\n'
 count=0

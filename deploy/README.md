@@ -25,8 +25,8 @@ readable without a token from the pod (public), or the fetch fails with an HTTP 
 ## The model (CPU, in the namespace)
 
 `deployment.yaml` sets `MODEL_BASE_URL=http://ollama.night-shift:11434/v1`, `MODEL_NAME=qwen2.5:3b` and
-`MODEL_TIMEOUT_SECONDS=180` (CPU answers are slow) as plain env: they are not secrets. The optional `MODEL_BASE_URL` and
-`MODEL_NAME` keys of `night-shift-secrets` come later in the env list and replace them when set (`deploy/secrets.sh`).
+`MODEL_TIMEOUT_SECONDS=180` (CPU answers are slow) as plain env: they are not secrets (edit them to use another model). `MODEL_API_KEY` stays an optional key of
+`night-shift-secrets` (`deploy/secrets.sh`).
 Nothing is downloaded when the ollama pod starts. Pull the model once, after `deploy.sh` has applied `ollama.yaml`
 (`deploy.sh` prints these commands):
 
@@ -50,7 +50,7 @@ The Secret `night-shift-secrets` is **not** in git (see below).
 4. Secrets (all optional, read from the environment, never from arguments):
    `GITHUB_TOKEN=... GITHUB_READ_TOKEN=... deploy/secrets.sh`, then
    `ssh nst-rn1 'sudo -n k3s kubectl -n night-shift rollout restart deployment/night-shift'`.
-   Keys: `GITHUB_TOKEN`, `GITHUB_READ_TOKEN`, `MODEL_BASE_URL`, `MODEL_NAME`, `USER_RUN_WEBHOOK_URL`. Without
+   Keys: `GITHUB_TOKEN`, `GITHUB_READ_TOKEN`, `MODEL_API_KEY`, `USER_RUN_WEBHOOK_URL`. Without
    `GITHUB_TOKEN` the Clerk stays in dry run (the run log shows the issues it would open).
 5. `deploy/logs.sh` tails the pod log (`deploy/logs.sh --since=1h` for a window).
 
