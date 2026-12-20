@@ -290,6 +290,11 @@ function json(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
 
+/** How many pull requests a `pr-unreviewed` finding (one) or a review digest (its first line says) stands for. */
+function waitingPulls(kind: string, detail: string): number {
+  return kind === "pr-unreviewed" ? 1 : Number(/^(\d+) pull request/.exec(detail)?.[1] ?? 0);
+}
+
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)];
 }
@@ -692,13 +697,16 @@ export function buildCrew(options: CrewOptions): Crew {
           now: tick.now,
           status,
           resumed: resumedFrom !== undefined,
-          findings: outcome.findings.map(({ fingerprint, cluster, kind, severity, subject, rootCause }) => ({
+          findings: outcome.findings.map(({ fingerprint, cluster, kind, severity, subject, rootCause, why, detail }) => ({
             fingerprint,
             scope: cluster,
             kind,
             severity,
             subject,
             ...(rootCause === undefined ? {} : { root: rootCause }),
+            // The Diagnostician's line is published in the issue anyway; the Reporter's "Do these first" quotes it.
+            ...(why === undefined ? {} : { why }),
+            ...(kind === "pr-review-digest" || kind === "pr-unreviewed" ? { prs: waitingPulls(kind, detail) } : {}),
           })),
           dropped: outcome.dropped.length,
           uncheckedScopes: outcome.uncheckedScopes,

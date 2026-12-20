@@ -89,6 +89,19 @@ describe("parseConfig", () => {
     expect(off).toEqual({ cronJobs: [], logs: { selectors: [], patterns: {} }, refreshWorkflow: null });
   });
 
+  it("takes an optional label for a site and a journey, and gives the default journeys one", () => {
+    const config = parseConfig({
+      ...valid,
+      urls: ["https://os.nstsdc.org", { url: "https://memory.airis.org.in", label: "Team Memory" }],
+      journeys: [{ name: "a-b", label: "Page A", url: "https://os.nstsdc.org/a" }, { name: "c", url: "https://os.nstsdc.org/c" }],
+    });
+    expect(config.siteLabels).toEqual({ "https://memory.airis.org.in": "Team Memory" });
+    expect(config.journeys.map((journey) => journey.label)).toEqual(["Page A", undefined]);
+    expect(parseConfig(valid).siteLabels).toBeUndefined();
+    expect(parseConfig(valid).journeys.map((journey) => journey.label)).toEqual(["Tracker home page", "Leaderboard API", "Organizations page", "Contributors page", "Pune dashboard", "Rishihood dashboard"]);
+    expect(() => parseConfig({ ...valid, urls: [{ url: "https://os.nstsdc.org", label: "" }] })).toThrow(ConfigError);
+  });
+
   it("times six user journeys by default, with a cluster only where the config reads it", () => {
     const journeys = parseConfig(valid).journeys;
 
@@ -321,6 +334,7 @@ describe("loadConfig", () => {
         "https://cluster.nstsdc.org": "pune",
         "https://memory.airis.org.in": "rishihood",
       },
+      siteLabels: { "https://os.nstsdc.org": "Tracker", "https://cluster.nstsdc.org": "Pune dashboard", "https://memory.airis.org.in": "Team Memory" },
       issuesRepo,
       tracker: { ...defaultTracker, cluster: "pune" },
       // The example names the cluster the tracker runs in, so a CronJob that is missing there is a finding.

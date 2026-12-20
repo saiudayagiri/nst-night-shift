@@ -235,6 +235,8 @@ export function hostOfSubject(subject: string): string | undefined {
 
 export interface JourneyLine {
   readonly name: string;
+  /** The config's `label`, when it has one. */
+  readonly label?: string;
   readonly url: string;
   readonly warnMs: number;
   readonly stats: JourneyStats;
@@ -255,7 +257,7 @@ export function journeyLines(samples: readonly JourneySample[], journeys: readon
       samples.filter((sample) => sample.journey === journey.name),
       journey,
     );
-    return stats === undefined ? [] : [{ name: journey.name, url: journey.url, warnMs: journey.warnMs, stats }];
+    return stats === undefined ? [] : [{ name: journey.name, ...(journey.label === undefined ? {} : { label: journey.label }), url: journey.url, warnMs: journey.warnMs, stats }];
   });
 }
 

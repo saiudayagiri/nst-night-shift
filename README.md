@@ -5,7 +5,7 @@ Night Shift is an Omega crew that does the nightly rounds nobody does, for the i
 - Every 30 minutes it reads two k3s clusters, the sites they serve and the tracker's GitHub repo, read-only.
 - It opens **one GitHub issue per real problem**, with the check to run by hand, a runbook and a likely root cause. It comments only when something changes and closes the issue when the problem has been gone for three ticks.
 - Warnings must show in two ticks in a row before they become an issue, and info findings never do. A person silences an issue with the label `night-shift:ack`.
-- At 07:00 IST it posts a short **morning report**: what needs a human, what is acknowledged, what fixed itself, a few quiet stats.
+- At 07:00 IST it posts a **morning report** a maintainer can act on in a minute: one status row per system, what to do first (with the why and the first command), a chart of the night, per-system numbers, and what changed since last night.
 - Kill the pod in the middle of a tick and the next pod resumes from the checkpoint, with no duplicate issue.
 
 Built for the WeMakeDevs Night Shift hackathon (17–23 Dec 2026). The plan and its hard limits are in [docs/PLAN.md](docs/PLAN.md).
@@ -73,7 +73,7 @@ npm install
 DATA_DIR=/tmp/night-shift node src/main.ts --once --dry-run --config config/example.yaml
 # The loop: a tick now, then one at every slot start.
 node src/main.ts --config config/night-shift.yaml
-# The morning report for the last 12 hours, printed: no tick, nothing posted.
+# The morning report for the last 12 hours, printed to stdout: no tick, nothing posted.
 node src/main.ts --report-now --dry-run --config config/night-shift.yaml
 ```
 

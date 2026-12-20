@@ -19,10 +19,11 @@ data:
       pune: "ssh nst-cluster, then sudo kubectl"
       rishihood: "ssh nst-rn1, then sudo -n k3s kubectl"
     urls:
-      - { url: https://os.nstsdc.org, cluster: pune }
-      - { url: https://cluster.nstsdc.org, cluster: pune }
-      - { url: https://cluster.airis.org.in, cluster: rishihood }
-      - { url: https://memory.airis.org.in, cluster: rishihood }
+      # `label` is the name the morning report uses.
+      - { url: https://os.nstsdc.org, cluster: pune, label: Tracker }
+      - { url: https://cluster.nstsdc.org, cluster: pune, label: Pune dashboard }
+      - { url: https://cluster.airis.org.in, cluster: rishihood, label: Rishihood dashboard }
+      - { url: https://memory.airis.org.in, cluster: rishihood, label: Team Memory }
     pulseSeconds: 30
     # Light on the fragile tracker (os.nstsdc.org): only its health route is pulsed, and its journeys run every 5 minutes.
     pulseUrls:
@@ -31,13 +32,13 @@ data:
       - https://os.nstsdc.org/api/health
     # Slow requests are filed once per host (night-shift issue `Slow request: host/<host>`), with a table of its journeys.
     journeys:
-      - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 300 }
-      - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune, everySeconds: 300 }
-      - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune, everySeconds: 300 }
-      - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune, everySeconds: 300 }
-      - { name: pune-dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
-      - { name: rishihood-dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
-      - { name: memory-airis, url: "https://memory.airis.org.in", cluster: rishihood }
+      - { name: tracker-home, label: Tracker home page, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 300 }
+      - { name: tracker-leaderboard-api, label: Leaderboard API, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune, everySeconds: 300 }
+      - { name: tracker-organizations, label: Organizations page, url: "https://os.nstsdc.org/organizations", cluster: pune, everySeconds: 300 }
+      - { name: tracker-contributors, label: Contributors page, url: "https://os.nstsdc.org/contributors", cluster: pune, everySeconds: 300 }
+      - { name: pune-dashboard, label: Pune dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
+      - { name: rishihood-dashboard, label: Rishihood dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
+      - { name: memory-airis, label: Team Memory, url: "https://memory.airis.org.in", cluster: rishihood }
     repo: nst-sdc/Open-Source-Tracker-NST
     issuesRepo: saiudayagiri/nst-night-shift
     tracker:

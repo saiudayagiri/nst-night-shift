@@ -831,7 +831,7 @@ describe("the Reporter, run by the crew", () => {
     const result = await night.runReport(upTo(1));
 
     expect(result).toMatchObject({ date: "2026-12-18", summary: "model", outcome: "posted" });
-    expect(result.text.split("\n")[4]).toBe("5 problems need a human. Both of the 2 ticks ran.");
+    expect(result.text.split("\n")[8]).toBe("5 problems need a human. Both of the 2 ticks ran.");
     expect(asked.map((request) => request.agent.id)).toEqual(["shift-lead", "shift-lead", "reporter"]);
     expect(asked.at(-1)?.agent.instructions).toBe(readFileSync(new URL("../src/prompts/reporter.md", import.meta.url), "utf8").trim());
     expect(readFileSync(join(dataDir, "reports", "2026-12-18.md"), "utf8")).toBe(result.text);
@@ -847,7 +847,7 @@ describe("the Reporter, run by the crew", () => {
     const result = await night.runReport(upTo(0));
 
     expect(result).toMatchObject({ summary: "plain", summaryReason: "the answer mentions a number that is not in the facts: 7, 99.99", outcome: "posted" });
-    expect(result.text.split("\n")[4]).toBe("5 open problems need a human: 1 critical and 4 warnings. The only tick ran to the end, and every site answered every probe.");
+    expect(result.text.split("\n")[8]).toBe("5 open problems need a human: 1 critical and 4 warnings. The only tick ran to the end, and every site answered every probe.");
     expect(logged("reporter.summary_rejected")).toHaveLength(1);
   });
 
@@ -869,7 +869,7 @@ describe("the Reporter, run by the crew", () => {
     const result = await night.runReport(upTo(0));
 
     expect(result).toMatchObject({ summary: "plain", summaryReason: "no model configured", outcome: "posted" });
-    expect(result.text).toContain("- Model triage: off (no model configured)");
+    expect(result.text).toContain("- Model triage, ticks: off (no model configured)");
     expect(asked).toEqual([]);
   });
 
@@ -881,7 +881,7 @@ describe("the Reporter, run by the crew", () => {
 
     expect(result.outcome).toBe("dry-run");
     expect(logged("reporter.dry_run")).toMatchObject([{ repo: ISSUES_REPO, body: result.text }]);
-    expect(result.text).toContain("- **critical** `Node not Ready: node/pune-w-2 (pune)`, since 18 Dec, 17:30 IST");
+    expect(result.text).toContain("1. **Node not Ready: node pune-w-2** (critical) · open since 18 Dec, 17:30 IST");
     expect(result.text).toContain("- Dry run: nothing was written to GitHub");
     expect(world.github.requests).toEqual([]);
   });

@@ -1,14 +1,14 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { p95 } from "../checks/sites.ts";
-import type { Config } from "../config.ts";
+import type { Config, JourneyConfig } from "../config.ts";
 import { deploysBetween, type DeployLine } from "../deploy-state.ts";
-import { journeyLines, readJourneys, slowestHour, type JourneyLine, type SlowestHour } from "../journeys.ts";
+import { journeyHost, journeyLines, percentile, readJourneys, slowestHour, type JourneyLine, type JourneySample, type SlowestHour } from "../journeys.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
-import { ClerkStateError, fileClerkStore, kindTitle, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, type ClerkState, type ClerkStore } from "./clerk.ts";
+import { ClerkStateError, fileClerkStore, kindTitle, knownKinds, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, runbookOf, type ClerkState, type ClerkStore } from "./clerk.ts";
 
 /**
  * The Reporter. Once a morning it writes `<dataDir>/reports/YYYY-MM-DD.md` about the night and
@@ -74,6 +74,16 @@ export interface OpenProblem {
   readonly root?: string;
   readonly severity: "critical" | "warning";
   readonly title: string;
+  /** The finding behind it, when the run log still has it (or the title says it). */
+  readonly kind?: string;
+  readonly scope?: string;
+  readonly subject?: string;
+  /** The Diagnostician's one line on why it happens. */
+  readonly why?: string;
+  /** Id of the system it belongs to (`SystemFacts.id`). */
+  readonly system: string;
+  /** What is wrong in human words: the kind of problem and the subject's label. */
+  readonly what: string;
   /** Undefined after a dry-run night: no issue was opened. */
   readonly issue?: IssueLink;
   /** ISO time the problem was first seen. Null when nothing kept it. */
@@ -88,7 +98,10 @@ export interface OpenProblem {
 }
 
 export interface FixedProblem {
+  readonly fingerprint: string;
   readonly title: string;
+  readonly system: string;
+  readonly what: string;
   readonly issue: IssueLink;
   /** ISO times of the ticks that opened and closed the issue. */
   readonly opened: string;
@@ -97,6 +110,8 @@ export interface FixedProblem {
 
 export interface SiteStat {
   readonly url: string;
+  /** The config's label for the site, or its host (and path). */
+  readonly label: string;
   readonly probes: number;
   /** Probes the site answered with a status under 500. */
   readonly up: number;
@@ -137,6 +152,8 @@ export interface NightRun {
     /** Whether a model was configured in the last tick. */
     readonly on: boolean;
     readonly applied: number;
+    /** Ticks in which the model's answer was applied for the findings it covered only. */
+    readonly partial: number;
     readonly rejected: number;
     readonly unavailable: number;
   };
@@ -147,6 +164,74 @@ export interface NightRun {
   /** ISO times of the first and the last tick. Null when no tick ran. */
   readonly firstTick: string | null;
   readonly lastTick: string | null;
+}
+
+export type Status = "ok" | "warn" | "down";
+
+/** One of the things the report is about, with what was measured for it. */
+export interface SystemFacts {
+  readonly id: string;
+  readonly name: string;
+  readonly status: Status;
+  /** `slow 3h`, `down all night`: empty when the status is ok. */
+  readonly note: string;
+  readonly sites: readonly SiteStat[];
+  readonly journeys: readonly (JourneyLine & { readonly label: string })[];
+  /** Hours of the window in which a journey's p95 was over its limit. */
+  readonly slowHours: number;
+  /** The cluster's reads, for a cluster. */
+  readonly cluster?: ClusterStat;
+  readonly caches: readonly CacheStat[];
+  /** Times the tracker's caches were rebuilt in the window, from the cache times the ticks read. Undefined without readings. */
+  readonly refreshRuns?: number;
+  /** Ticks that saw GitHub's rate limit in the tracker's logs. */
+  readonly rateLimitTicks: number;
+  readonly deploys: readonly DeployLine[];
+  /** Pull requests waiting for a first review, as the last tick saw them. Undefined: no tick saw the check. */
+  readonly prsWaiting?: number;
+  /** Student runs, as counts of ticks that saw stopped and waiting runs. Only for the student runs system. */
+  readonly runs?: { readonly stoppedTicks: number; readonly waitingTicks: number };
+}
+
+/** One of the (at most 3) things to do first: an open root problem. */
+export interface ActionItem {
+  readonly problem: OpenProblem;
+  /** Open problems it explains, not counting itself. */
+  readonly symptoms: number;
+  /** The runbook's first line, plain words. */
+  readonly meaning?: string;
+  /** The first command of the runbook's Check. */
+  readonly command?: string;
+  /** How to get a shell, when the config says. */
+  readonly access?: string;
+}
+
+/** An incident as the chart draws it. */
+export interface Incident {
+  readonly system: string;
+  readonly what: string;
+  readonly state: "critical" | "warning" | "fixed";
+  /** ISO times, cut to the window. */
+  readonly start: string;
+  readonly end: string;
+}
+
+/** What a night leaves behind for the next report to compare with: `reports/YYYY-MM-DD.json`. */
+export const reportSummarySchema = z.object({
+  version: z.literal(1),
+  date: z.string(),
+  open: z.array(z.object({ key: z.string(), what: z.string(), severity: z.enum(["critical", "warning"]), issue: z.number().optional(), url: z.string().optional() })),
+  systems: z.record(z.string(), z.enum(["ok", "warn", "down"])).default({}),
+});
+export type ReportSummary = z.infer<typeof reportSummarySchema>;
+
+export interface Comparison {
+  /** The date of the report compared with. */
+  readonly since: string;
+  readonly added: ReportSummary["open"];
+  readonly fixed: ReportSummary["open"];
+  readonly worse: ReportSummary["open"];
+  readonly still: ReportSummary["open"];
 }
 
 /** Everything a report says, as plain JSON. Code computed every number in it. */
@@ -175,6 +260,13 @@ export interface NightFacts {
   /** The hour of the window in which a journey was slowest. */
   readonly slowestHour?: SlowestHour | undefined;
   readonly run: NightRun;
+  readonly systems: readonly SystemFacts[];
+  /** At most 3 open root problems, most urgent first. */
+  readonly actions: readonly ActionItem[];
+  /** Open and fixed incidents, for the chart, in the order the chart lists them (most urgent first). */
+  readonly incidents: readonly Incident[];
+  /** Against the report before this one. Undefined when there is none. */
+  readonly comparison?: Comparison | undefined;
 }
 
 // --- reading the run log ---
@@ -186,6 +278,9 @@ const findingLineSchema = z.object({
   severity: z.string(),
   subject: z.string(),
   root: z.string().optional(),
+  why: z.string().optional(),
+  /** Pull requests a review finding stands for. */
+  prs: z.number().optional(),
 });
 
 /** The part of a `tick.finished` line the report counts from. */
@@ -226,7 +321,11 @@ interface NightLog {
   readonly dryTitles: ReadonlyMap<string, string>;
   /** What the last `tick.opened` line said about the model. Undefined when there is none. */
   readonly triageOn: boolean | undefined;
+  /** Every finding a finished tick of the window saw, by fingerprint; a later tick's line replaces an earlier one. */
+  readonly seen: ReadonlyMap<string, FindingLine>;
 }
+
+type FindingLine = z.infer<typeof findingLineSchema>;
 
 function dryKey(tickId: string, fingerprint: string): string {
   return `${tickId}\n${fingerprint}`;
@@ -249,6 +348,7 @@ function readNight(lines: readonly RunLogLine[], fromMs: number, toMs: number): 
   const opened: IssueEvent[] = [];
   const closed: IssueEvent[] = [];
   const dryTitles = new Map<string, string>();
+  const seen = new Map<string, FindingLine>();
   let triageOn: boolean | undefined;
   for (const line of lines) {
     const tick = typeof line.tickId === "string" ? ticks.get(line.tickId) : undefined;
@@ -267,6 +367,9 @@ function readNight(lines: readonly RunLogLine[], fromMs: number, toMs: number): 
         if (parsed.success) {
           tick.status = "succeeded";
           tick.finished = parsed.data;
+          for (const finding of parsed.data.findings) {
+            seen.set(finding.fingerprint, finding);
+          }
         }
         break;
       }
@@ -292,7 +395,152 @@ function readNight(lines: readonly RunLogLine[], fromMs: number, toMs: number): 
         break;
     }
   }
-  return { ticks: [...ticks.values()].sort((a, b) => a.now - b.now), opened, closed, dryTitles, triageOn };
+  return { ticks: [...ticks.values()].sort((a, b) => a.now - b.now), opened, closed, dryTitles, triageOn, seen };
+}
+
+// --- naming: the systems, and human words for subjects ---
+
+interface SystemRef {
+  readonly id: string;
+  readonly name: string;
+}
+
+const TRACKER: SystemRef = { id: "tracker", name: "Tracker" };
+const STUDENTS: SystemRef = { id: "students", name: "Student runs" };
+const REPO: SystemRef = { id: "repo", name: "Tracker repo & deploys" };
+const OTHER: SystemRef = { id: "other", name: "Other" };
+
+/** `tracker-home` as `Tracker home`: what a subject is called when the config gives no label. */
+function readable(text: string): string {
+  const words = text.replaceAll(/[-_]+/g, " ").replaceAll(/\s+/g, " ").trim();
+  return words === "" ? text : `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+function hostOf(url: string): string {
+  return URL.canParse(url) ? new URL(url).host : url;
+}
+
+interface Namer {
+  siteLabel(url: string): string;
+  journeyLabel(name: string): string;
+  systemOfHost(host: string): SystemRef;
+  systemOfJourney(journey: Pick<JourneyConfig, "url">): SystemRef;
+  clusterSystem(name: string): SystemRef;
+  systemOf(scope: string | undefined, subject: string | undefined, kind: string | undefined): SystemRef;
+  /** A finding's subject in words: `journey/tracker-home` is `Tracker home page`, `site/os.nstsdc.org` is `os.nstsdc.org`. */
+  human(subject: string): string;
+}
+
+function namerOf(config: Config): Namer {
+  const known = new Set(config.clusters.map((cluster) => cluster.name));
+  const trackerHost = hostOf(config.tracker.url);
+  const siteLabel = (url: string): string => shown(config.siteLabels?.[url] ?? siteName(url));
+  const journeyLabel = (name: string): string => shown(config.journeys.find((journey) => journey.name === name)?.label ?? readable(name));
+  const hostLabel = (host: string): string => {
+    const url = config.urls.find((candidate) => hostOf(candidate) === host && config.siteLabels?.[candidate] !== undefined);
+    if (url !== undefined) {
+      return siteLabel(url);
+    }
+    const labelled = config.journeys.filter((journey) => journeyHost(journey) === host && journey.label !== undefined);
+    return shown(labelled.length === 1 ? (labelled[0]?.label ?? host) : host);
+  };
+  const clusterSystem = (name: string): SystemRef => ({ id: `cluster:${name}`, name: `${readable(name)} cluster` });
+  const clusterOfHost = (host: string): string | undefined =>
+    config.urls.flatMap((url) => (hostOf(url) === host && config.urlClusters[url] !== undefined ? [config.urlClusters[url]] : []))[0] ??
+    config.journeys.find((journey) => journeyHost(journey) === host && journey.cluster !== undefined)?.cluster;
+  // A cluster's own dashboard is part of the cluster; any other site stands for itself.
+  const isDashboard = (host: string): boolean => host.startsWith("cluster.") || config.journeys.some((journey) => journeyHost(journey) === host && journey.name.includes("dashboard"));
+  const systemOfHost = (host: string): SystemRef => {
+    if (host === trackerHost) {
+      return TRACKER;
+    }
+    const cluster = clusterOfHost(host);
+    return isDashboard(host) && cluster !== undefined && known.has(cluster) ? clusterSystem(cluster) : { id: `site:${host}`, name: hostLabel(host) };
+  };
+  return {
+    siteLabel,
+    journeyLabel,
+    systemOfHost,
+    clusterSystem,
+    systemOfJourney: (journey) => systemOfHost(journeyHost(journey)),
+    systemOf(scope, subject, kind) {
+      if (kind?.startsWith("user-run") === true) {
+        return STUDENTS;
+      }
+      if (scope === "tracker") {
+        return TRACKER;
+      }
+      if (scope === "repo" || scope === "deploys") {
+        return REPO;
+      }
+      if (scope === "sites") {
+        const [head = "", rest = ""] = (subject ?? "").split(/\/(.*)/s);
+        const journey = head === "journey" ? config.journeys.find((candidate) => candidate.name === rest) : undefined;
+        const host = journey === undefined ? (head === "site" || head === "host" ? rest.split("/")[0] : undefined) : journeyHost(journey);
+        return host === undefined || host === "" ? OTHER : systemOfHost(host);
+      }
+      return scope !== undefined && known.has(scope) ? clusterSystem(scope) : OTHER;
+    },
+    human(subject) {
+      const [head = "", rest = ""] = subject.split(/\/(.*)/s);
+      switch (head) {
+        case "journey":
+          return journeyLabel(rest);
+        case "site": {
+          const url = config.urls.find((candidate) => siteName(candidate) === rest);
+          return url === undefined ? hostLabel(rest.split("/")[0] ?? rest) : siteLabel(url);
+        }
+        case "host":
+          return hostLabel(rest);
+        case "node":
+          return shown(`node ${rest}`);
+        case "cluster":
+          return shown(`${readable(rest)} cluster`);
+        case "user-runs":
+          return shown(`student runs on ${readable(rest)}`);
+        case "tracker":
+          return shown(`tracker data (${rest.split("/").at(-1) ?? rest})`);
+        default:
+          return shown(subject);
+      }
+    },
+  };
+}
+
+type Describe = (fingerprint: string | undefined, title: string) => Described;
+
+interface Described {
+  readonly kind?: string;
+  readonly scope?: string;
+  readonly subject?: string;
+  readonly why?: string;
+  readonly system: string;
+  readonly what: string;
+}
+
+/**
+ * What a problem is, from the run log's finding when a tick of the window saw it, else from its
+ * title (`Kind title: subject (scope)`, which the Clerk writes and never changes).
+ */
+function describer(night: NightLog, namer: Namer, registry: Map<string, SystemRef>): (fingerprint: string | undefined, title: string) => Described {
+  return (fingerprint, title) => {
+    const line = fingerprint === undefined ? undefined : night.seen.get(fingerprint);
+    const parsed = /^(.+?): (\S+) \(([\w-]+)\)$/.exec(title);
+    const kind = line?.kind ?? (parsed === null ? undefined : knownKinds().find((candidate) => kindTitle(candidate) === parsed[1]));
+    const subject = line?.subject ?? parsed?.[2];
+    const scope = line?.scope ?? parsed?.[3];
+    const head = kind === undefined ? parsed?.[1] : kindTitle(kind);
+    const system = namer.systemOf(scope, subject, kind);
+    registry.set(system.id, system);
+    return {
+      ...(kind === undefined ? {} : { kind }),
+      ...(scope === undefined ? {} : { scope }),
+      ...(subject === undefined ? {} : { subject }),
+      ...(line?.why === undefined ? {} : { why: shown(line.why) }),
+      system: system.id,
+      what: head === undefined || subject === undefined ? shown(title) : `${head}: ${namer.human(subject)}`,
+    };
+  };
 }
 
 // --- gathering ---
@@ -330,19 +578,21 @@ function bySeverityThenAge(a: OpenProblem, b: OpenProblem): number {
 }
 
 /** The open issues as the Clerk's state has them. An issue with no known severity is left out: nothing says it is urgent. */
-function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean): OpenProblem[] {
+function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean, describe: Describe): OpenProblem[] {
   return Object.entries(state.issues).flatMap(([fingerprint, issue]) => {
     if (!isUrgent(issue.severity) || (issue.ack === true) !== acknowledged) {
       return [];
     }
     const since = issue.since !== undefined && !Number.isNaN(Date.parse(issue.since)) ? issue.since : null;
     const absentTicks = state.absent[fingerprint]?.ticks ?? 0;
+    const title = shown(issue.title ?? `issue ${String(issue.number)}`);
     return [
       {
         fingerprint,
         ...(issue.root === undefined ? {} : { root: issue.root }),
         severity: issue.severity,
-        title: shown(issue.title ?? `issue ${String(issue.number)}`),
+        title,
+        ...describe(fingerprint, title),
         issue: { number: issue.number, url: issue.url },
         since,
         newTonight: since !== null && Date.parse(since) > fromMs,
@@ -356,7 +606,7 @@ function problemsFromState(state: ClerkState, fromMs: number, acknowledged: bool
  * The problems of the last finished tick, for a night that has no issues to go by: a dry run, or a
  * Clerk that never kept its state. `since` is then the first tick of the window that saw the problem.
  */
-function problemsFromLog(night: NightLog): OpenProblem[] {
+function problemsFromLog(night: NightLog, describe: Describe): OpenProblem[] {
   const done = night.ticks.filter((tick) => tick.finished !== undefined);
   const last = done.at(-1);
   return (last?.finished?.findings ?? []).flatMap((finding) => {
@@ -373,6 +623,7 @@ function problemsFromLog(night: NightLog): OpenProblem[] {
         ...(finding.root === undefined ? {} : { root: finding.root }),
         severity: finding.severity,
         title: shown(title),
+        ...describe(finding.fingerprint, shown(title)),
         since: first === undefined ? null : iso(first.now),
         newTonight,
       },
@@ -401,14 +652,19 @@ function loadClerkState(store: ClerkStore, log: Pick<RunLog, "warn"> | undefined
 }
 
 /** Issues that were opened in the window and closed in it, because the problem went away. */
-function fixedProblems(night: NightLog): FixedProblem[] {
+function fixedProblems(night: NightLog, describe: Describe): FixedProblem[] {
   return night.opened.flatMap((open) => {
     const close = night.closed.find((candidate) => candidate.number === open.number);
+    const title = shown(open.title ?? `issue ${String(open.number)}`);
+    const { system, what } = describe(open.fingerprint, title);
     return close === undefined
       ? []
       : [
           {
-            title: shown(open.title ?? `issue ${String(open.number)}`),
+            fingerprint: open.fingerprint,
+            title,
+            system,
+            what,
             issue: { number: open.number, url: open.url },
             opened: iso(open.tick.now),
             closed: iso(close.tick.now),
@@ -421,7 +677,7 @@ function runOf(night: NightLog): NightRun {
   const { ticks } = night;
   const finished = ticks.flatMap((tick) => (tick.finished === undefined ? [] : [tick.finished]));
   const triaged = (status: string): number => finished.filter((tick) => tick.triage?.status === status).length;
-  const triage = { applied: triaged("applied") + triaged("partial"), rejected: triaged("rejected"), unavailable: triaged("unavailable") };
+  const triage = { applied: triaged("applied"), partial: triaged("partial"), rejected: triaged("rejected"), unavailable: triaged("unavailable") };
   const failed = ticks.filter((tick) => tick.status === "failed").length;
   return {
     ticks: ticks.length,
@@ -431,7 +687,7 @@ function runOf(night: NightLog): NightRun {
     resumes: ticks.reduce((sum, tick) => sum + tick.resumes, 0),
     verifierDrops: finished.reduce((sum, tick) => sum + tick.dropped, 0),
     // No `tick.opened` line to go by: the model was there if it was ever asked.
-    triage: { on: night.triageOn ?? triage.applied + triage.rejected + triage.unavailable > 0, ...triage },
+    triage: { on: night.triageOn ?? triage.applied + triage.partial + triage.rejected + triage.unavailable > 0, ...triage },
     dryRun: finished.at(-1)?.clerk?.mode === "dry-run",
     clerkTroubles: finished.filter((tick) => tick.clerk !== undefined && tick.clerk.mode !== "dry-run" && (!tick.clerk.ok || tick.clerk.errors > 0)).length,
     firstTick: ticks[0] === undefined ? null : iso(ticks[0].now),
@@ -457,9 +713,13 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const night = readNight(readRunLog(dataDir, from, to), from.getTime(), to.getTime());
   const run = runOf(night);
 
+  const namer = namerOf(config);
+  const registry = new Map<string, SystemRef>();
+  const describe = describer(night, namer, registry);
   const state = run.dryRun ? undefined : loadClerkState(sources.clerkStore ?? fileClerkStore(dataDir), log);
-  const needsHuman = (state === undefined ? problemsFromLog(night) : problemsFromState(state, from.getTime(), false)).sort(bySeverityThenAge);
-  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true).sort(bySeverityThenAge);
+  const needsHuman = (state === undefined ? problemsFromLog(night, describe) : problemsFromState(state, from.getTime(), false, describe)).sort(bySeverityThenAge);
+  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true, describe).sort(bySeverityThenAge);
+  const fixedItself = fixedProblems(night, describe);
 
   const journeySamples = readJourneys(dataDir, from, to);
   const measured = history.sitesBetween(from, to);
@@ -469,6 +729,7 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     const slowest = p95(answered.flatMap((probe) => (probe.latencyMs === null ? [] : [probe.latencyMs])));
     return {
       url,
+      label: namer.siteLabel(url),
       probes: probes.length,
       up: answered.length,
       uptimePercent: probes.length === 0 ? null : percent(answered.length, probes.length),
@@ -496,7 +757,10 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     };
   });
 
-  return {
+  const deploys = deploysBetween(dataDir, from, to);
+  const slowRequests = journeyLines(journeySamples, config.journeys);
+  const systems = systemsOf({ config, namer, registry, night, run, needsHuman, sites, clusters, caches, cached, deploys, slowRequests, samples: journeySamples, from: from.getTime() });
+  const current = {
     date: request.date,
     from: from.toISOString(),
     to: to.toISOString(),
@@ -505,14 +769,263 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     needsHuman,
     acknowledged,
     notes: notesFromLog(night),
-    fixedItself: fixedProblems(night),
+    fixedItself,
     sites,
     clusters,
     caches,
-    deploys: deploysBetween(dataDir, from, to),
-    slowRequests: journeyLines(journeySamples, config.journeys),
+    deploys,
+    slowRequests,
     slowestHour: slowestHour(journeySamples, config.journeys, from),
     run,
+    systems,
+    actions: actionsOf(needsHuman, config),
+    incidents: incidentsOf(needsHuman, fixedItself, from.getTime(), to.getTime()),
+  };
+  const previous = readPreviousSummary(dataDir, request.date);
+  return { ...current, comparison: previous === undefined ? undefined : compare(previous, summaryOf(current)) };
+}
+
+// --- systems, actions, incidents and the comparison ---
+
+/** A problem that no other open problem explains. */
+function isRoot(problem: OpenProblem, all: readonly OpenProblem[]): boolean {
+  return problem.root === undefined || problem.root === problem.fingerprint || !all.some((other) => other.fingerprint === problem.root);
+}
+
+const DOWN_KINDS = new Set(["site-down", "site-error", "tracker-down", "no-backend", "tunnel-down", "cluster-unreachable"]);
+const DOWN_BELOW_PERCENT = 90;
+
+interface SystemInputs {
+  readonly config: Config;
+  readonly namer: Namer;
+  readonly registry: ReadonlyMap<string, SystemRef>;
+  readonly night: NightLog;
+  readonly run: NightRun;
+  readonly needsHuman: readonly OpenProblem[];
+  readonly sites: readonly SiteStat[];
+  readonly clusters: readonly ClusterStat[];
+  readonly caches: readonly CacheStat[];
+  readonly cached: readonly { readonly period: string; readonly cachedAt: string | null }[];
+  readonly deploys: readonly DeployLine[];
+  readonly slowRequests: readonly JourneyLine[];
+  readonly samples: readonly JourneySample[];
+  readonly from: number;
+}
+
+/** The hours (counted from the window's start) in which any journey's p95 was over its `warnMs`. */
+function slowHourKeys(samples: readonly JourneySample[], journeys: readonly JourneyConfig[], from: number): Set<string> {
+  const keys = new Set<string>();
+  for (const journey of journeys) {
+    const byHour = new Map<number, number[]>();
+    for (const sample of samples) {
+      if (sample.journey === journey.name && sample.ms !== null) {
+        const hour = Math.floor((Date.parse(sample.ts) - from) / HOUR_MS);
+        byHour.set(hour, [...(byHour.get(hour) ?? []), sample.ms]);
+      }
+    }
+    for (const [hour, times] of byHour) {
+      if ((percentile(times, 95) ?? 0) > journey.warnMs) {
+        keys.add(String(hour));
+      }
+    }
+  }
+  return keys;
+}
+
+function systemsOf(input: SystemInputs): SystemFacts[] {
+  const { config, namer, night, needsHuman } = input;
+  const order = new Map<string, SystemRef>();
+  const add = (ref: SystemRef): void => {
+    if (!order.has(ref.id)) {
+      order.set(ref.id, ref);
+    }
+  };
+  add(TRACKER);
+  for (const cluster of config.clusters) {
+    add(namer.clusterSystem(cluster.name));
+  }
+  for (const url of config.urls) {
+    add(namer.systemOfHost(hostOf(url)));
+  }
+  for (const journey of config.journeys) {
+    add(namer.systemOfJourney(journey));
+  }
+  if (config.clusters.some((cluster) => cluster.userNamespacePrefix !== null)) {
+    add(STUDENTS);
+  }
+  add(REPO);
+  for (const ref of input.registry.values()) {
+    add(ref);
+  }
+
+  const finished = night.ticks.flatMap((tick) => (tick.finished === undefined ? [] : [tick.finished]));
+  const ticksWith = (test: (finding: FindingLine) => boolean): number => finished.filter((tick) => tick.findings.some(test)).length;
+  const last = finished.at(-1);
+  const firstTick = input.run.firstTick === null ? input.from : Date.parse(input.run.firstTick);
+  const end = Date.parse(input.run.lastTick ?? new Date(input.from).toISOString());
+
+  return [...order.values()].map((ref): SystemFacts => {
+    const sites = input.sites.filter((site) => namer.systemOfHost(hostOf(site.url)).id === ref.id);
+    const journeyConfigs = config.journeys.filter((journey) => namer.systemOfJourney(journey).id === ref.id);
+    const journeys = input.slowRequests
+      .filter((line) => journeyConfigs.some((journey) => journey.name === line.name))
+      .map((line) => ({ ...line, label: namer.journeyLabel(line.name) }));
+    const slowHours = slowHourKeys(input.samples, journeyConfigs, input.from).size;
+    const problems = needsHuman.filter((problem) => problem.system === ref.id);
+    const criticalRoots = problems.filter((problem) => problem.severity === "critical" && isRoot(problem, needsHuman));
+    const downSite = sites.filter((site) => site.uptimePercent !== null && site.uptimePercent < DOWN_BELOW_PERCENT).toSorted((a, b) => (a.uptimePercent ?? 0) - (b.uptimePercent ?? 0))[0];
+
+    let status: Status = "ok";
+    let note = "";
+    if (criticalRoots.length > 0 || downSite !== undefined) {
+      status = "down";
+      const oldest = criticalRoots.toSorted((a, b) => (a.since === null ? Infinity : Date.parse(a.since)) - (b.since === null ? Infinity : Date.parse(b.since)))[0];
+      if (oldest === undefined) {
+        note = `${String(downSite?.uptimePercent ?? 0)}% up`;
+      } else {
+        const since = oldest.since === null ? undefined : Date.parse(oldest.since);
+        const duration = since === undefined || since <= firstTick ? "all night" : `for ${ageText(Math.max(0, Math.floor((end - since) / MINUTE_MS)))}`;
+        note = `${oldest.kind !== undefined && DOWN_KINDS.has(oldest.kind) ? "down" : "critical"} ${duration}`;
+      }
+    } else if (problems.length > 0 || slowHours > 0) {
+      status = "warn";
+      note = [slowHours > 0 ? `slow ${String(slowHours)}h` : "", problems.length > 0 ? count(problems.length, "open problem") : ""].filter((part) => part !== "").join(", ");
+    }
+
+    const cluster = input.clusters.find((candidate) => `cluster:${candidate.cluster}` === ref.id);
+    const readings = input.cached.flatMap((measurement) => (measurement.cachedAt === null ? [] : [measurement]));
+    const rebuilds = Math.max(0, ...input.caches.map((cache) => new Set(readings.filter((reading) => reading.period === cache.period).map((reading) => reading.cachedAt)).size - 1));
+    const waiting = (last?.findings ?? []).filter((finding) => finding.prs !== undefined);
+    return {
+      id: ref.id,
+      name: ref.name,
+      status,
+      note,
+      sites,
+      journeys,
+      slowHours,
+      ...(cluster === undefined ? {} : { cluster }),
+      caches: ref.id === TRACKER.id ? input.caches : [],
+      ...(ref.id === TRACKER.id && readings.length > 0 ? { refreshRuns: rebuilds } : {}),
+      rateLimitTicks: ref.id === TRACKER.id ? ticksWith((finding) => finding.kind === "github-rate-limited") : 0,
+      deploys: ref.id === REPO.id ? input.deploys : [],
+      ...(ref.id === REPO.id && waiting.length > 0 ? { prsWaiting: waiting.reduce((sum, finding) => sum + (finding.prs ?? 0), 0) } : {}),
+      ...(ref.id === STUDENTS.id
+        ? { runs: { stoppedTicks: ticksWith((finding) => finding.kind === "user-run-stopped"), waitingTicks: ticksWith((finding) => finding.kind === "user-run-waiting") } }
+        : {}),
+    };
+  });
+}
+
+function severityRank(severity: "critical" | "warning"): number {
+  return severity === "critical" ? 0 : 1;
+}
+
+const MAX_ACTIONS = 3;
+
+/** A section of a runbook, by its heading. */
+function runbookSection(text: string, heading: string): string | undefined {
+  return text.split(/^## /m).slice(1).find((section) => section.startsWith(heading))?.split("\n").slice(1).join("\n");
+}
+
+/** What a runbook says in plain words, and the first command of its Check block. */
+function runbookStart(kind: string, subject: string | undefined): { meaning?: string; command?: string } {
+  const text = runbookOf(kind);
+  if (text === undefined) {
+    return {};
+  }
+  const meaning = runbookSection(text, "What it means")?.trim().split(/\n\s*\n/)[0];
+  const block = /```[a-z]*\n([\s\S]*?)```/.exec(runbookSection(text, "Check") ?? "")?.[1];
+  const host = subject === undefined ? undefined : /^(?:site|host)\/([^/]+)/.exec(subject)?.[1];
+  const command = block
+    ?.split("\n")
+    .map((line) => line.trim())
+    .find((line) => line !== "" && !line.startsWith("#"))
+    ?.replace(/\s{2,}#.*$/, "")
+    .replaceAll("<host>", host ?? "<host>")
+    .replaceAll("<url>", host === undefined ? "<url>" : `https://${host}`);
+  return {
+    ...(meaning === undefined ? {} : { meaning: shown(meaning) }),
+    ...(command === undefined ? {} : { command: shown(command) }),
+  };
+}
+
+/** The open root problems, most severe first, then the longest open, then the ones that explain most. At most three. */
+function actionsOf(needsHuman: readonly OpenProblem[], config: Config): ActionItem[] {
+  const symptomsOf = (problem: OpenProblem): number => needsHuman.filter((other) => other !== problem && other.root === problem.fingerprint).length;
+  return needsHuman
+    .filter((problem) => isRoot(problem, needsHuman))
+    .map((problem) => ({ problem, symptoms: symptomsOf(problem) }))
+    .sort(
+      (a, b) =>
+        severityRank(a.problem.severity) - severityRank(b.problem.severity) ||
+        (a.problem.since === null ? Infinity : Date.parse(a.problem.since)) - (b.problem.since === null ? Infinity : Date.parse(b.problem.since)) ||
+        b.symptoms - a.symptoms ||
+        (a.problem.issue?.number ?? 0) - (b.problem.issue?.number ?? 0),
+    )
+    .slice(0, MAX_ACTIONS)
+    .map(({ problem, symptoms }): ActionItem => {
+      const start = problem.kind === undefined ? {} : runbookStart(problem.kind, problem.subject);
+      const access = start.command?.includes("kubectl") === true && problem.scope !== undefined ? config.access?.[problem.scope] : undefined;
+      return { problem, symptoms, ...start, ...(access === undefined ? {} : { access: shown(access) }) };
+    });
+}
+
+/** One row of the chart for each open problem and each one that fixed itself. */
+function incidentsOf(needsHuman: readonly OpenProblem[], fixed: readonly FixedProblem[], fromMs: number, toMs: number): Incident[] {
+  const open = needsHuman.map((problem): Incident => {
+    const since = problem.since === null ? fromMs : Date.parse(problem.since);
+    return { system: problem.system, what: problem.what, state: problem.severity, start: iso(Math.min(Math.max(since, fromMs), toMs)), end: iso(toMs) };
+  });
+  const closed = fixed.map((problem): Incident => ({ system: problem.system, what: problem.what, state: "fixed", start: problem.opened, end: problem.closed }));
+  return [...open.toSorted((a, b) => (a.state === b.state ? Date.parse(a.start) - Date.parse(b.start) : a.state === "critical" ? -1 : 1)), ...closed.toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))];
+}
+
+function summaryOf(facts: Pick<NightFacts, "date" | "needsHuman" | "acknowledged" | "systems">): ReportSummary {
+  return {
+    version: 1,
+    date: facts.date,
+    open: [...facts.needsHuman, ...facts.acknowledged].map((problem) => ({
+      key: problem.fingerprint ?? problem.title,
+      what: problem.what,
+      severity: problem.severity,
+      ...(problem.issue === undefined ? {} : { issue: problem.issue.number, url: problem.issue.url }),
+    })),
+    systems: Object.fromEntries(facts.systems.map((system) => [system.name, system.status])),
+  };
+}
+
+/** The summary of the latest report before `date`, or undefined when there is none or it cannot be used. */
+function readPreviousSummary(dataDir: string, date: string): ReportSummary | undefined {
+  const dir = join(dataDir, "reports");
+  if (!existsSync(dir)) {
+    return undefined;
+  }
+  const latest = readdirSync(dir)
+    .filter((name) => /^\d{4}-\d{2}-\d{2}\.json$/.test(name) && name < `${date}.json`)
+    .sort()
+    .at(-1);
+  if (latest === undefined) {
+    return undefined;
+  }
+  try {
+    const parsed = reportSummarySchema.safeParse(JSON.parse(readFileSync(join(dir, latest), "utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function compare(previous: ReportSummary, now: ReportSummary): Comparison {
+  const before = new Map(previous.open.map((entry) => [entry.key, entry]));
+  const after = new Map(now.open.map((entry) => [entry.key, entry]));
+  const still = now.open.filter((entry) => before.has(entry.key));
+  return {
+    since: previous.date,
+    added: now.open.filter((entry) => !before.has(entry.key)),
+    fixed: previous.open.filter((entry) => !after.has(entry.key)),
+    worse: still.filter((entry) => before.get(entry.key)?.severity === "warning" && entry.severity === "critical"),
+    still: still.filter((entry) => !(before.get(entry.key)?.severity === "warning" && entry.severity === "critical")),
   };
 }
 
@@ -610,7 +1123,7 @@ export function summaryPrompt(facts: NightFacts): string {
       warning: needsHuman.filter((problem) => problem.severity === "warning").length,
       problems: needsHuman.slice(0, MAX_LISTED).map((problem) => ({
         severity: problem.severity,
-        what: problem.title,
+        what: problem.what,
         ...(problem.issue === undefined ? {} : { issue: problem.issue.number }),
         ...(problem.since === null ? {} : { since: dayAndClock(problem.since, timeZone) }),
         newTonight: problem.newTonight,
@@ -620,13 +1133,14 @@ export function summaryPrompt(facts: NightFacts): string {
     fixedItself: {
       count: fixedItself.length,
       problems: fixedItself.slice(0, MAX_LISTED).map((problem) => ({
-        what: problem.title,
+        what: problem.what,
         issue: problem.issue.number,
         opened: localTime(problem.opened, timeZone).clock,
         closed: localTime(problem.closed, timeZone).clock,
       })),
     },
-    sites: facts.sites.map((site) => ({ site: siteName(site.url), uptimePercent: site.uptimePercent, p95LatencyMs: site.p95Ms, probes: site.probes })),
+    systems: facts.systems.map((system) => ({ system: system.name, status: system.status, ...(system.note === "" ? {} : { note: system.note }) })),
+    sites: facts.sites.map((site) => ({ site: site.label, uptimePercent: site.uptimePercent, p95LatencyMs: site.p95Ms, probes: site.probes })),
     clusters: facts.clusters.map((cluster) => ({ cluster: cluster.cluster, ticksReadOk: cluster.readOk, ticks: cluster.ticks })),
     trackerCaches: facts.caches.map((cache) => ({ period: cache.period, age: cache.ageMinutes === null ? "unknown" : ageText(cache.ageMinutes) })),
     run: {
@@ -636,6 +1150,9 @@ export function summaryPrompt(facts: NightFacts): string {
       resumesAfterCrash: run.resumes,
       verifierDrops: run.verifierDrops,
       modelTriage: run.triage.on ? "on" : "off",
+      triageApplied: run.triage.applied,
+      triagePartial: run.triage.partial,
+      triageUnavailable: run.triage.unavailable,
     },
   });
 }
@@ -670,7 +1187,7 @@ export function plainSummary(facts: NightFacts): string {
     } else if (worst.uptimePercent === 100) {
       sentences.push(`${ran}, and every site answered every probe.`);
     } else {
-      sentences.push(`${ran}, and the lowest site uptime was ${String(worst.uptimePercent)}% (${siteName(worst.url)}).`);
+      sentences.push(`${ran}, and the lowest site uptime was ${String(worst.uptimePercent)}% (${worst.label}).`);
     }
   }
   return sentences.join(" ");
@@ -741,40 +1258,162 @@ function link(issue: IssueLink): string {
   return `[#${String(issue.number)}](${issue.url})`;
 }
 
-function needsHumanLines(facts: NightFacts): string[] {
-  const { needsHuman, timeZone } = facts;
-  if (needsHuman.length === 0) {
-    return ["Nothing. No critical or warning issue is open."];
+const STATUS_MARK: Readonly<Record<Status, string>> = { ok: "✅", warn: "⚠️", down: "❌" };
+
+/** `Tracker ⚠️ slow 3h · Pune cluster ✅ · Team Memory ❌ down all night`. */
+function statusRow(facts: NightFacts): string {
+  return facts.systems.map((system) => `${system.name} ${STATUS_MARK[system.status]}${system.note === "" ? "" : ` ${system.note}`}`).join(" · ");
+}
+
+/** The (at most three) open root problems to deal with first, each with why and a first step. */
+function actionLines(facts: NightFacts): string[] {
+  const { actions, timeZone } = facts;
+  if (actions.length === 0) {
+    return ["Nothing needs you this morning."];
   }
   const zone = zoneName(timeZone);
-  const line = (problem: OpenProblem, bullet: string): string => {
-    const where = problem.issue === undefined ? "" : ` ${link(problem.issue)}`;
-    const since = problem.since === null ? "" : `, since ${dayAndClock(problem.since, timeZone)} ${zone}`;
-    const gone = problem.absentTicks === undefined ? "" : `, not seen in the last ${count(problem.absentTicks, "tick")}`;
-    return `${bullet}**${problem.severity}**${where} ${code(problem.title)}${since}${problem.newTonight ? " (new tonight)" : ""}${gone}`;
-  };
-  // Grouped by root cause: the root's line, then what it explains, indented. A problem with no chain stands alone.
-  const shownProblems = needsHuman.slice(0, MAX_LISTED);
-  const rootOf = (problem: OpenProblem): string | undefined => problem.root ?? problem.fingerprint;
-  const groups = new Map<string, OpenProblem[]>();
-  for (const problem of shownProblems) {
-    const key = rootOf(problem) ?? `alone-${String(groups.size)}`;
-    groups.set(key, [...(groups.get(key) ?? []), problem]);
-  }
-  const lines = [...groups.entries()].flatMap(([key, members]) => {
-    const head = members.find((problem) => problem.fingerprint === key);
-    if (head === undefined || members.length === 1) {
-      return members.map((problem) => line(problem, "- "));
-    }
-    return [line(head, "- "), ...members.filter((problem) => problem !== head).map((problem) => line(problem, "  - caused by it: "))];
+  const first = new Set(actions.map((action) => action.problem));
+  const others = facts.needsHuman.filter((problem) => !first.has(problem));
+  const listed = others.slice(0, MAX_LISTED).map((problem) => `${problem.what}${problem.issue === undefined ? "" : ` (${link(problem.issue)})`}`);
+  const rest = others.length - listed.length;
+  const lines = actions.flatMap(({ problem, symptoms, meaning, command, access }, index) => {
+    const where = problem.issue === undefined ? "" : ` · ${link(problem.issue)}`;
+    const since = problem.since === null ? "" : ` · open since ${dayAndClock(problem.since, timeZone)} ${zone}`;
+    const explains = symptoms > 0 ? ` · explains ${count(symptoms, "other problem")}` : "";
+    const gone = problem.absentTicks === undefined ? "" : ` · not seen in the last ${count(problem.absentTicks, "tick")}`;
+    return [
+      `${String(index + 1)}. **${problem.what}** (${problem.severity}${problem.newTonight ? ", new tonight" : ""})${since}${gone}${explains}${where}`,
+      ...(meaning === undefined ? [] : [`   - What it means: ${meaning}`]),
+      `   - Why: ${problem.why ?? "the cause is not known yet"}`,
+      ...(command === undefined ? [] : [`   - Start with: ${code(command.replaceAll("`", "'"))}${access === undefined ? "" : ` (shell: ${access})`}`]),
+    ];
   });
-  const more = needsHuman.length - shownProblems.length;
+  return [...lines, ...(others.length === 0 ? [] : ["", `Also open, explained by these or less urgent (${String(others.length)}): ${listed.join("; ")}${rest > 0 ? `; and ${String(rest)} more` : ""}`])];
+}
+
+// --- the chart ---
+
+const MAX_CHART_ROWS = 15;
+
+/** Mermaid takes no `:`, `;`, `#` or `,` in a task name. */
+function chartText(text: string): string {
+  return text.replaceAll("&", "and").replaceAll(/[:;#,%]/g, " ").replaceAll(/\s+/g, " ").trim();
+}
+
+function chartLines(facts: NightFacts): string[] {
+  const { incidents, timeZone, systems } = facts;
+  if (incidents.length === 0) {
+    return ["No incident, open or closed, in this window."];
+  }
+  const rows = incidents.slice(0, MAX_CHART_ROWS);
+  const at = (iso: string): string => {
+    const { date, clock } = localTime(iso, timeZone);
+    return `${date} ${clock}`;
+  };
+  const sections = systems.flatMap((system) => {
+    const mine = rows.filter((row) => row.system === system.id);
+    return mine.length === 0
+      ? []
+      : [
+          `    section ${chartText(system.name)}`,
+          ...mine.map((row) => {
+            const end = Date.parse(row.end) > Date.parse(row.start) ? row.end : new Date(Date.parse(row.start) + MINUTE_MS).toISOString();
+            const tag = row.state === "critical" ? "crit, " : row.state === "warning" ? "active, " : "done, ";
+            return `    ${chartText(row.what)} :${tag}${at(row.start)}, ${at(end)}`;
+          }),
+        ];
+  });
+  const more = incidents.length - rows.length;
   return [
-    ...lines,
-    ...(more > 0 ? [`- and ${String(more)} more open ${code(NIGHT_SHIFT_LABEL)} ${more === 1 ? "issue" : "issues"}`] : []),
-    ...(needsHuman.some((problem) => problem.issue === undefined)
-      ? ["", "No issue was opened for the lines without a link: they are the last tick's findings, and \"since\" is the first tick of this window that saw them."]
-      : []),
+    "```mermaid",
+    "gantt",
+    `    title Incidents, ${zoneName(timeZone)}`,
+    "    dateFormat YYYY-MM-DD HH:mm",
+    "    axisFormat %H:%M",
+    ...sections,
+    "```",
+    "Red: critical and still open. Blue: warning and still open. Grey: fixed itself.",
+    ...(more > 0 ? ["", `and ${count(more, "more incident")} not drawn.`] : []),
+  ];
+}
+
+// --- one section for each system ---
+
+function systemSections(facts: NightFacts): string[] {
+  const { timeZone } = facts;
+  const zone = zoneName(timeZone);
+  const ms = (value: number): string => `${String(Math.round(value))} ms`;
+  return facts.systems.flatMap((system) => {
+    const rows: [what: string, value: string][] = [];
+    for (const site of system.sites) {
+      if (site.uptimePercent !== null) {
+        rows.push([`Uptime, ${site.label}`, `${String(site.uptimePercent)}% (${String(site.up)}/${String(site.probes)} probes${site.p95Ms === null ? "" : `, p95 ${String(site.p95Ms)} ms`})`]);
+      }
+    }
+    if (system.cluster !== undefined && system.cluster.ticks > 0) {
+      rows.push(["Cluster reads", `${String(system.cluster.readOk)}/${String(system.cluster.ticks)} ticks read OK`]);
+    }
+    for (const line of system.journeys) {
+      rows.push([line.label, `p50 ${ms(line.stats.p50)}, p95 ${ms(line.stats.p95)} (${String(line.stats.samples)} samples)`]);
+    }
+    for (const cache of system.caches) {
+      if (cache.readAt === null) {
+        continue;
+      }
+      if (cache.ageMinutes === null || cache.cachedAt === null) {
+        rows.push([`Cache age, ${shown(cache.period)}`, "no cache"]);
+      } else {
+        const stale = Date.parse(cache.readAt) < Date.parse(facts.run.lastTick ?? cache.readAt);
+        rows.push([`Cache age, ${shown(cache.period)}`, `${ageText(cache.ageMinutes)} (rebuilt ${dayAndClock(cache.cachedAt, timeZone)} ${zone}${stale ? `, last read ${localTime(cache.readAt, timeZone).clock}` : ""})`]);
+      }
+    }
+    if (system.refreshRuns !== undefined) {
+      rows.push(["Refresh runs", `${count(system.refreshRuns, "cache rebuild")} seen`]);
+    }
+    if (system.rateLimitTicks > 0) {
+      rows.push(["Rate-limit hits", `seen in ${count(system.rateLimitTicks, "tick")}`]);
+    }
+    if (system.prsWaiting !== undefined) {
+      rows.push(["PRs waiting for a review", String(system.prsWaiting)]);
+    }
+    if (system.runs !== undefined && (system.runs.stoppedTicks > 0 || system.runs.waitingTicks > 0)) {
+      rows.push(["Student runs", `stopped runs seen in ${count(system.runs.stoppedTicks, "tick")}, waiting runs in ${count(system.runs.waitingTicks, "tick")}`]);
+    }
+    const deploys = system.deploys.length === 0 ? [] : ["", `Deploys overnight (${String(system.deploys.length)}):`, "", ...deployLines({ ...facts, deploys: system.deploys })];
+    if (rows.length === 0 && deploys.length === 0) {
+      return [];
+    }
+    return [
+      `### ${system.name} ${STATUS_MARK[system.status]}`,
+      "",
+      ...(rows.length === 0 ? [] : ["| What | Overnight |", "|---|---|", ...rows.map(([what, value]) => `| ${what} | ${value} |`)]),
+      ...deploys,
+      "",
+    ];
+  });
+}
+
+/** New, fixed, worse and still open, against the report before this one. */
+function comparisonLines(facts: NightFacts): string[] {
+  const { comparison } = facts;
+  if (comparison === undefined) {
+    return ["No earlier report to compare with."];
+  }
+  const list = (label: string, entries: Comparison["added"]): string => {
+    if (entries.length === 0) {
+      return `- ${label}: none`;
+    }
+    const names = entries.slice(0, MAX_LISTED).map((entry) => `${entry.what}${entry.issue === undefined || entry.url === undefined ? "" : ` (${link({ number: entry.issue, url: entry.url })})`}`);
+    const more = entries.length - names.length;
+    return `- ${label} (${String(entries.length)}): ${names.join("; ")}${more > 0 ? `; and ${String(more)} more` : ""}`;
+  };
+  return [
+    `Against the report of ${longDate(comparison.since)}.`,
+    "",
+    list("New", comparison.added),
+    list("Fixed", comparison.fixed),
+    list("Worse", comparison.worse),
+    list("Still open", comparison.still),
   ];
 }
 
@@ -804,7 +1443,7 @@ function fixedLines(facts: NightFacts): string[] {
     .slice(0, MAX_LISTED)
     .map(
       (problem) =>
-        `- ${link(problem.issue)} ${code(problem.title)}: opened ${localTime(problem.opened, timeZone).clock}, closed ${localTime(problem.closed, timeZone).clock} ${zone}`,
+        `- ${link(problem.issue)} ${problem.what} (opened ${localTime(problem.opened, timeZone).clock}, closed ${localTime(problem.closed, timeZone).clock} ${zone})`,
     );
   const more = fixedItself.length - lines.length;
   return [...lines, ...(more > 0 ? [`- and ${String(more)} more`] : [])];
@@ -840,7 +1479,7 @@ function slowRequestLines(facts: NightFacts): string[] {
   const { timeZone } = facts;
   const ms = (value: number): string => `${String(Math.round(value))} ms`;
   const rows = facts.slowRequests.map(
-    ({ name, stats, warnMs }) => `| ${code(shown(name))} | ${ms(stats.p50)} | ${ms(stats.p95)} | ${ms(stats.max)} | ${String(stats.over)} of ${String(stats.samples)} (over ${ms(warnMs)}) |`,
+    ({ name, label, stats, warnMs }) => `| ${shown(label ?? readable(name))} | ${ms(stats.p50)} | ${ms(stats.p95)} | ${ms(stats.max)} | ${String(stats.over)} of ${String(stats.samples)} (over ${ms(warnMs)}) |`,
   );
   const hour = facts.slowestHour;
   const slowest =
@@ -848,58 +1487,25 @@ function slowRequestLines(facts: NightFacts): string[] {
       ? []
       : [
           "",
-          `Slowest hour of the night: ${localTime(hour.start, timeZone).clock} to ${localTime(Date.parse(hour.start) + 3_600_000, timeZone).clock} ${zoneName(timeZone)}, ${code(shown(hour.name))} at p95 ${ms(hour.p95)} (${String(hour.samples)} samples).`,
+          `Slowest hour of the night: ${localTime(hour.start, timeZone).clock} to ${localTime(Date.parse(hour.start) + 3_600_000, timeZone).clock} ${zoneName(timeZone)}, ${shown(facts.slowRequests.find((line) => line.name === hour.name)?.label ?? readable(hour.name))} at p95 ${ms(hour.p95)} (${String(hour.samples)} samples).`,
         ];
   return ["| Journey | p50 | p95 | Max | Samples over the limit |", "|---|---|---|---|---|", ...rows, ...slowest];
-}
-
-function statsTable(facts: NightFacts): string[] {
-  const { timeZone } = facts;
-  const zone = zoneName(timeZone);
-  const rows: [what: string, stat: string, detail: string][] = [];
-  for (const site of facts.sites) {
-    rows.push(
-      site.uptimePercent === null
-        ? [`Site ${code(siteName(site.url))}`, "not probed", ""]
-        : [
-            `Site ${code(siteName(site.url))}`,
-            `${String(site.uptimePercent)}% up`,
-            `${site.p95Ms === null ? "no answer" : `p95 ${String(site.p95Ms)} ms`}, ${String(site.up)}/${String(site.probes)} probes answered`,
-          ],
-    );
-  }
-  for (const cluster of facts.clusters) {
-    rows.push([`Cluster ${code(shown(cluster.cluster))}`, `${String(cluster.readOk)}/${String(cluster.ticks)} ticks read OK`, ""]);
-  }
-  for (const cache of facts.caches) {
-    const what = `Tracker cache ${code(shown(cache.period))}`;
-    if (cache.readAt === null) {
-      rows.push([what, "not read", ""]);
-    } else if (cache.ageMinutes === null || cache.cachedAt === null) {
-      rows.push([what, "no cache", `read ${localTime(cache.readAt, timeZone).clock} ${zone}`]);
-    } else {
-      // Read by an earlier tick than the last one: the tracker did not answer at the end of the night.
-      const stale = Date.parse(cache.readAt) < Date.parse(facts.run.lastTick ?? cache.readAt);
-      const read = stale ? `, last read ${localTime(cache.readAt, timeZone).clock}` : "";
-      rows.push([what, `${ageText(cache.ageMinutes)} old`, `rebuilt ${dayAndClock(cache.cachedAt, timeZone)} ${zone}${read}`]);
-    }
-  }
-  return ["| What | Overnight | Detail |", "|---|---|---|", ...rows.map((row) => `| ${row.join(" | ")} |`)];
 }
 
 function runLines(facts: NightFacts): string[] {
   const { run } = facts;
   const short = [run.failed > 0 ? `${String(run.failed)} failed` : "", run.unfinished > 0 ? `${String(run.unfinished)} not finished` : ""].filter((part) => part !== "");
   const asked = [
-    `applied in ${count(run.triage.applied, "tick")}`,
-    run.triage.unavailable > 0 ? `no answer in ${String(run.triage.unavailable)}` : "",
-    run.triage.rejected > 0 ? `answer rejected in ${String(run.triage.rejected)}` : "",
-  ].filter((part) => part !== "");
+    `applied ${String(run.triage.applied)}`,
+    `partial ${String(run.triage.partial)}`,
+    `unavailable ${String(run.triage.unavailable)}`,
+    ...(run.triage.rejected > 0 ? [`rejected ${String(run.triage.rejected)}`] : []),
+  ];
   return [
     `- Ticks done: ${String(run.done)} of ${String(run.ticks)}${short.length > 0 ? ` (${short.join(", ")})` : ""}`,
     `- Resumes after a crash: ${String(run.resumes)}`,
     `- Verifier drops: ${String(run.verifierDrops)}`,
-    `- Model triage: ${run.triage.on ? `on (${asked.join(", ")})` : "off (no model configured)"}`,
+    `- Model triage, ticks: ${run.triage.on ? asked.join(", ") : "off (no model configured)"}`,
     ...(run.clerkTroubles > 0 ? [`- GitHub trouble: the Clerk could not list or write issues in ${count(run.clerkTroubles, "tick")}`] : []),
     ...(run.dryRun ? ["- Dry run: nothing was written to GitHub"] : []),
   ];
@@ -915,34 +1521,60 @@ export function renderReport(facts: NightFacts, summary: string): string {
   const zone = zoneName(timeZone);
   const first = localTime(run.firstTick ?? facts.from, timeZone).clock;
   const last = localTime(run.lastTick ?? facts.to, timeZone).clock;
+  const sections = systemSections(facts);
   return [
     `# Night Shift morning report: ${longDate(facts.date)}`,
     "",
+    statusRow(facts),
+    "",
     `Covers ${dayAndClock(facts.from, timeZone)} to ${dayAndClock(facts.to, timeZone)} ${zone}.`,
+    "",
+    "## Headline",
     "",
     summary,
     "",
-    "## Needs a human",
+    "## Do these first",
     "",
-    ...needsHumanLines(facts),
+    ...actionLines(facts),
     "",
-    ...(facts.acknowledged.length === 0 ? [] : ["## Acknowledged", "", ...acknowledgedLines(facts), ""]),
-    "## Fixed itself overnight",
+    "## The night at a glance",
+    "",
+    ...chartLines(facts),
+    "",
+    "## Systems",
+    "",
+    ...(sections.length === 0 ? ["Nothing was measured in this window.", ""] : sections),
+    "## Compared with last night",
+    "",
+    ...comparisonLines(facts),
+    "",
+    "<details>",
+    "<summary>Fixed itself overnight</summary>",
     "",
     ...fixedLines(facts),
     "",
-    ...(facts.deploys.length === 0 ? [] : ["## Deploys", "", ...deployLines(facts), ""]),
-    ...(facts.slowRequests.length === 0 ? [] : ["## Slow requests", "", ...slowRequestLines(facts), ""]),
-    ...(facts.notes.length === 0 ? [] : ["## Notes", "", ...noteLines(facts), ""]),
-    "## Quiet stats",
+    "</details>",
     "",
-    ...statsTable(facts),
-    "",
-    "## How the night ran",
+    ...(facts.slowRequests.length === 0 ? [] : ["<details>", "<summary>Slow request table</summary>", "", ...slowRequestLines(facts), "", "</details>", ""]),
+    ...(facts.acknowledged.length === 0 && facts.notes.length === 0
+      ? []
+      : [
+          "<details>",
+          "<summary>Acknowledged and notes</summary>",
+          "",
+          ...(facts.acknowledged.length === 0 ? [] : ["Acknowledged:", "", ...acknowledgedLines(facts), ""]),
+          ...(facts.notes.length === 0 ? [] : ["Notes:", "", ...noteLines(facts), ""]),
+          "</details>",
+          "",
+        ]),
+    "<details>",
+    "<summary>How the night ran</summary>",
     "",
     ...runLines(facts),
     "",
     `Night Shift ran ${count(run.ticks, "tick")} unattended from ${first} to ${last} ${zone}.`,
+    "",
+    "</details>",
     "",
     reportMarker(facts.date),
     "",
@@ -1013,6 +1645,11 @@ export function fileReporterStore(dataDir: string, log?: Pick<RunLog, "warn">): 
 /** Where the report of a date is kept: `<dataDir>/reports/YYYY-MM-DD.md`. */
 export function reportFile(dataDir: string, date: string): string {
   return join(dataDir, "reports", `${date}.md`);
+}
+
+/** What a report leaves for the next one to compare with: `<dataDir>/reports/YYYY-MM-DD.json`. */
+export function summaryFile(dataDir: string, date: string): string {
+  return join(dataDir, "reports", `${date}.json`);
 }
 
 /**
@@ -1189,6 +1826,8 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
     text = renderReport(facts, summary.text);
     written = { summary: summary.source, ...(summary.reason === undefined ? {} : { summaryReason: summary.reason }) };
     if (!preview) {
+      // The summary for the next report to compare with goes first: the .md is what says the report is whole.
+      writeAtomically(summaryFile(dataDir, date), `${JSON.stringify(summaryOf(facts), null, 2)}\n`);
       writeAtomically(file, text);
     }
     log.info("reporter.written", { date, from: request.from, to: request.to, ...(preview ? {} : { file }), ...written, ticks: facts.run.ticks, needsHuman: facts.needsHuman.length });

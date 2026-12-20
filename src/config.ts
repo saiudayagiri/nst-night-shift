@@ -197,6 +197,14 @@ const scheduleSchema = z.strictObject({
 
 const httpUrl = z.url({ protocol: /^https?$/, error: "expected an http(s) URL" });
 
+/** A human name for the morning report: one short line. */
+const labelSchema = z
+  .string()
+  .trim()
+  .min(1, "the label must not be empty")
+  .max(60)
+  .refine((text) => !/[\r\n]/.test(text), { error: "the label must be one line" });
+
 /**
  * A user journey: one GET that a visitor makes, timed (docs/TIRION_TASKS.md, 10e). The pulse loop
  * sends it every `everySeconds` and a tick turns the samples into `slow-request` findings.
@@ -204,6 +212,8 @@ const httpUrl = z.url({ protocol: /^https?$/, error: "expected an http(s) URL" }
 const journeySchema = z
   .strictObject({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes"),
+    /** What the morning report calls it, such as `Tracker home page`. Default: the name, written readably. */
+    label: labelSchema.optional(),
     url: httpUrl,
     /** The cluster that serves it, by its name in `clusters`. */
     cluster: clusterName.optional(),
@@ -235,7 +245,7 @@ const configShape = z.strictObject({
     }),
   /** Each entry is a URL, or `{ url, cluster }` to say which cluster serves it. */
   urls: z
-    .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional() })]))
+    .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional(), label: labelSchema.optional() })]))
     .min(1, "list at least one URL")
     .refine((urls) => !hasDuplicates(urls.map((entry) => (typeof entry === "string" ? entry : entry.url))), { error: "URLs must be unique" }),
   /** Seconds between two pulse probes (a light GET loop that catches 30-second tunnel drops). */
@@ -249,6 +259,8 @@ const configShape = z.strictObject({
   journeys: z.array(journeySchema).refine((journeys) => !hasDuplicates(journeys.map((journey) => journey.name)), { error: "journey names must be unique" }).optional(),
   /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
   urlClusters: z.record(z.string(), clusterName).optional(),
+  /** Filled in from the `urls` entries that have a `label`; accepted so that a parsed config parses again. */
+  siteLabels: z.record(z.string(), labelSchema).optional(),
   /**
    * How a person gets a shell with kubectl on each cluster, by cluster name (it may name a cluster that is not read).
    * Shown in an issue's check steps, where the runbooks say `<access for this cluster>`.
@@ -300,13 +312,19 @@ function defaultJourneys(config: { clusters: { name: string }[]; tracker: { clus
   const defaults = { warnMs: 3000, critMs: 10_000 };
   const every = (url: string): { everySeconds: number } => ({ everySeconds: defaultEverySeconds(url) });
   return [
-    { name: "tracker-home", url: "https://os.nstsdc.org/", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
-    { name: "tracker-leaderboard-api", url: "https://os.nstsdc.org/api/leaderboard", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
-    { name: "tracker-organizations", url: "https://os.nstsdc.org/organizations", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
-    { name: "tracker-contributors", url: "https://os.nstsdc.org/contributors", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
-    { name: "pune-dashboard", url: "https://cluster.nstsdc.org", ...on("pune"), ...defaults, ...every("https://cluster.nstsdc.org") },
-    { name: "rishihood-dashboard", url: "https://cluster.airis.org.in", ...on("rishihood"), ...defaults, ...every("https://cluster.airis.org.in") },
+    { name: "tracker-home", label: "Tracker home page", url: "https://os.nstsdc.org/", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-leaderboard-api", label: "Leaderboard API", url: "https://os.nstsdc.org/api/leaderboard", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-organizations", label: "Organizations page", url: "https://os.nstsdc.org/organizations", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-contributors", label: "Contributors page", url: "https://os.nstsdc.org/contributors", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "pune-dashboard", label: "Pune dashboard", url: "https://cluster.nstsdc.org", ...on("pune"), ...defaults, ...every("https://cluster.nstsdc.org") },
+    { name: "rishihood-dashboard", label: "Rishihood dashboard", url: "https://cluster.airis.org.in", ...on("rishihood"), ...defaults, ...every("https://cluster.airis.org.in") },
   ];
+}
+
+/** `siteLabels` from the `urls` entries that have a `label`, plus any given directly. Left out when there is none. */
+function labelsOf(config: { siteLabels?: Record<string, string> | undefined; urls: (string | { url: string; label?: string | undefined })[] }): { siteLabels?: Record<string, string> } {
+  const labels = { ...config.siteLabels, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.label !== undefined ? [[entry.url, entry.label]] : []))) };
+  return Object.keys(labels).length === 0 ? {} : { siteLabels: labels };
 }
 
 /** A diagnostic that names a cluster must name one that is read, or it would never be looked at. */
@@ -333,6 +351,7 @@ const configSchema = configShape.superRefine((config, context) => {
   urls: config.urls.map((entry) => (typeof entry === "string" ? entry : entry.url)),
   /** The cluster that serves a URL, for the URLs that say so. */
   urlClusters: { ...config.urlClusters, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.cluster !== undefined ? [[entry.url, entry.cluster]] : []))) },
+  ...labelsOf(config),
 }));
 
 export type Config = z.infer<typeof configSchema>;

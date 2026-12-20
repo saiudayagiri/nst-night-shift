@@ -19,13 +19,17 @@ clusters:
 
 # Sites to probe. An entry is a URL, or { url, cluster } to say which cluster serves it. A cluster problem
 # (node not ready, tunnel down, ...) is only blamed for the sites of that cluster; a site with no cluster is never blamed on one.
+# `label` (optional) is the name the morning report uses; without it the report shows the host.
 urls:
   - url: https://os.nstsdc.org
     cluster: pune
+    label: Tracker
   - url: https://cluster.nstsdc.org
     cluster: pune
+    label: Pune dashboard
   - url: https://memory.airis.org.in
     cluster: rishihood
+    label: Team Memory
 
 # Optional. The pulse: one GET per URL every pulseSeconds (min 5, default 30), 5 s timeout, to catch tunnel drops
 # a 30-minute tick misses. [] switches it off. These are the defaults.
@@ -37,15 +41,16 @@ pulseUrls:
 
 # Optional. User journeys: one timed GET each, from the pulse loop, never two at once to a host. A tick files
 # `slow-request` when the p95 is over warnMs (or 3 samples are), critical over critMs or on a timeout.
-# `cluster` says which cluster serves it. `journeys: []` switches them off. Without the key, these are the defaults
+# `cluster` says which cluster serves it. `label` (optional) is its name in the morning report; without it the name is
+# written readably (tracker-home -> "Tracker home"). `journeys: []` switches them off. Without the key, these are the defaults
 # (the cluster is left out when it is not in `clusters`):
 # journeys:
-#   - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 60, warnMs: 3000, critMs: 10000 }
-#   - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune }
-#   - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune }
-#   - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune }
-#   - { name: pune-dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
-#   - { name: rishihood-dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
+#   - { name: tracker-home, label: Tracker home page, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 60, warnMs: 3000, critMs: 10000 }
+#   - { name: tracker-leaderboard-api, label: Leaderboard API, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune }
+#   - { name: tracker-organizations, label: Organizations page, url: "https://os.nstsdc.org/organizations", cluster: pune }
+#   - { name: tracker-contributors, label: Contributors page, url: "https://os.nstsdc.org/contributors", cluster: pune }
+#   - { name: pune-dashboard, label: Pune dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
+#   - { name: rishihood-dashboard, label: Rishihood dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
 
 # Tracker repo to watch (read-only).
 repo: nst-sdc/Open-Source-Tracker-NST

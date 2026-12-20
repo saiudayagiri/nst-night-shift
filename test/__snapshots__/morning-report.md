@@ -1,45 +1,113 @@
 # Night Shift morning report: Sat 19 Dec 2026
 
+Tracker ⚠️ 2 open problems · Pune cluster ❌ critical all night · memory.airis.org.in ❌ down for 60 min · Rishihood dashboard ✅ · Student runs ✅ · Tracker repo & deploys ⚠️ 1 open problem
+
 Covers 18 Dec, 19:00 to 19 Dec, 07:00 IST.
+
+## Headline
 
 5 problems need a human this morning, 2 of them critical. 2 more came up overnight and went away on their own. All 24 ticks of the night ran.
 
-## Needs a human
+## Do these first
 
-- **critical** [#1](https://github.com/saiudayagiri/nst-night-shift/issues/1) `Node not Ready: node/pune-w-2 (pune)`, since 18 Dec, 17:30 IST
-- **critical** [#8](https://github.com/saiudayagiri/nst-night-shift/issues/8) `Site error: site/memory.airis.org.in (sites)`, since 19 Dec, 06:00 IST (new tonight)
-- **warning** [#3](https://github.com/saiudayagiri/nst-night-shift/issues/3) `Tracker data stale: tracker/os.nstsdc.org/month (tracker)`, since 18 Dec, 17:30 IST
-- **warning** [#4](https://github.com/saiudayagiri/nst-night-shift/issues/4) `Tracker data stale: tracker/os.nstsdc.org/all (tracker)`, since 18 Dec, 17:30 IST
-- **warning** [#5](https://github.com/saiudayagiri/nst-night-shift/issues/5) `PRs waiting for a review: nst-sdc/Open-Source-Tracker-NST (repo)`, since 18 Dec, 17:30 IST
+1. **Node not Ready: node pune-w-2** (critical) · open since 18 Dec, 17:30 IST · [#1](https://github.com/saiudayagiri/nst-night-shift/issues/1)
+   - What it means: A node is not Ready. Its pods may be stopped and nothing new is scheduled on it.
+   - Why: Root cause: a node is not Ready. No other finding of this tick explains it.
+   - Start with: `sudo kubectl get nodes -o wide`
+2. **Site error: memory.airis.org.in** (critical, new tonight) · open since 19 Dec, 06:00 IST · [#8](https://github.com/saiudayagiri/nst-night-shift/issues/8)
+   - What it means: The site answers with a server error (5xx).
+   - Why: Root cause: a site answers with errors. No other finding of this tick explains it.
+   - Start with: `curl -sS -i https://memory.airis.org.in | head -n 20`
+3. **Tracker data stale: tracker data (month)** (warning) · open since 18 Dec, 17:30 IST · [#3](https://github.com/saiudayagiri/nst-night-shift/issues/3)
+   - What it means: The tracker has not rebuilt the leaderboard cache of one period for too long, so that leaderboard shows old data.
+   - Why: Root cause: the tracker's cache is old. No other finding of this tick explains it.
+   - Start with: `curl -sS https://os.nstsdc.org/api/refresh?period=all`
 
-## Acknowledged
+Also open, explained by these or less urgent (2): Tracker data stale: tracker data (all) ([#4](https://github.com/saiudayagiri/nst-night-shift/issues/4)); PRs waiting for a review: nst-sdc/Open-Source-Tracker-NST ([#5](https://github.com/saiudayagiri/nst-night-shift/issues/5))
+
+## The night at a glance
+
+```mermaid
+gantt
+    title Incidents, IST
+    dateFormat YYYY-MM-DD HH:mm
+    axisFormat %H:%M
+    section Tracker
+    Tracker data stale tracker data (month) :active, 2026-12-18 19:00, 2026-12-19 07:00
+    Tracker data stale tracker data (all) :active, 2026-12-18 19:00, 2026-12-19 07:00
+    section Pune cluster
+    Node not Ready node pune-w-2 :crit, 2026-12-18 19:00, 2026-12-19 07:00
+    Site error cluster.nstsdc.org :done, 2026-12-18 23:30, 2026-12-19 02:00
+    Cluster unreachable Pune cluster :done, 2026-12-19 04:00, 2026-12-19 05:30
+    section memory.airis.org.in
+    Site error memory.airis.org.in :crit, 2026-12-19 06:00, 2026-12-19 07:00
+    section Tracker repo and deploys
+    PRs waiting for a review nst-sdc/Open-Source-Tracker-NST :active, 2026-12-18 19:00, 2026-12-19 07:00
+```
+Red: critical and still open. Blue: warning and still open. Grey: fixed itself.
+
+## Systems
+
+### Tracker ⚠️
+
+| What | Overnight |
+|---|---|
+| Uptime, os.nstsdc.org | 100% (24/24 probes, p95 480 ms) |
+| Cache age, all | 62 h (rebuilt 16 Dec, 16:30 IST) |
+| Cache age, week | 20 min (rebuilt 19 Dec, 06:40 IST) |
+| Cache age, month | 62 h (rebuilt 16 Dec, 16:30 IST) |
+| Refresh runs | 23 cache rebuilds seen |
+
+### Pune cluster ❌
+
+| What | Overnight |
+|---|---|
+| Uptime, cluster.nstsdc.org | 87.5% (21/24 probes, p95 240 ms) |
+| Cluster reads | 23/24 ticks read OK |
+
+### memory.airis.org.in ❌
+
+| What | Overnight |
+|---|---|
+| Uptime, memory.airis.org.in | 83.3% (20/24 probes, p95 120 ms) |
+
+### Tracker repo & deploys ⚠️
+
+| What | Overnight |
+|---|---|
+| PRs waiting for a review | 2 |
+
+## Compared with last night
+
+No earlier report to compare with.
+
+<details>
+<summary>Fixed itself overnight</summary>
+
+- [#6](https://github.com/saiudayagiri/nst-night-shift/issues/6) Site error: cluster.nstsdc.org (opened 23:30, closed 02:00 IST)
+- [#7](https://github.com/saiudayagiri/nst-night-shift/issues/7) Cluster unreachable: Pune cluster (opened 04:00, closed 05:30 IST)
+
+</details>
+
+<details>
+<summary>Acknowledged and notes</summary>
+
+Acknowledged:
 
 - [#2](https://github.com/saiudayagiri/nst-night-shift/issues/2) `CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)` (warning)
 
-## Fixed itself overnight
+</details>
 
-- [#6](https://github.com/saiudayagiri/nst-night-shift/issues/6) `Site error: site/cluster.nstsdc.org (sites)`: opened 23:30, closed 02:00 IST
-- [#7](https://github.com/saiudayagiri/nst-night-shift/issues/7) `Cluster unreachable: cluster/pune (pune)`: opened 04:00, closed 05:30 IST
-
-## Quiet stats
-
-| What | Overnight | Detail |
-|---|---|---|
-| Site `os.nstsdc.org` | 100% up | p95 480 ms, 24/24 probes answered |
-| Site `cluster.nstsdc.org` | 87.5% up | p95 240 ms, 21/24 probes answered |
-| Site `memory.airis.org.in` | 83.3% up | p95 120 ms, 20/24 probes answered |
-| Cluster `pune` | 23/24 ticks read OK |  |
-| Tracker cache `all` | 62 h old | rebuilt 16 Dec, 16:30 IST |
-| Tracker cache `week` | 20 min old | rebuilt 19 Dec, 06:40 IST |
-| Tracker cache `month` | 62 h old | rebuilt 16 Dec, 16:30 IST |
-
-## How the night ran
+<details>
+<summary>How the night ran</summary>
 
 - Ticks done: 24 of 24
 - Resumes after a crash: 1
 - Verifier drops: 1
-- Model triage: on (applied in 24 ticks)
+- Model triage, ticks: applied 24, partial 0, unavailable 0
 
 Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST.
+
+</details>
 
 <!-- night-shift:report 2026-12-19 -->

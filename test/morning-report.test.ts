@@ -178,11 +178,11 @@ describe("the morning report after one night", () => {
 
   it("puts what needs a human first, then what fixed itself, the table and how the night ran, and ends with the one line", () => {
     const text = reportText();
-    const order = ["## Needs a human", "## Acknowledged", "## Fixed itself overnight", "## Quiet stats", "## How the night ran", "Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST."];
+    const order = ["## Headline", "## Do these first", "## The night at a glance", "## Systems", "## Compared with last night", "<summary>Fixed itself overnight</summary>", "<summary>Acknowledged and notes</summary>", "<summary>How the night ran</summary>", "Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST."];
 
     expect(order.map((part) => text.indexOf(part))).toEqual(order.map((part) => text.indexOf(part)).toSorted((a, b) => a - b));
     expect(order.every((part) => text.includes(part))).toBe(true);
-    expect(text.trimEnd().split("\n").slice(-3)).toEqual(["Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST.", "", reportMarker("2026-12-19")]);
+    expect(text.trimEnd().split("\n").slice(-5)).toEqual(["Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST.", "", "</details>", "", reportMarker("2026-12-19")]);
   });
 
   it("links every open critical and warning issue, and the two that came and went", () => {
@@ -191,12 +191,12 @@ describe("the morning report after one night", () => {
 
     expect(open).toHaveLength(6);
     for (const issue of open) {
-      expect(text).toContain(`[#${String(issue.number)}](https://github.com/${ISSUES_REPO}/issues/${String(issue.number)}) \`${issue.title}\``);
+      expect(text).toContain(`[#${String(issue.number)}](https://github.com/${ISSUES_REPO}/issues/${String(issue.number)})`);
     }
     const closed = world.github.issues.filter((issue) => issue.state === "closed");
     expect(closed.map((issue) => issue.title)).toEqual(["Site error: site/cluster.nstsdc.org (sites)", "Cluster unreachable: cluster/pune (pune)"]);
     for (const issue of closed) {
-      expect(text).toMatch(new RegExp(`- \\[#${String(issue.number)}\\]\\(.*\\) \`.*\`: opened \\d\\d:\\d\\d, closed \\d\\d:\\d\\d IST`));
+      expect(text).toMatch(new RegExp(`- \\[#${String(issue.number)}\\]\\(.*\\) .* \\(opened \\d\\d:\\d\\d, closed \\d\\d:\\d\\d IST\\)`));
     }
   });
 
