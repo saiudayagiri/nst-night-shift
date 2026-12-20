@@ -1003,7 +1003,7 @@ function readPreviousSummary(dataDir: string, date: string): ReportSummary | und
   }
   const latest = readdirSync(dir)
     .filter((name) => /^\d{4}-\d{2}-\d{2}\.json$/.test(name) && name < `${date}.json`)
-    .sort()
+    .sort((a, b) => a.localeCompare(b))
     .at(-1);
   if (latest === undefined) {
     return undefined;

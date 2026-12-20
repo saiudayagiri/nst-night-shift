@@ -570,7 +570,7 @@ export function checkVolumeMounts(pods: readonly RawPod[], events: readonly RawE
     const reason = [...group.reasons].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "no reason given";
     const span = Number.isFinite(group.first) ? ` for ${spanOf(context.now.getTime() - group.first)}` : "";
     const detail = `${plural(group.pods.size, "pod")} on ${group.node} cannot mount ${group.driver} volumes${span} (${plural(group.failures, "failure")}): ${reason}`;
-    findings.push({ ...finding(context, "volume-mount-failed", "critical", subject, detail), affects: [...group.workloads].sort() });
+    findings.push({ ...finding(context, "volume-mount-failed", "critical", subject, detail), affects: [...group.workloads].sort((a, b) => a.localeCompare(b)) });
   }
   return findings;
 }

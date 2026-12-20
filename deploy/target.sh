@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # HOST, CONFIG, CLUSTER etc. are consumed by the scripts that source this file.
 # Sourced by the deploy scripts: resolves TARGET=rishihood|pune (default rishihood) into
 #   HOST (ssh host), KUBECTL_REMOTE (kubectl on that host), NODE (nodeSelector hostname), CONFIG (ConfigMap file), CLUSTER.
 # NST_HOST and KUBECTL_REMOTE in the environment still override the first two. Only ONE target may run at a time
