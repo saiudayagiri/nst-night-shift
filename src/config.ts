@@ -18,7 +18,14 @@ function hasDuplicates(values: readonly string[]): boolean {
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
 /** The scopes of the checks that are not about a cluster. A Finding's scope must say which check it came from. */
-const RESERVED_SCOPES = new Set(["sites", "repo", "tracker", "deploys"]);
+const RESERVED_SCOPES = new Set(["sites", "repo", "tracker", "deploys", "sonar"]);
+
+/** A SonarCloud project to watch (public: no token needed). */
+const sonarProjectSchema = z.strictObject({
+  key: z.string().regex(/^[\w.:-]+$/, "expected a SonarCloud project key"),
+  branch: z.string().min(1).regex(/^[\w./-]+$/, "expected a branch name").default("main"),
+  repo: z.string().regex(REPO, "expected owner/name"),
+});
 
 const clusterSchema = z.strictObject({
   name: z
@@ -284,6 +291,8 @@ const configShape = z.strictObject({
    * report lists them in a "Fixer" section, read from GitHub alone. `[]`: no section.
    */
   fixerRepos: z.array(z.string().regex(REPO, "expected owner/name")).default([]),
+  /** SonarCloud projects the SonarQube Watcher reads (GET only). `[]`: off. */
+  sonarProjects: z.array(sonarProjectSchema).default([]),
   tracker: trackerSchema.prefault({}),
   diagnostics: diagnosticsSchema.prefault({}),
   /**

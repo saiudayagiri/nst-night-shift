@@ -431,6 +431,11 @@ const WHAT_IS_WRONG = new Map<string, string>([
     "tracker-stale",
     "The tracker has not rebuilt the leaderboard cache of one period for too long, so that leaderboard shows old data. The hourly refresh should keep every period fresh.",
   ],
+  [
+    "sonar-gate-failed",
+    "The SonarCloud quality gate of a watched project fails on its main branch. The failed conditions, with actual value and limit, are in the detail.",
+  ],
+  ["sonar-new-bugs", "SonarCloud lists open bugs or vulnerabilities on the main branch of a watched project. The detail shows the count and the first five."],
   ["tracker-count-drop", "The leaderboard cache of one period holds clearly fewer entries than it did one tick earlier."],
 ]);
 
@@ -474,6 +479,8 @@ const TITLES = new Map<string, string>([
   ["tracker-down", "Tracker down"],
   ["tracker-stale", "Tracker data stale"],
   ["tracker-count-drop", "Tracker count dropped"],
+  ["sonar-gate-failed", "Quality gate failed"],
+  ["sonar-new-bugs", "Bugs and vulnerabilities (Sonar)"],
 ]);
 
 const RESOURCE_NAMES = new Map<string, string>([

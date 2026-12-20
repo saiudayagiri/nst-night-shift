@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyTriage,
+  groundingProblem,
   groupPullReviews,
   MAX_CAUSE_CHARS,
   MAX_DIGEST_LINES,
@@ -275,16 +276,16 @@ describe("applyTriage", () => {
     const [first, second] = accepted(
       applyTriage(
         answer([
-          { fingerprint: staleAll.fingerprint, severity: "warning", likelyCause: "  Likely the cron job.\nAsk  student@nst.example  about it. " },
-          { fingerprint: staleMonth.fingerprint, severity: "warning", likelyCause: "y".repeat(500) },
+          { fingerprint: staleAll.fingerprint, severity: "warning", likelyCause: "  Likely the tracker cache.\nAsk  student@nst.example  about it. " },
+          { fingerprint: staleMonth.fingerprint, severity: "warning", likelyCause: `tracker ${"y".repeat(500)}` },
           { fingerprint: ci.fingerprint, severity: "warning", likelyCause: "   " },
         ]),
         three,
       ),
     ).findings;
 
-    expect(first?.likelyCause).toBe("Likely the cron job. Ask [e-mail removed] about it.");
-    expect(second?.likelyCause).toBe(`${"y".repeat(MAX_CAUSE_CHARS)}…`);
+    expect(first?.likelyCause).toBe("Likely the tracker cache. Ask [e-mail removed] about it.");
+    expect(second?.likelyCause).toBe(`${`tracker ${"y".repeat(500)}`.slice(0, MAX_CAUSE_CHARS)}…`);
   });
 
   it("drops a likely cause an earlier triage left on a finding when the model gives none now", () => {
@@ -293,12 +294,50 @@ describe("applyTriage", () => {
     expect(accepted(applyTriage(answer(entries([before, staleMonth])), [before, staleMonth])).findings).toEqual([staleAll, staleMonth]);
   });
 
+  describe("grounding of the likely cause", () => {
+    const volumes = finding({ cluster: "pune", kind: "volume-mount-failed", severity: "critical", subject: "node/nst-n7/volumes", detail: "FailedMount on 2 pods" });
+    const crashloop = finding({ cluster: "pune", kind: "pod-crashloop", severity: "warning", subject: "deployment/night-shift-chaos/crashloop", detail: "restarting" });
+    const overleaf = finding({ cluster: "pune", kind: "deployment-degraded", severity: "warning", subject: "deployment/overleaf/overleaf", detail: "0 of 1 ready" });
+
+    it("drops the real ungrounded causes and keeps a grounded one, and says why", () => {
+      const found = [volumes, crashloop, overleaf];
+      const outcome = accepted(
+        applyTriage(
+          answer([
+            { fingerprint: volumes.fingerprint, severity: "critical", likelyCause: "Likely a misconfiguration or bug in the cache refresh workflow." },
+            { fingerprint: crashloop.fingerprint, severity: "warning", likelyCause: "Likely the failing cache refresh workflow." },
+            { fingerprint: overleaf.fingerprint, severity: "warning", likelyCause: "overleaf container exits with code 1 on start" },
+          ]),
+          found,
+        ),
+      );
+
+      expect(outcome.findings.map((one) => one.likelyCause)).toEqual([undefined, undefined, "overleaf container exits with code 1 on start"]);
+      expect(outcome.causes).toBe(1);
+      expect(outcome.droppedCauses).toEqual([
+        { fingerprint: volumes.fingerprint, kind: "volume-mount-failed", reason: "names another system (cache refresh)" },
+        { fingerprint: crashloop.fingerprint, kind: "pod-crashloop", reason: "names another system (cache refresh)" },
+      ]);
+    });
+
+    it("needs a significant word of the finding, and generic words do not count", () => {
+      expect(groundingProblem(volumes, "The volume on nst-n7 cannot be attached.")).toBeUndefined();
+      expect(groundingProblem(volumes, "Likely a bug.")).toBe("mentions nothing of the finding");
+      expect(groundingProblem(volumes, "The node failed.")).toBe("mentions nothing of the finding");
+    });
+
+    it("drops a grounded cause that also names a different system", () => {
+      expect(groundingProblem(overleaf, "overleaf is down because the tracker is slow")).toBe("names another system (tracker)");
+      expect(groundingProblem(staleAll, "the tracker cache refresh workflow stopped")).toBeUndefined();
+    });
+  });
+
   it("accepts an empty answer for no findings", () => {
     expect(accepted(applyTriage('{"findings":[]}', [])).findings).toEqual([]);
   });
 
   describe("small-model answers", () => {
-    const body = '{"findings":[{"id":"f1","severity":"critical","likelyCause":"Likely the node."},{"id":"f2","severity":"info"},{"id":"f3","severity":"warning"}]}';
+    const body = '{"findings":[{"id":"f1","severity":"critical","likelyCause":"Likely pune lost power."},{"id":"f2","severity":"info"},{"id":"f3","severity":"warning"}]}';
     const real = [node, staleAll, ci];
     const info = finding({ severity: "info", subject: "tracker/os.nstsdc.org/week" });
 
@@ -314,7 +353,7 @@ describe("applyTriage", () => {
       const outcome = accepted(applyTriage(text, real));
 
       expect(outcome.findings.map((found) => found.severity)).toEqual(["critical", "info", "warning"]);
-      expect(outcome.findings[0]?.likelyCause).toBe("Likely the node.");
+      expect(outcome.findings[0]?.likelyCause).toBe("Likely pune lost power.");
       expect(outcome.covered).toBe(3);
     });
 
@@ -327,13 +366,13 @@ describe("applyTriage", () => {
     });
 
     it("accepts the findings an answer covers and leaves the rest as they were", () => {
-      const text = '{"findings":[{"id":"f2","severity":"critical","likelyCause":"Likely the cron job."}]}';
+      const text = '{"findings":[{"id":"f2","severity":"critical","likelyCause":"Likely the stale tracker cache."}]}';
       const outcome = accepted(applyTriage(text, real));
 
       expect(outcome.covered).toBe(1);
       expect(outcome.findings[0]).toEqual(node);
       expect(outcome.findings[2]).toEqual(ci);
-      expect(outcome.findings[1]).toMatchObject({ severity: "critical", likelyCause: "Likely the cron job." });
+      expect(outcome.findings[1]).toMatchObject({ severity: "critical", likelyCause: "Likely the stale tracker cache." });
       expect(outcome.severityChanges).toEqual([{ fingerprint: staleAll.fingerprint, from: "warning", to: "critical" }]);
     });
 
@@ -423,10 +462,10 @@ describe("applyTriage", () => {
 
   it("ignores a finding that names itself as related", () => {
     const outcome = accepted(
-      applyTriage(answer([{ fingerprint: node.fingerprint, severity: "critical", likelyCause: "Likely the power.", related: [node.fingerprint] }]), [node]),
+      applyTriage(answer([{ fingerprint: node.fingerprint, severity: "critical", likelyCause: "Likely the power of pune.", related: [node.fingerprint] }]), [node]),
     );
 
-    expect(outcome.findings).toEqual([{ ...node, likelyCause: "Likely the power." }]);
+    expect(outcome.findings).toEqual([{ ...node, likelyCause: "Likely the power of pune." }]);
   });
 });
 

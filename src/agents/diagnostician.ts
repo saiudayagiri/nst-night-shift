@@ -1,6 +1,7 @@
 import { DEPLOYS_SCOPE } from "../checks/deploys.ts";
 import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE } from "../checks/sites.ts";
+import { SONAR_SCOPE } from "../checks/sonar.ts";
 import { TRACKER_SCOPE } from "../checks/tracker.ts";
 import type { DeployRef } from "../deploy-state.ts";
 import type { PodPressure } from "../checks/pod-pressure.ts";
@@ -126,7 +127,7 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
 /** Which cluster a finding belongs to, when it is known. */
 export type ClusterLocator = (finding: Finding) => string | undefined;
 
-const GLOBAL_SCOPES: ReadonlySet<string> = new Set([SITES_SCOPE, TRACKER_SCOPE, REPO_SCOPE, DEPLOYS_SCOPE]);
+const GLOBAL_SCOPES: ReadonlySet<string> = new Set([SITES_SCOPE, TRACKER_SCOPE, REPO_SCOPE, DEPLOYS_SCOPE, SONAR_SCOPE]);
 
 /** Each kind in plain words, as the subject of a sentence. */
 const PHRASE = new Map<string, string>([

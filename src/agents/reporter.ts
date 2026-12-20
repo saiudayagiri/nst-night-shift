@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { p95 } from "../checks/sites.ts";
+import type { SonarProjectStatus } from "../checks/sonar.ts";
 import type { Config, JourneyConfig } from "../config.ts";
 import { deploysBetween, type DeployLine } from "../deploy-state.ts";
 import { journeyHost, journeyLines, percentile, readJourneys, slowestHour, type JourneyLine, type JourneySample, type SlowestHour } from "../journeys.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
+import { readSonarStatuses } from "../sonar-state.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { FIX_LABEL, readGateMarker, readPrMarker } from "../fixer/marker.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
@@ -191,6 +193,8 @@ export interface SystemFacts {
   readonly deploys: readonly DeployLine[];
   /** Pull requests waiting for a first review, as the last tick saw them. Undefined: no tick saw the check. */
   readonly prsWaiting?: number;
+  /** The SonarCloud projects as the last tick read them. Only for the repo system; undefined without any. */
+  readonly quality?: readonly SonarProjectStatus[];
   /** Student runs, as counts of ticks that saw stopped and waiting runs. Only for the student runs system. */
   readonly runs?: { readonly stoppedTicks: number; readonly waitingTicks: number };
 }
@@ -514,7 +518,7 @@ function namerOf(config: Config): Namer {
       if (scope === "tracker") {
         return TRACKER;
       }
-      if (scope === "repo" || scope === "deploys") {
+      if (scope === "repo" || scope === "deploys" || scope === "sonar") {
         return REPO;
       }
       if (scope === "sites") {
@@ -803,7 +807,8 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
 
   const deploys = deploysBetween(dataDir, from, to);
   const slowRequests = journeyLines(journeySamples, config.journeys);
-  const systems = systemsOf({ config, namer, registry, night, run, needsHuman, sites, clusters, caches, cached, deploys, slowRequests, samples: journeySamples, from: from.getTime() });
+  const quality = config.sonarProjects.length === 0 ? [] : readSonarStatuses(dataDir);
+  const systems = systemsOf({ config, namer, registry, night, run, needsHuman, sites, clusters, caches, cached, deploys, quality, slowRequests, samples: journeySamples, from: from.getTime() });
   const current = {
     date: request.date,
     from: from.toISOString(),
@@ -851,6 +856,7 @@ interface SystemInputs {
   readonly caches: readonly CacheStat[];
   readonly cached: readonly { readonly period: string; readonly cachedAt: string | null }[];
   readonly deploys: readonly DeployLine[];
+  readonly quality: readonly SonarProjectStatus[];
   readonly slowRequests: readonly JourneyLine[];
   readonly samples: readonly JourneySample[];
   readonly from: number;
@@ -953,6 +959,7 @@ function systemsOf(input: SystemInputs): SystemFacts[] {
       ...(ref.id === TRACKER.id && readings.length > 0 ? { refreshRuns: rebuilds } : {}),
       rateLimitTicks: ref.id === TRACKER.id ? ticksWith((finding) => finding.kind === "github-rate-limited") : 0,
       deploys: ref.id === REPO.id ? input.deploys : [],
+      ...(ref.id === REPO.id && input.quality.length > 0 ? { quality: input.quality } : {}),
       ...(ref.id === REPO.id && waiting.length > 0 ? { prsWaiting: waiting.reduce((sum, finding) => sum + (finding.prs ?? 0), 0) } : {}),
       ...(ref.id === STUDENTS.id
         ? { runs: { stoppedTicks: ticksWith((finding) => finding.kind === "user-run-stopped"), waitingTicks: ticksWith((finding) => finding.kind === "user-run-waiting") } }
@@ -1318,11 +1325,33 @@ function fixerStatus(fixer: FixerFacts): string | undefined {
   return parts.length === 0 ? undefined : `Fixer ${parts.join(" · ")}`;
 }
 
+/** `gate passed · 2 bugs · 0 vulnerabilities · 81% coverage`, or `not analysed yet`. */
+function qualityText(project: SonarProjectStatus): string {
+  if (!project.analysed) {
+    return "not analysed yet";
+  }
+  const gate = project.gate === "OK" ? "gate passed" : project.gate === "ERROR" ? "gate FAILED" : `gate ${(project.gate ?? "unknown").toLowerCase()}`;
+  const number = (value: number | null, noun: string): string => (value === null ? `${noun} unknown` : `${String(value)} ${noun}`);
+  const coverage = project.coverage === null ? "coverage unknown" : `${String(project.coverage)}% coverage`;
+  return [gate, number(project.bugs, project.bugs === 1 ? "bug" : "bugs"), number(project.vulnerabilities, project.vulnerabilities === 1 ? "vulnerability" : "vulnerabilities"), coverage].join(" · ");
+}
+
+/** `Code quality ✅ 2 gates passed` or `Code quality ⚠️ 1 gate failed`; undefined without an analysed project. */
+function qualityStatus(projects: readonly SonarProjectStatus[]): string | undefined {
+  const analysed = projects.filter((project) => project.analysed);
+  if (analysed.length === 0) {
+    return undefined;
+  }
+  const failed = analysed.filter((project) => project.gate === "ERROR").length;
+  return failed > 0 ? `Code quality ⚠️ ${String(failed)} ${failed === 1 ? "gate" : "gates"} failed` : `Code quality ✅ ${String(analysed.length)} ${analysed.length === 1 ? "gate" : "gates"} passed`;
+}
+
 /** `Tracker ⚠️ slow 3h · Pune cluster ✅ · Team Memory ❌ down all night`, and the Fixer's part when it had pull requests. */
 function statusRow(facts: NightFacts): string {
   const systems = facts.systems.map((system) => `${system.name} ${STATUS_MARK[system.status]}${system.note === "" ? "" : ` ${system.note}`}`);
   const fixer = facts.fixer === undefined ? undefined : fixerStatus(facts.fixer);
-  return [...systems, ...(fixer === undefined ? [] : [fixer])].join(" · ");
+  const quality = qualityStatus(facts.systems.find((system) => system.id === REPO.id)?.quality ?? []);
+  return [...systems, ...(quality === undefined ? [] : [quality]), ...(fixer === undefined ? [] : [fixer])].join(" · ");
 }
 
 const FIXER_GROUPS: readonly { outcome: FixerOutcome; mark: string; title: string }[] = [
@@ -1468,6 +1497,9 @@ function systemSections(facts: NightFacts): string[] {
     }
     if (system.prsWaiting !== undefined) {
       rows.push(["PRs waiting for a review", String(system.prsWaiting)]);
+    }
+    for (const project of system.quality ?? []) {
+      rows.push([`Code quality, ${shown(project.repo)}`, qualityText(project)]);
     }
     if (system.runs !== undefined && (system.runs.stoppedTicks > 0 || system.runs.waitingTicks > 0)) {
       rows.push(["Student runs", `stopped runs seen in ${count(system.runs.stoppedTicks, "tick")}, waiting runs in ${count(system.runs.waitingTicks, "tick")}`]);

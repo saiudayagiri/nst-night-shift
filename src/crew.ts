@@ -36,6 +36,8 @@ import { flappingFindings, readPulse } from "./pulse.ts";
 import { fileUserRunSink, type UserRunSink, type WebhookFetch } from "./user-run-sink.ts";
 import type { UserRun } from "./checks/user-runs.ts";
 import { probeSites, siteSubject, SITES_SCOPE, type SiteProbeOptions } from "./checks/sites.ts";
+import { checkSonar, SONAR_SCOPE } from "./checks/sonar.ts";
+import { saveSonarStatuses } from "./sonar-state.ts";
 import { checkTracker, TRACKER_SCOPE, type TrackerFetch } from "./checks/tracker.ts";
 import type { ClusterConfig, Config, Diagnostics } from "./config.ts";
 import { findingSchema, type Finding } from "./findings.ts";
@@ -52,7 +54,7 @@ import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/run
  * The crew: one tick of Night Shift as an Omega workflow, run through the crash-safe runner.
  *
  * ```
- * shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] → verifier → triage → clerk
+ * shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker ‖ sonar-watcher] → verifier → triage → clerk
  * ```
  *
  * Code gathers the facts and code decides what is filed. Every step but `triage` is a tool step,
@@ -64,7 +66,7 @@ import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/run
  * | Step | Who | What |
  * |---|---|---|
  * | `shift-lead` | Shift Lead, code | opens the tick: the checklist from the config, old history pruned |
- * | the four checks | code | read the clusters, the sites, the repo and the tracker, at once |
+ * | the five checks | code | read the clusters, the sites, the repo, the tracker and SonarCloud, at once |
  * | `verifier` | Verifier, code | runs the check behind each candidate again and drops what does not show twice |
  * | `triage` | Shift Lead, model | severity by one step, one line of likely cause |
  * | `clerk` | Clerk, code | opens, updates and closes the issues |
@@ -88,6 +90,7 @@ export const STEPS = {
   siteProber: "site-prober",
   repoKeeper: "repo-keeper",
   dataChecker: "data-checker",
+  sonarWatcher: "sonar-watcher",
   verifier: "verifier",
   triage: "triage",
   clerk: "clerk",
@@ -276,6 +279,7 @@ const verifierInputSchema = z.object({
   [STEPS.siteProber]: toolResult(checkOutputSchema),
   [STEPS.repoKeeper]: toolResult(checkOutputSchema),
   [STEPS.dataChecker]: toolResult(checkOutputSchema),
+  [STEPS.sonarWatcher]: toolResult(checkOutputSchema),
 });
 
 const clerkInputSchema = z.object({
@@ -321,6 +325,10 @@ export interface CrewOptions {
   readonly repoReader?: RepoReader | undefined;
   /** Default: the global `fetch`. */
   readonly trackerFetch?: TrackerFetch;
+  /** The SonarQube Watcher's fetch. Default: the global `fetch`. */
+  readonly sonarFetch?: TrackerFetch;
+  /** `SONAR_TOKEN`: optional, sent as basic auth. Unset: public projects are read without one. */
+  readonly sonarToken?: string | undefined;
   /** The reader of a Fixer repository (`config.fixerRepos`), for the report's Fixer section. Undefined: no section. */
   readonly fixerReader?: ((repo: string) => FixerPullReader | undefined) | undefined;
   /** The Clerk's GitHub client. Undefined: a dry run, the Clerk logs what it would do and sends nothing. */
@@ -384,6 +392,7 @@ export function crewFromEnv(
     repoReader: githubReaderFromEnv(config.repo, { env }),
     fixerReader: (repo) => githubReaderFromEnv(repo, { env }),
     userRunWebhook: setting(env.USER_RUN_WEBHOOK_URL),
+    sonarToken: setting(env.SONAR_TOKEN),
     // A dry run has no client for the issues, whatever the environment holds.
     github: options.dryRun === true ? undefined : githubIssuesFromEnv(config.issuesRepo, { env }),
     ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
@@ -497,10 +506,18 @@ export function buildCrew(options: CrewOptions): Crew {
       });
     }),
 
+    [STEPS.sonarWatcher]: codeStep("check_sonar", "SonarQube Watcher: quality gate, open bugs and measures of the SonarCloud projects. GET only.", (input) => {
+      const tick = tickSchema.parse(input);
+      return guarded(STEPS.sonarWatcher, tick.id, [SONAR_SCOPE], async () => {
+        const result = await checks.sonar(new Date(tick.now), true);
+        return { findings: result.findings, notes: result.notes, unchecked: result.complete ? [] : [SONAR_SCOPE] };
+      });
+    }),
+
     [STEPS.verifier]: codeStep("verify_findings", "Verifier: run the check behind each candidate again and drop what does not show twice.", async (input) => {
       const nodes = verifierInputSchema.parse(input);
       const tick = nodes[INPUT];
-      const first = [nodes[STEPS.clusterScout], nodes[STEPS.siteProber], nodes[STEPS.repoKeeper], nodes[STEPS.dataChecker]].map(
+      const first = [nodes[STEPS.clusterScout], nodes[STEPS.siteProber], nodes[STEPS.repoKeeper], nodes[STEPS.dataChecker], nodes[STEPS.sonarWatcher]].map(
         (node) => node.content,
       );
       const candidates = first.flatMap((check) => check.findings);
@@ -588,6 +605,9 @@ export function buildCrew(options: CrewOptions): Crew {
       log.warn("triage.rejected", { tickId, reason: outcome.reason, fallback: "untriaged findings" });
       return untriaged("rejected", outcome.reason);
     }
+    for (const dropped of outcome.droppedCauses) {
+      log.info("triage.cause_dropped", { tickId, fingerprint: dropped.fingerprint, kind: dropped.kind, reason: dropped.reason });
+    }
     const total = outcome.findings.length;
     const partial = outcome.covered < total;
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes, covered: outcome.covered, of: total });
@@ -602,7 +622,7 @@ export function buildCrew(options: CrewOptions): Crew {
     };
   }
 
-  const checkSteps = [STEPS.clusterScout, STEPS.siteProber, STEPS.repoKeeper, STEPS.dataChecker] as const;
+  const checkSteps = [STEPS.clusterScout, STEPS.siteProber, STEPS.repoKeeper, STEPS.dataChecker, STEPS.sonarWatcher] as const;
   const { workflow } = defineWorkflow({
     id: WORKFLOW_ID,
     name: "Night Shift tick",
@@ -610,7 +630,7 @@ export function buildCrew(options: CrewOptions): Crew {
       inputStep(INPUT),
       toolStep(STEPS.shiftLead, tools[STEPS.shiftLead], { inputFrom: INPUT }),
       ...checkSteps.map((step) => toolStep(step, tools[step], { inputFrom: INPUT })),
-      // `nodes` is every finished step's output: the Verifier reads the four checks from it.
+      // `nodes` is every finished step's output: the Verifier reads the five checks from it.
       toolStep(STEPS.verifier, tools[STEPS.verifier], { inputFrom: "nodes" }),
       agentStep(STEPS.triage, shiftLeadAgent, {
         input: `{{nodes.${STEPS.verifier}.content.prompt}}`,
@@ -623,7 +643,7 @@ export function buildCrew(options: CrewOptions): Crew {
     ],
     edges: [
       workflowEdge(INPUT, STEPS.shiftLead),
-      // Four edges out of one step: the checks run in the same superstep, at once, and share a checkpoint.
+      // Five edges out of one step: the checks run in the same superstep, at once, and share a checkpoint.
       ...checkSteps.map((step) => workflowEdge(STEPS.shiftLead, step)),
       ...checkSteps.map((step) => workflowEdge(step, STEPS.verifier)),
       workflowEdge(STEPS.verifier, STEPS.triage, { kind: "branch", condition: { path: "output.content.askModel", equals: true } }),
@@ -764,6 +784,8 @@ interface Checks {
    */
   slowContext(findings: readonly Finding[]): Promise<SlowContext>;
   tracker(now: Date, save: boolean): ReturnType<typeof checkTracker>;
+  /** The SonarCloud projects. `save` keeps what was read for the report: the first look does, the second does not. */
+  sonar(now: Date, save: boolean): ReturnType<typeof checkSonar>;
   /** The Verifier's second look at a scope. It reads the same history as the first and saves nothing. */
   recheck(now: Date): Recheck;
 }
@@ -943,6 +965,18 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     return result;
   }
 
+  async function sonar(now: Date, save: boolean): ReturnType<typeof checkSonar> {
+    const result = await checkSonar(
+      config.sonarProjects,
+      { now, token: options.sonarToken },
+      options.sonarFetch === undefined ? {} : { fetch: options.sonarFetch },
+    );
+    if (save && config.sonarProjects.length > 0) {
+      saveSonarStatuses(where.dataDir, config.sonarProjects.map((project) => project.key), result.projects);
+    }
+    return result;
+  }
+
   /** The configured URLs the candidates are about: a site's own URL, and every URL on a host whose certificate is the subject. */
   function urlsBehind(candidates: readonly Finding[]): string[] {
     const subjects = new Set(candidates.map((candidate) => candidate.subject));
@@ -971,6 +1005,10 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
           const result = await tracker(now, false);
           return { findings: result.findings, complete: result.complete };
         }
+        case SONAR_SCOPE: {
+          const result = await sonar(now, false);
+          return { findings: result.findings, complete: result.complete };
+        }
         default:
           // A scope no check owns: nothing can confirm its Findings.
           return { findings: [], complete: false };
@@ -978,7 +1016,7 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     };
   }
 
-  return { cluster, sites, repo, deploys, recentDeploys, slowContext, tracker, recheck };
+  return { cluster, sites, repo, deploys, recentDeploys, slowContext, tracker, sonar, recheck };
 }
 
 /**

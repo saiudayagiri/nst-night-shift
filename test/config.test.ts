@@ -62,6 +62,7 @@ describe("parseConfig", () => {
       urlClusters: {},
       issuesRepo,
       fixerRepos: [],
+      sonarProjects: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],
@@ -338,6 +339,10 @@ describe("loadConfig", () => {
       siteLabels: { "https://os.nstsdc.org": "Tracker", "https://cluster.nstsdc.org": "Pune dashboard", "https://memory.airis.org.in": "Team Memory" },
       issuesRepo,
       fixerRepos: ["saiudayagiri/Open-Source-Tracker-NST"],
+      sonarProjects: [
+        { key: "saiudayagiri_nst-night-shift", branch: "main", repo: "saiudayagiri/nst-night-shift" },
+        { key: "saiudayagiri_Open-Source-Tracker-NST", branch: "main", repo: "saiudayagiri/Open-Source-Tracker-NST" },
+      ],
       tracker: { ...defaultTracker, cluster: "pune" },
       // The example names the cluster the tracker runs in, so a CronJob that is missing there is a finding.
       diagnostics: {
@@ -362,6 +367,7 @@ describe("loadConfig", () => {
       urlClusters: {},
       issuesRepo,
       fixerRepos: [],
+      sonarProjects: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],
@@ -388,6 +394,7 @@ describe("loadConfig", () => {
       urlClusters: {},
       issuesRepo,
       fixerRepos: [],
+      sonarProjects: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],

@@ -46,6 +46,10 @@ data:
     issuesRepo: saiudayagiri/nst-night-shift
     # The fork where the Fixer (on the owner's Mac) opens `night-shift-fix` PRs: the report's "Fixer" section reads them from GitHub.
     fixerRepos: [saiudayagiri/Open-Source-Tracker-NST]
+    # SonarCloud projects (public, GET only): gate, bugs, vulnerabilities and coverage in the report; sonarcloud.io is the only extra host.
+    sonarProjects:
+      - { key: saiudayagiri_nst-night-shift, branch: main, repo: saiudayagiri/nst-night-shift }
+      - { key: saiudayagiri_Open-Source-Tracker-NST, branch: main, repo: saiudayagiri/Open-Source-Tracker-NST }
     tracker:
       url: https://os.nstsdc.org
       cluster: pune

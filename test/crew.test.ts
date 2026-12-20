@@ -120,7 +120,7 @@ afterEach(() => {
 });
 
 describe("one tick, end to end over fakes", () => {
-  it("opens the tick, runs the four checks, verifies, triages and files one issue per problem", async () => {
+  it("opens the tick, runs the checks, verifies, triages and files one issue per problem", async () => {
     const outcome = succeeded(await crew().runTick(tick(0)));
 
     expect(problems(outcome.findings)).toEqual(FIVE_PROBLEMS);
@@ -139,13 +139,13 @@ describe("one tick, end to end over fakes", () => {
     expect(world.github.unexpected).toEqual([]);
   });
 
-  it("runs the steps in the plan's order, the four checks in one superstep", async () => {
+  it("runs the steps in the plan's order, the five checks in one superstep", async () => {
     await crew().runTick(tick(0));
 
-    const checks: string[] = [STEPS.clusterScout, STEPS.siteProber, STEPS.repoKeeper, STEPS.dataChecker];
+    const checks: string[] = [STEPS.clusterScout, STEPS.siteProber, STEPS.repoKeeper, STEPS.dataChecker, STEPS.sonarWatcher];
     const steps = eventNames(readRunLog(dataDir))
       .filter((name) => name.startsWith("step.") || name === "checkpoint.saved")
-      // The four finish in the order their reads come back.
+      // The five finish in the order their reads come back.
       .map((name) => (checks.some((step) => name === `step.finished:${step}`) ? "step.finished:a check" : name));
     expect(steps).toEqual([
       "step.started:input",
@@ -154,11 +154,13 @@ describe("one tick, end to end over fakes", () => {
       "step.started:shift-lead",
       "step.finished:shift-lead",
       "checkpoint.saved",
-      // One superstep and so one checkpoint for the four checks: all start before any finishes.
+      // One superstep and so one checkpoint for the five checks: all start before any finishes.
       "step.started:cluster-scout",
       "step.started:site-prober",
       "step.started:repo-keeper",
       "step.started:data-checker",
+      "step.started:sonar-watcher",
+      "step.finished:a check",
       "step.finished:a check",
       "step.finished:a check",
       "step.finished:a check",
@@ -293,7 +295,7 @@ describe("one tick, end to end over fakes", () => {
       return JSON.stringify({
         findings: shown.map(({ id, severity }): Answer =>
           stale.includes(id)
-            ? { id, severity, likelyCause: "Likely one refresh job that stopped.", related: stale.filter((other) => other !== id) }
+            ? { id, severity, likelyCause: "Likely one tracker cache refresh that stopped.", related: stale.filter((other) => other !== id) }
             : { id, severity },
         ),
       });
@@ -400,12 +402,13 @@ describe("a model that does not keep to its job", () => {
   it("uses what a partial answer covers and files the rest untriaged", async () => {
     const outcome = succeeded(
       await crew((shown) =>
-        JSON.stringify({ findings: shown.filter((finding) => finding.kind === "node-not-ready").map(({ id }) => ({ id, severity: "critical", likelyCause: "Likely the switch." })) }),
+        JSON.stringify({ findings: shown.filter((finding) => finding.kind === "node-not-ready").map(({ id }) => ({ id, severity: "critical", likelyCause: "Likely the switch of node pune-w-2." })) }),
       ).runTick(tick(0)),
     );
 
     expect(outcome.triage).toMatchObject({ status: "partial", causes: 1, reason: "the answer covered 1 of 5 findings" });
     expect(logged("triage.applied")).toMatchObject([{ covered: 1, of: 5, causes: 1 }]);
+    expect(logged("triage.cause_dropped")).toHaveLength(0);
     expect(logged("triage.rejected")).toHaveLength(0);
   });
 
@@ -744,6 +747,7 @@ describe("the crew's parts", () => {
       [STEPS.siteProber, "tool"],
       [STEPS.repoKeeper, "tool"],
       [STEPS.dataChecker, "tool"],
+      [STEPS.sonarWatcher, "tool"],
       [STEPS.verifier, "tool"],
       [STEPS.triage, "agent"],
       [STEPS.clerk, "tool"],
@@ -1025,5 +1029,71 @@ describe("the tracker diagnostics, run by the crew", () => {
       cronJobs: [{ namespace: "ops", name: "backup", required: false }],
       logSignals: { selectors: [{ namespace: "ops", labelSelector: "app=backup" }], patterns },
     });
+  });
+});
+
+describe("the SonarQube Watcher in the tick", () => {
+  const project = { key: "saiudayagiri_nst-night-shift", branch: "main", repo: "saiudayagiri/nst-night-shift" };
+  const gateBody = { projectStatus: { status: "ERROR", conditions: [{ status: "ERROR", metricKey: "new_coverage", comparator: "LT", errorThreshold: "80", actualValue: "45.2" }] } };
+
+  function sonarCrew(gate: unknown, status = 200): { crew: Crew; urls: string[] } {
+    const urls: string[] = [];
+    const base = world.options();
+    const built = buildCrew({
+      ...base,
+      config: { ...base.config, sonarProjects: [project] },
+      dataDir,
+      model: undefined,
+      sonarFetch: (url) => {
+        urls.push(url);
+        const body = url.includes("project_status")
+          ? gate
+          : url.includes("issues/search")
+            ? { total: 0, issues: [] }
+            : { component: { measures: [{ metric: "coverage", value: "45.2" }, { metric: "bugs", value: "0" }] } };
+        return Promise.resolve({ status, json: () => Promise.resolve(body) });
+      },
+    });
+    return { crew: built, urls };
+  }
+
+  it("files a failed quality gate at once, with the runbook, and saves the reading for the report", async () => {
+    const { crew: built, urls } = sonarCrew(gateBody);
+    const outcome = succeeded(await built.runTick(tick(0)));
+
+    expect(problems(outcome.findings)).toContain(`sonar-gate-failed sonar/${project.key}`);
+    expect(urls.every((url) => url.startsWith("https://sonarcloud.io/api/"))).toBe(true);
+    const body = issueFor("Quality gate failed").body;
+    expect(body).toContain("new_coverage is 45.2, needs at least 80");
+    expect(body).toContain("**Fix**");
+    expect(readFileSync(join(dataDir, "sonar", "latest.json"), "utf8")).toContain('"gate": "ERROR"');
+  });
+
+  it("marks the scope unchecked when SonarCloud cannot be read, and files nothing for it", async () => {
+    const { crew: built } = sonarCrew({}, 503);
+    const outcome = succeeded(await built.runTick(tick(0)));
+
+    expect(outcome.uncheckedScopes).toContain("sonar");
+    expect(problems(outcome.findings).filter((line) => line.startsWith("sonar-gate-failed"))).toEqual([]);
+  });
+});
+
+describe("the triage guard in the tick", () => {
+  it("drops an ungrounded likely cause and logs triage.cause_dropped with the reason, not the text", async () => {
+    const outcome = succeeded(
+      await crew((shown) =>
+        JSON.stringify({
+          findings: shown.map(({ id, severity, kind }) =>
+            kind === "node-not-ready" ? { id, severity, likelyCause: "Likely a bug in the cache refresh workflow." } : { id, severity },
+          ),
+        }),
+      ).runTick(tick(0)),
+    );
+
+    expect(outcome.triage).toMatchObject({ status: "applied", causes: 0 });
+    expect(outcome.findings.every((finding) => finding.likelyCause === undefined)).toBe(true);
+    const dropped = logged("triage.cause_dropped");
+    expect(dropped).toMatchObject([{ kind: "node-not-ready", reason: "names another system (cache refresh)" }]);
+    expect(JSON.stringify(dropped)).not.toContain("Likely a bug");
   });
 });

@@ -160,6 +160,14 @@ const answerSchema = z.object({
   ),
 });
 
+/** A likely cause that was dropped because it is not grounded in its finding (see `groundingProblem`). */
+export interface DroppedCause {
+  readonly fingerprint: string;
+  readonly kind: string;
+  /** Why, as a short code-like phrase. It never quotes the model's line. */
+  readonly reason: string;
+}
+
 export interface TriageChange {
   readonly fingerprint: string;
   readonly from: Severity;
@@ -174,6 +182,8 @@ export type TriageOutcome =
       readonly severityChanges: TriageChange[];
       /** How many Findings carry a likely cause. */
       readonly causes: number;
+      /** The causes the model wrote that were dropped as ungrounded. */
+      readonly droppedCauses: DroppedCause[];
       /** How many Findings the answer covered; the others (`findings.length - covered`) came back as they went in. */
       readonly covered: number;
     }
@@ -222,6 +232,53 @@ function causeOf(text: string | null | undefined): string | undefined {
     return undefined;
   }
   return line.length > MAX_CAUSE_CHARS ? `${line.slice(0, MAX_CAUSE_CHARS)}…` : line;
+}
+
+// --- grounding of the model's cause ---
+
+/** Words that say nothing about which thing is meant. */
+const GENERIC_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "not", "has", "have", "its", "but", "than", "then",
+  "likely", "probably", "possibly", "maybe", "cause", "caused", "due", "because", "issue", "problem", "error", "bug", "misconfiguration",
+  "failed", "failing", "failure", "fails", "down", "node", "nodes", "pod", "pods", "deployment", "deployments", "namespace", "workload", "container",
+  "job", "ready", "unknown", "stuck", "service", "server", "status", "check", "found", "after", "over", "under", "since", "ago", "limit",
+]);
+
+/**
+ * A system the model may name. It is allowed only when the finding itself is about it: its text
+ * (kind, subject, detail, cluster, with `-` and `/` as spaces) matches `inFinding`.
+ */
+const SYSTEMS: readonly { readonly name: string; readonly said: RegExp; readonly inFinding: RegExp }[] = [
+  { name: "cache refresh", said: /\b(?:cache refresh|refresh (?:workflow|job|cron)|incremental cache|refresh)\b/, inFinding: /refresh|cache/ },
+  { name: "workflow", said: /\bworkflows?\b/, inFinding: /workflow|\bci\b|deploy|refresh|cache/ },
+  { name: "cron job", said: /\bcron ?jobs?\b/, inFinding: /cron/ },
+  { name: "tracker", said: /\btracker\b/, inFinding: /tracker/ },
+  { name: "tunnel", said: /\b(?:cloudflared|tunnel)\b/, inFinding: /cloudflared|tunnel/ },
+  { name: "dns", said: /\b(?:coredns|dns)\b/, inFinding: /dns/ },
+];
+
+/** Lower-case words of 3 or more letters or digits, with a trailing plural `s` taken off. */
+function wordsOf(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).map((word) => (word.length > 3 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word));
+}
+
+/**
+ * Why the cause is not grounded in the finding, or undefined when it is. Grounded means: it
+ * mentions at least one significant word of the finding (a part of its subject, a word of its kind,
+ * or a word of its detail; generic words do not count), and it does not name a system the finding
+ * is not about ("cache refresh workflow" for a volume mount on a node).
+ */
+export function groundingProblem(finding: Finding, cause: string): string | undefined {
+  const own = `${finding.kind} ${finding.subject} ${finding.detail} ${finding.cluster}`.toLowerCase().replaceAll(/[-/_]/g, " ");
+  const said = cause.toLowerCase().replaceAll(/[-/_]/g, " ");
+  for (const system of SYSTEMS) {
+    if (system.said.test(said) && !system.inFinding.test(own)) {
+      return `names another system (${system.name})`;
+    }
+  }
+  const significant = new Set(wordsOf(own).filter((word) => !GENERIC_WORDS.has(word)));
+  const mentioned = wordsOf(said).some((word) => significant.has(word));
+  return mentioned ? undefined : "mentions nothing of the finding";
 }
 
 /**
@@ -291,13 +348,21 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
   }
 
   const severityChanges: TriageChange[] = [];
+  const droppedCauses: DroppedCause[] = [];
   const triaged = findings.map((finding): Finding => {
     const entry = answers.get(finding.fingerprint);
     const severity = entry?.severity ?? finding.severity;
     if (severity !== finding.severity) {
       severityChanges.push({ fingerprint: finding.fingerprint, from: finding.severity, to: severity });
     }
-    const likelyCause = causeOf(entry?.likelyCause);
+    let likelyCause = causeOf(entry?.likelyCause);
+    if (likelyCause !== undefined) {
+      const reason = groundingProblem(finding, likelyCause);
+      if (reason !== undefined) {
+        droppedCauses.push({ fingerprint: finding.fingerprint, kind: finding.kind, reason });
+        likelyCause = undefined;
+      }
+    }
     const related = [...(links.get(finding.fingerprint) ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const { fingerprint, cluster, kind, subject, detail, firstSeen, node, affects } = finding;
     return {
@@ -320,6 +385,7 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
     findings: triaged,
     severityChanges,
     causes: triaged.filter((finding) => finding.likelyCause !== undefined).length,
+    droppedCauses,
     covered: answers.size,
   };
 }

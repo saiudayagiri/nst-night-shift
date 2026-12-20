@@ -71,6 +71,13 @@ issuesRepo: saiudayagiri/nst-night-shift
 fixerRepos:
   - saiudayagiri/Open-Source-Tracker-NST
 
+# Optional. SonarCloud projects the SonarQube Watcher reads every tick (GET only: quality gate, open bugs and
+# vulnerabilities, coverage). Public projects need no token; SONAR_TOKEN (optional) is sent as basic auth.
+# A failed gate is a critical `sonar-gate-failed`; open bugs a warning `sonar-new-bugs`. `[]` turns it off.
+sonarProjects:
+  - { key: saiudayagiri_nst-night-shift, branch: main, repo: saiudayagiri/nst-night-shift }
+  - { key: saiudayagiri_Open-Source-Tracker-NST, branch: main, repo: saiudayagiri/Open-Source-Tracker-NST }
+
 # Optional. The tracker whose leaderboard cache is checked, and the periods to check. These are the defaults.
 # Night Shift only reads it: GET /api/health and GET /api/refresh?period=<period>, never anything else.
 tracker:
