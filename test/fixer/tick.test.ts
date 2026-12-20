@@ -238,6 +238,33 @@ describe("the change checker", () => {
     expect(w.tirion.calls).toHaveLength(1);
   });
 
+  it("keeps npm's script variables out of setup, checks and tirion", async () => {
+    const w = world({
+      config: config({ setupCommand: "npm ci" }),
+      env: { PATH: "/usr/bin", HOME: "/home/x", FIXER_GITHUB_TOKEN: TOKEN, npm_config_local_prefix: "/repo", npm_config_loglevel: "silent", INIT_CWD: "/repo" },
+    });
+    await w.crew.runTick(TICK);
+    const all = [...w.exec.calls, ...w.tirion.calls];
+    expect(w.exec.calls.some((call) => call.command === "npm")).toBe(true);
+    expect(w.exec.calls.some((call) => call.command === "npx")).toBe(true);
+    expect(w.tirion.calls).toHaveLength(1);
+    for (const call of all) {
+      expect(call.env?.npm_config_local_prefix).toBeUndefined();
+      expect(call.env?.npm_config_loglevel).toBeUndefined();
+      expect(call.env?.INIT_CWD).toBeUndefined();
+      expect(call.env?.PATH).toBe("/usr/bin");
+    }
+  });
+
+  it("says (no output) when the setup command fails silently", async () => {
+    const w = world({
+      config: config({ setupCommand: "npm ci" }),
+      exec: { fail: (call) => (call.command === "npm" ? { code: 1, stdout: "", stderr: "" } : undefined) },
+    });
+    await w.crew.runTick(TICK);
+    expect(fileFixerState(w.dataDir).get("AZ-key-0001")?.reasons.join("")).toContain("(no output)");
+  });
+
   it("marks the issue setup-failed, without running tirion, and tries it again next tick", async () => {
     let fail = true;
     const w = world({

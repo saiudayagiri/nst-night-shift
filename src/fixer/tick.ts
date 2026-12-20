@@ -20,7 +20,7 @@ import { z } from "zod";
 import type { RunLog } from "../log.ts";
 import { pruneCheckpoints, runCrashSafe } from "../workflow/runner.ts";
 import { assertFixBranch, assertTargetAllowed, fixBranchOf, sonarOrganizationOf, type FixerConfig, type FixerTarget } from "./config.ts";
-import { lastLines, redact, type Exec, type ExecResult } from "./exec.ts";
+import { childEnv, lastLines, redact, type Exec, type ExecResult } from "./exec.ts";
 import type { CheckRun, FixerGitHub, PullRequest } from "./github.ts";
 import { FIX_LABEL, prMarkerLine, readGateMarker, withGateMarker, withPrMarker, type GateMarker } from "./marker.ts";
 import {
@@ -140,7 +140,7 @@ export class SetupError extends Error {
 class StepContext {
   readonly state: FixerState;
   readonly token: string | undefined;
-  /** The environment programs run in: the process's, without the GitHub token. */
+  /** The environment programs run in: the process's, without the GitHub token and npm's script variables (`childEnv`). */
   readonly cleanEnv: Record<string, string | undefined>;
 
   readonly deps: FixerDeps;
@@ -149,7 +149,7 @@ class StepContext {
     this.deps = deps;
     this.state = fileFixerState(deps.dataDir);
     this.token = deps.env.FIXER_GITHUB_TOKEN?.trim() === "" ? undefined : deps.env.FIXER_GITHUB_TOKEN?.trim();
-    this.cleanEnv = Object.fromEntries(Object.entries(deps.env).filter(([name, value]) => name !== "FIXER_GITHUB_TOKEN" && value !== undefined));
+    this.cleanEnv = childEnv(deps.env);
   }
 
   get log(): RunLog {
@@ -240,7 +240,7 @@ class StepContext {
     });
     if (run.code !== 0) {
       const output = lastLines([run.stdout, run.stderr].filter((text) => text !== "").join("\n"), 30);
-      throw new SetupError(`setup command failed (${run.timedOut === true ? "timed out" : String(run.code)}):\n${this.safe(output)}`);
+      throw new SetupError(`setup command failed (${run.timedOut === true ? "timed out" : String(run.code)}):\n${output === "" ? "(no output)" : this.safe(output)}`);
     }
   }
 

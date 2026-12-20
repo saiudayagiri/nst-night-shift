@@ -59,6 +59,25 @@ export const realExec: Exec = (command, args, options = {}) =>
     });
   });
 
+/**
+ * The environment child programs (setup, lint, tests, tirion) run in. When the Fixer is started with
+ * `npm run`, npm puts `npm_config_local_prefix`, `npm_config_loglevel`, `npm_package_*`, `INIT_CWD`,
+ * `NODE` and more into the environment; a child `npm ci` in another directory would then use the
+ * Fixer's own repo as its prefix (and stay silent with loglevel silent). So every `npm_*` variable
+ * (any case), `INIT_CWD`, `NODE` and the GitHub token are dropped; PATH, HOME and the rest stay.
+ */
+export function childEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    const upper = name.toUpperCase();
+    if (value === undefined || upper.startsWith("NPM_") || upper === "INIT_CWD" || upper === "NODE" || name === "FIXER_GITHUB_TOKEN") {
+      continue;
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
 /** The text with every secret replaced. Used on anything from a program that is logged or stored. */
 export function redact(text: string, secrets: readonly (string | undefined)[]): string {
   let out = text;

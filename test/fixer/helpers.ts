@@ -233,6 +233,7 @@ export function world(
     github?: FakeGitHub;
     githubFor?: FixerDeps["github"];
     dataDir?: string;
+    env?: Record<string, string | undefined>;
   } = {},
 ): World {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), "fixer-"));
@@ -246,7 +247,7 @@ export function world(
     dataDir,
     log: createRunLog({ dataDir, now: () => new Date("2026-12-20T01:00:05.000Z") }),
     dryRun,
-    env: { FIXER_GITHUB_TOKEN: TOKEN, PATH: "/usr/bin" },
+    env: options.env ?? { FIXER_GITHUB_TOKEN: TOKEN, PATH: "/usr/bin" },
     sonarFetch: sonarFake.fetch,
     exec: exec.exec,
     tirion: tirion.exec,
