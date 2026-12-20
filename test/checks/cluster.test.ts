@@ -9,6 +9,7 @@ import {
   checkOomKills,
   checkPods,
   checkPVCs,
+  checkVolumeMounts,
   clusterFindings,
   logSubject,
   restartCounts,
@@ -818,5 +819,101 @@ describe("checkPods: OOM at container start", () => {
     const found = clusterFindings({ pods: [startOom] }, context).filter((one) => one.kind === "oom-killed" || one.kind === "pod-crashloop");
 
     expect(found.map((one) => one.kind)).toEqual(["oom-killed"]);
+  });
+});
+
+describe("Pune, 20 Dec: a node down for 70 days and Longhorn volumes that cannot be mounted", () => {
+  const tick = { ...context, now: new Date("2026-12-20T12:30:00.000Z") };
+  const MOUNT_MESSAGE =
+    'MountVolume.MountDevice failed for volume "pvc-1b2c3d" : rpc error: code = Internal desc = mount failed: exit status 32 mounting /dev/longhorn/pvc-1b2c3d already mounted or mount point busy';
+
+  const down: RawNode = {
+    metadata: { name: "nst-n2" },
+    status: { conditions: [{ type: "Ready", status: "Unknown", reason: "NodeStatusUnknown", message: "Kubelet stopped posting node status.", lastTransitionTime: "2026-10-12T08:00:00Z" }] },
+  };
+
+  function pod(namespace: string, name: string, node: string | undefined, owner?: string): RawPod {
+    return {
+      metadata: { name, namespace, ...(owner === undefined ? {} : { ownerReferences: [{ kind: "StatefulSet", name: owner }] }) },
+      spec: node === undefined ? {} : { nodeName: node },
+      status: { phase: "Pending" },
+    };
+  }
+
+  function mountEvent(namespace: string, name: string, count: number, extra: Partial<RawEvent> = {}): RawEvent {
+    return {
+      involvedObject: { kind: "Pod", namespace, name },
+      type: "Warning",
+      reason: "FailedMount",
+      message: MOUNT_MESSAGE,
+      count,
+      firstTimestamp: "2026-12-18T09:30:00Z",
+      lastTimestamp: "2026-12-20T12:25:00Z",
+      ...extra,
+    };
+  }
+
+  const pods = [
+    pod("n8n", "postgres-0", "nst-n7"),
+    pod("monitoring", "loki-0", "nst-n7"),
+    pod("default", "sentinal-db-6d9f7c8b5-abcde", "nst-n7"),
+    pod("monitoring", "prometheus-k8s-0", "nst-n7"),
+    pod("monitoring", "alertmanager-0", "nst-n10"),
+  ];
+
+  it("files a node down for more than 7 days as a warning node-long-down, a recent one as a critical node-not-ready", () => {
+    const recent: RawNode = { ...down, metadata: { name: "nst-n3" }, status: { conditions: [{ type: "Ready", status: "False", lastTransitionTime: "2026-12-20T12:00:00Z" }] } };
+    expect(summary(checkNodes([down, recent], tick))).toEqual([
+      [
+        "node-long-down",
+        "warning",
+        "node/nst-n2",
+        "node has been down since 2026-10-12; cordon it and remove it from the cluster or bring it back (Ready is Unknown (NodeStatusUnknown: Kubelet stopped posting node status.))",
+      ],
+      ["node-not-ready", "critical", "node/nst-n3", "Ready is False (no reason given)"],
+    ]);
+  });
+
+  it("groups FailedMount per node and driver: one critical finding with counts, never a pod name", () => {
+    const found = checkVolumeMounts(
+      pods,
+      [
+        mountEvent("n8n", "postgres-0", 1533),
+        mountEvent("monitoring", "loki-0", 1200),
+        mountEvent("default", "sentinal-db-6d9f7c8b5-abcde", 900),
+        mountEvent("monitoring", "prometheus-k8s-0", 800, { reason: "FailedAttachVolume" }),
+        mountEvent("monitoring", "alertmanager-0", 40),
+      ],
+      tick,
+    );
+    expect(summary(found)).toEqual([
+      ["volume-mount-failed", "critical", "node/nst-n7/volumes", "4 pods on nst-n7 cannot mount Longhorn volumes for 2 days (4433 failures): already mounted or mount point busy"],
+      ["volume-mount-failed", "critical", "node/nst-n10/volumes", "1 pod on nst-n10 cannot mount Longhorn volumes for 2 days (40 failures): already mounted or mount point busy"],
+    ]);
+    expect(found[0]?.affects).toEqual(["pod/default/sentinal-db-6d9f7c8b5-abcde", "pod/monitoring/loki-0", "pod/monitoring/prometheus-k8s-0", "pod/n8n/postgres-0"]);
+    expect(found[0]?.detail).not.toMatch(/postgres|loki|pvc-/);
+  });
+
+  it("ignores old events, other warnings, pods without a node and personal workloads", async () => {
+    const personal = pod("apps", "notebook-0", "nst-n7");
+    const events = [
+      mountEvent("n8n", "postgres-0", 5, { lastTimestamp: "2026-12-20T09:00:00Z" }),
+      mountEvent("monitoring", "loki-0", 5, { reason: "BackOff" }),
+      mountEvent("monitoring", "prometheus-k8s-0", 5, { type: "Normal" }),
+      mountEvent("apps", "notebook-0", 50),
+    ];
+    expect(checkVolumeMounts([...pods, pod("x", "nodeless", undefined)], [...events, mountEvent("x", "nodeless", 9)], tick)).toEqual([]);
+    // Through the scout, a personal workload is split off first: counts-only, no volume-mount-failed.
+    const none = () => Promise.resolve([]);
+    const quiet: LogSignals = { pods: 0, containers: 0, unread: 0, lines: 0, signals: [] };
+    const reader: ClusterReader = { listNodes: none, listPVCs: none, listIngressTLS: none, listDeployments: none, listCronJobs: none, listJobs: none, readLogSignals: () => Promise.resolve(quiet), listPods: () => Promise.resolve([personal]), listEvents: () => Promise.resolve([mountEvent("apps", "notebook-0", 50)]) };
+    const all = await scoutCluster(reader, { ...tick, userNamespaces: ["apps"] });
+    expect(all.map((found) => found.kind)).not.toContain("volume-mount-failed");
+  });
+
+  it("puts the pod's node on a pod finding", () => {
+    const old = { ...pod("n8n", "postgres-0", "nst-n7"), metadata: { name: "postgres-0", namespace: "n8n", creationTimestamp: "2026-12-18T09:00:00Z" } };
+    const [found] = checkPods([old], [mountEvent("n8n", "postgres-0", 3)], tick);
+    expect(found).toMatchObject({ kind: "pod-pending", node: "nst-n7" });
   });
 });

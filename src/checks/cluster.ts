@@ -28,6 +28,8 @@ import { personalRun, splitPersonal, userRunFindings, userRunsOf, type UserRun, 
 
 export type ClusterFindingKind =
   | "node-not-ready"
+  | "node-long-down"
+  | "volume-mount-failed"
   | "pod-crashloop"
   | "pod-restarts"
   | "pod-pending"
@@ -174,7 +176,13 @@ function condition(conditions: readonly RawCondition[] | undefined, type: string
 
 // --- nodes ---
 
-/** A node whose Ready condition is not `True`. `Unknown` (the kubelet stopped reporting) counts. */
+/** A node that has been not Ready for longer than this is `node-long-down`: a warning, not a critical every tick. */
+const NODE_LONG_DOWN_MS = 7 * DAY_MS;
+
+/**
+ * A node whose Ready condition is not `True`. `Unknown` (the kubelet stopped reporting) counts.
+ * One down for more than 7 days is `node-long-down` (warning) instead of `node-not-ready` (critical).
+ */
 export function checkNodes(nodes: readonly RawNode[], context: ClusterCheckContext): Finding[] {
   const findings: Finding[] = [];
   for (const node of nodes) {
@@ -186,7 +194,14 @@ export function checkNodes(nodes: readonly RawNode[], context: ClusterCheckConte
       ready === undefined
         ? "no Ready condition reported"
         : `Ready is ${ready.status ?? "unset"} (${reasonAndMessage(ready.reason, ready.message) || "no reason given"})`;
-    findings.push(finding(context, "node-not-ready", "critical", `node/${node.metadata?.name ?? "unknown"}`, why));
+    const subject = `node/${node.metadata?.name ?? "unknown"}`;
+    const since = parseTime(ready?.lastTransitionTime);
+    if (since !== undefined && context.now.getTime() - since > NODE_LONG_DOWN_MS) {
+      const date = new Date(since).toISOString().slice(0, 10);
+      findings.push(finding(context, "node-long-down", "warning", subject, `node has been down since ${date}; cordon it and remove it from the cluster or bring it back (${why})`));
+      continue;
+    }
+    findings.push(finding(context, "node-not-ready", "critical", subject, why));
   }
   return findings;
 }
@@ -352,13 +367,14 @@ interface PodProblem {
   readonly subject: string;
   readonly pod: string;
   readonly detail: string;
+  readonly node?: string | undefined;
 }
 
 /** The generic pod rules, for one pod. At most one of crash loop and restarts, and Pending only when nothing else explains it. */
 function podProblems(pod: RawPod, events: readonly RawEvent[], context: ClusterCheckContext): PodProblem[] {
   const problems: PodProblem[] = [];
   const add = (kind: ClusterFindingKind, severity: Severity, detail: string): void => {
-    problems.push({ kind, severity, subject: workloadSubject(pod), pod: podName(pod), detail });
+    problems.push({ kind, severity, subject: workloadSubject(pod), pod: podName(pod), detail, node: pod.spec?.nodeName });
   };
 
   const pulling = waitingWith(pod, (reason) => IMAGE_PULL_REASONS.has(reason));
@@ -463,10 +479,98 @@ export function checkPods(
     const first = group[0];
     if (first !== undefined) {
       const more = group.length > 1 ? ` (and ${plural(group.length - 1, "more pod")})` : "";
-      findings.push(
-        finding(context, first.kind, first.severity, first.subject, `pod ${first.pod}: ${first.detail}${more}`),
-      );
+      const made = finding(context, first.kind, first.severity, first.subject, `pod ${first.pod}: ${first.detail}${more}`);
+      findings.push(first.node === undefined || first.node === "" ? made : { ...made, node: first.node });
     }
+  }
+  return findings;
+}
+
+// --- volume mounts ---
+
+const MOUNT_FAILURE_REASONS = new Set(["FailedMount", "FailedAttachVolume"]);
+/** A mount failure counts while its event was repeated within this long. */
+const MOUNT_FAILURE_WINDOW_MS = HOUR_MS;
+
+/** The CSI driver a mount failure names, in words: `Longhorn` for its device path or driver name, else the driver's own name, else `CSI`. */
+function driverOf(message: string): string {
+  if (/longhorn/i.test(message)) {
+    return "Longhorn";
+  }
+  return /driver name ([\w.-]+)/i.exec(message)?.[1] ?? /\b(?:csi driver|driver) ([\w.-]+\.[\w.-]+)/i.exec(message)?.[1] ?? "CSI";
+}
+
+/** The short reason at the end of a mount error, without volume ids. */
+function mountReason(message: string): string {
+  const known = /already mounted or mount point busy/i.exec(message)?.[0];
+  if (known !== undefined) {
+    return known.toLowerCase();
+  }
+  const desc = /desc = (.*)$/s.exec(message)?.[1] ?? message;
+  return clip(desc.replaceAll(/pvc-[\w-]+/g, "<volume>"), 100);
+}
+
+/** `2 days`, `5 hours`, `12 minutes`. */
+function spanOf(ms: number): string {
+  if (ms >= DAY_MS) {
+    return plural(Math.floor(ms / DAY_MS), "day");
+  }
+  if (ms >= HOUR_MS) {
+    return plural(Math.floor(ms / HOUR_MS), "hour");
+  }
+  return plural(Math.max(1, Math.floor(ms / MINUTE_MS)), "minute");
+}
+
+/**
+ * Pods whose events say a volume cannot be mounted or attached (FailedMount, FailedAttachVolume),
+ * grouped per node and CSI driver: one critical `volume-mount-failed` of subject `node/<node>/volumes`
+ * (a second driver on the same node gets `/<driver>` added). Counts and the short reason only;
+ * `affects` names the workloads of those pods so the Diagnostician can make this their root.
+ */
+export function checkVolumeMounts(pods: readonly RawPod[], events: readonly RawEvent[], context: ClusterCheckContext): Finding[] {
+  const groups = new Map<string, { node: string; driver: string; pods: Set<string>; workloads: Set<string>; failures: number; first: number; reasons: Map<string, number> }>();
+  for (const pod of pods.filter(isLive).sort(byName)) {
+    const node = pod.spec?.nodeName;
+    if (node === undefined || node === "") {
+      continue;
+    }
+    for (const event of events) {
+      const message = event.message ?? "";
+      const last = eventTime(event);
+      if (
+        event.type !== "Warning" ||
+        event.reason === undefined ||
+        !MOUNT_FAILURE_REASONS.has(event.reason) ||
+        event.involvedObject?.kind !== "Pod" ||
+        event.involvedObject.name !== podName(pod) ||
+        (event.involvedObject.namespace ?? "default") !== podNamespace(pod) ||
+        context.now.getTime() - last > MOUNT_FAILURE_WINDOW_MS
+      ) {
+        continue;
+      }
+      const driver = driverOf(message);
+      const key = JSON.stringify([node, driver]);
+      const group = groups.get(key) ?? { node, driver, pods: new Set<string>(), workloads: new Set<string>(), failures: 0, first: Infinity, reasons: new Map<string, number>() };
+      group.pods.add(`${podNamespace(pod)}/${podName(pod)}`);
+      group.workloads.add(workloadSubject(pod));
+      const count = Math.max(1, event.count ?? 1);
+      group.failures += count;
+      group.first = Math.min(group.first, parseTime(event.firstTimestamp) ?? last);
+      const reason = mountReason(message);
+      group.reasons.set(reason, (group.reasons.get(reason) ?? 0) + count);
+      groups.set(key, group);
+    }
+  }
+  const findings: Finding[] = [];
+  const perNode = new Map<string, number>();
+  for (const group of [...groups.values()].sort((a, b) => b.failures - a.failures || a.driver.localeCompare(b.driver))) {
+    const seen = perNode.get(group.node) ?? 0;
+    perNode.set(group.node, seen + 1);
+    const subject = seen === 0 ? `node/${group.node}/volumes` : `node/${group.node}/volumes/${group.driver.toLowerCase()}`;
+    const reason = [...group.reasons].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "no reason given";
+    const span = Number.isFinite(group.first) ? ` for ${spanOf(context.now.getTime() - group.first)}` : "";
+    const detail = `${plural(group.pods.size, "pod")} on ${group.node} cannot mount ${group.driver} volumes${span} (${plural(group.failures, "failure")}): ${reason}`;
+    findings.push({ ...finding(context, "volume-mount-failed", "critical", subject, detail), affects: [...group.workloads].sort() });
   }
   return findings;
 }
@@ -834,6 +938,7 @@ export function clusterFindings(snapshot: ClusterSnapshot, context: ClusterCheck
   return [
     ...checkNodes(snapshot.nodes ?? [], context),
     ...podFindings,
+    ...checkVolumeMounts(pods, events, context),
     ...checkOomKills(pods, context).filter((found) => !seen.has(found.fingerprint)),
     ...checkDeployments(snapshot.deployments ?? [], context),
     ...(snapshot.cronJobs === undefined ? [] : checkCronJobs(snapshot.cronJobs, snapshot.jobs, snapshot.pods, events, context)),

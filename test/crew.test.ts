@@ -945,11 +945,12 @@ describe("the tracker diagnostics, run by the crew", () => {
     expect(problems(outcome.findings)).toEqual([...FIVE_PROBLEMS, ...SIX_MORE].sort());
     expect(outcome.dropped).toEqual([]);
     expect(outcome.uncheckedScopes).toEqual([]);
-    // The info finding (refresh-schedule-gap) is in the morning report's notes, not an issue.
-    expect(outcome.clerk.created).toHaveLength(10);
+    // The info finding (refresh-schedule-gap) is in the morning report's notes, not an issue; the Diagnostician
+    // puts the stopped CronJob and the two stale caches under the node, so they are listed in its issue, not filed.
+    expect(outcome.clerk.created).toHaveLength(7);
+    expect(issueFor("Node not Ready").body).toContain("Refresh cycle stopped: cronjob/opensource-tracker/opensource-tracker-refresh (pune)");
     expect(issueFor("Refresh trigger failing").body).toContain("Cause: tunnel down (Cloudflare could not reach the tracker), HTTP 530");
     expect(world.github.open().some((issue) => issue.title.startsWith("Refresh schedule gap"))).toBe(false);
-    expect(issueFor("Refresh cycle stopped").body).toContain("the CronJob is suspended (spec.suspend is true); it has never succeeded");
     expect(issueFor("GitHub rate limit in the logs").body).toContain("9 log lines in the last 30 min matched github-rate-limited");
     expect(world.github.unexpected).toEqual([]);
   });

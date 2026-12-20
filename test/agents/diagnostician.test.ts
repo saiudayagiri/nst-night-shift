@@ -86,9 +86,10 @@ describe("diagnose: only the cluster that serves it is blamed", () => {
     const node = f("rishihood", "node-not-ready", "node/r1");
     const err = f("sites", "site-error", "site/os.nstsdc.org", "HTTP 500");
     expect(root([err, node], "site-error")).toBe("site-error");
-    expect(root([err, f("pune", "node-not-ready", "node/p1")], "site-error")).toBe("node-not-ready");
+    // A node that is not Ready never explains a site: nothing says the site runs on it.
+    expect(root([err, f("pune", "node-not-ready", "node/p1")], "site-error")).toBe("site-error");
     const memory = f("sites", "site-error", "site/memory.airis.org.in", "HTTP 500");
-    expect(root([memory, node], "site-error")).toBe("node-not-ready");
+    expect(root([memory, node], "site-error")).toBe("site-error");
   });
 
   it("blames no cluster for a site or a tracker of unknown cluster", () => {
@@ -104,6 +105,58 @@ describe("diagnose: only the cluster that serves it is blamed", () => {
     expect(root([stale, node], "tracker-stale")).toBe("node-not-ready");
     expect(root([trigger, node], "refresh-trigger-failing")).toBe("refresh-trigger-failing");
     expect(root([f("repo", "refresh-trigger-failing", "w", "Cause: app error, HTTP 500"), node], "refresh-trigger-failing")).toBe("node-not-ready");
+  });
+});
+
+describe("diagnose: Pune, 20 Dec (nst-n2 down, volumes stuck on nst-n7)", () => {
+  const NODE_DETAIL = "Ready is Unknown (NodeStatusUnknown: Kubelet stopped posting node status)";
+  const n2 = f("pune", "node-long-down", "node/nst-n2", `node has been down since 2026-10-12; cordon it and remove it from the cluster or bring it back (${NODE_DETAIL})`, "warning");
+  const mounts = {
+    ...f("pune", "volume-mount-failed", "node/nst-n7/volumes", "5 pods on nst-n7 cannot mount Longhorn volumes for 2 days (1533 failures): already mounted or mount point busy"),
+    affects: ["deployment/default/sentinal-db", "pod/monitoring/loki-0", "pod/n8n/postgres-0", "pod/monitoring/prometheus-k8s-0"],
+  };
+  const pending = (subject: string, node: string): Finding => ({ ...f("pune", "pod-pending", subject, "Pending for 3000 min: ContainerCreating", "warning"), node });
+  const slowRequest = f("sites", "slow-request", "host/os.nstsdc.org", "p95 7000 ms", "warning");
+  const where = locatorFromConfig({
+    urls: ["https://os.nstsdc.org"],
+    urlClusters: { "https://os.nstsdc.org": "pune" },
+    tracker: { cluster: "pune" },
+    diagnostics: {},
+    journeys: [{ name: "home", url: "https://os.nstsdc.org/", cluster: "pune" }],
+  });
+  const rootKind = (findings: Finding[], subject: string): string | undefined => {
+    const out = diagnose(findings, where).find((x) => x.subject === subject);
+    return findings.find((x) => x.fingerprint === out?.rootCause)?.subject;
+  };
+
+  it("does not put pods of nst-n7 or a slow request under the dead node nst-n2", () => {
+    const postgres = pending("pod/n8n/postgres-0", "nst-n7");
+    const all = [n2, mounts, postgres, slowRequest];
+    expect(rootKind(all, "pod/n8n/postgres-0")).toBe("node/nst-n7/volumes");
+    expect(rootKind(all, "host/os.nstsdc.org")).toBe("host/os.nstsdc.org");
+    expect(rootKind([n2, postgres, slowRequest], "pod/n8n/postgres-0")).toBe("pod/n8n/postgres-0");
+    expect(rootKind([n2, postgres], "node/nst-n2")).toBe("node/nst-n2");
+  });
+
+  it("explains a pod by the node only when it runs there, or the scheduler message names it", () => {
+    const onN2 = pending("pod/default/a-0", "nst-n2");
+    expect(rootKind([n2, onN2], "pod/default/a-0")).toBe("node/nst-n2");
+    const named = { ...f("pune", "pod-pending", "pod/default/b-0", "Pending for 90 min: 0/3 nodes are available: node nst-n2 had untolerated taint", "warning") };
+    expect(rootKind([n2, named], "pod/default/b-0")).toBe("node/nst-n2");
+    // nst-n20 is not nst-n2
+    const other = { ...f("pune", "pod-pending", "pod/default/c-0", "Pending for 90 min: node nst-n20 is gone", "warning"), node: "nst-n20" };
+    expect(rootKind([n2, other], "pod/default/c-0")).toBe("pod/default/c-0");
+  });
+
+  it("makes the mount failure the root of pending, crash-looping and degraded workloads it lists, and of no others", () => {
+    const sentinal = { ...f("pune", "deployment-degraded", "deployment/default/sentinal-db", "0 of 1 available"), node: undefined };
+    const crash = f("pune", "pod-crashloop", "pod/monitoring/loki-0");
+    const elsewhere = pending("pod/default/unrelated-0", "nst-n7");
+    const all = [mounts, sentinal, crash, elsewhere];
+    expect(rootKind(all, "deployment/default/sentinal-db")).toBe("node/nst-n7/volumes");
+    expect(rootKind(all, "pod/monitoring/loki-0")).toBe("node/nst-n7/volumes");
+    expect(rootKind(all, "pod/default/unrelated-0")).toBe("pod/default/unrelated-0");
+    expect(diagnose(all, where).find((x) => x.subject === "node/nst-n7/volumes")?.rootCause).toBe(mounts.fingerprint);
   });
 });
 

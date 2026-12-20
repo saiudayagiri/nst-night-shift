@@ -24,6 +24,8 @@ const RANK = new Map<string, number>([
   ["cluster-unreachable", 1],
   ["tunnel-down", 2],
   ["node-not-ready", 3],
+  ["node-long-down", 3],
+  ["volume-mount-failed", 3.5],
   // Just below the pod findings of the same workload: it is their visible effect.
   ["deployment-degraded", 4.5],
   ["pod-pending", 4],
@@ -55,21 +57,28 @@ const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regress
 const APP_SIDE = ["deployment-degraded", "pod-crashloop", "oom-killed", ...DEPLOY_ROLLOUT];
 /** Findings about the pods of one workload: a degraded Deployment of the same workload is their effect. */
 const POD_LEVEL = ["pod-crashloop", "oom-killed", "image-pull", "pod-pending"];
-const SITE_CAUSES = ["cluster-unreachable", "tunnel-down", "node-not-ready", ...APP_SIDE, "image-pull"];
+/**
+ * A node that is not Ready never explains a site, a journey or a deploy: nothing links them to that
+ * node. It explains a pod finding only when that pod runs on it (see `nodeExplains`).
+ */
+const SITE_CAUSES = ["cluster-unreachable", "tunnel-down", ...APP_SIDE, "image-pull"];
+const NODE_KINDS: readonly string[] = ["node-not-ready", "node-long-down"];
 
 /** For each kind: the kinds that may be its cause. An effect is only ever blamed on a lower rank. */
 const CAUSES = new Map<string, readonly string[]>([
   ["tunnel-down", ["cluster-unreachable"]],
   ["node-not-ready", ["cluster-unreachable"]],
-  ["deployment-degraded", ["cluster-unreachable", "node-not-ready", ...POD_LEVEL]],
-  ["pod-pending", ["cluster-unreachable", "node-not-ready"]],
-  ["pod-crashloop", ["cluster-unreachable", "node-not-ready"]],
-  ["oom-killed", ["cluster-unreachable", "node-not-ready"]],
-  ["image-pull", ["cluster-unreachable", "node-not-ready"]],
+  ["node-long-down", ["cluster-unreachable"]],
+  ["volume-mount-failed", ["cluster-unreachable"]],
+  ["deployment-degraded", ["cluster-unreachable", "volume-mount-failed", ...POD_LEVEL]],
+  ["pod-pending", ["cluster-unreachable", ...NODE_KINDS, "volume-mount-failed"]],
+  ["pod-crashloop", ["cluster-unreachable", ...NODE_KINDS, "volume-mount-failed"]],
+  ["oom-killed", ["cluster-unreachable", ...NODE_KINDS]],
+  ["image-pull", ["cluster-unreachable", ...NODE_KINDS]],
   ["deploy-build-failing", []],
-  ["deploy-not-rolled-out", ["cluster-unreachable", "node-not-ready"]],
-  ["deploy-stuck", ["cluster-unreachable", "node-not-ready"]],
-  ["deploy-regressed", ["cluster-unreachable", "node-not-ready"]],
+  ["deploy-not-rolled-out", ["cluster-unreachable"]],
+  ["deploy-stuck", ["cluster-unreachable"]],
+  ["deploy-regressed", ["cluster-unreachable"]],
   ["github-rate-limited", []],
   ["store-write-failing", ["cluster-unreachable", "node-not-ready", ...APP_SIDE]],
   // refresh-trigger-failing is refined by its own cause below.
@@ -103,6 +112,8 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
   "cluster-unreachable",
   "tunnel-down",
   "node-not-ready",
+  "node-long-down",
+  "volume-mount-failed",
   "deployment-degraded",
   "oom-killed",
   "pod-crashloop",
@@ -123,6 +134,8 @@ const PHRASE = new Map<string, string>([
   ["cluster-read-failed", "part of the cluster could not be read"],
   ["tunnel-down", "the Cloudflare tunnel is down"],
   ["node-not-ready", "a node is not Ready"],
+  ["node-long-down", "a node has been down for more than a week"],
+  ["volume-mount-failed", "pods on a node cannot mount their volumes"],
   ["deployment-degraded", "a Deployment has too few pods available"],
   ["pod-crashloop", "a container keeps crashing"],
   ["pod-pending", "a pod stays Pending"],
@@ -204,6 +217,19 @@ function sameScope(cause: Finding, effect: Finding, clusterOf: ClusterLocator): 
   return cause.cluster === effect.cluster || GLOBAL_SCOPES.has(cause.cluster) || GLOBAL_SCOPES.has(effect.cluster);
 }
 
+/** Whether the pod finding `effect` is about a pod on the node of `node` (its `spec.nodeName`, or the scheduler's message names it). */
+function nodeExplains(node: Finding, effect: Finding): boolean {
+  const name = node.subject.replace(/^node\//, "");
+  if (name === "" || name === "unknown") {
+    return false;
+  }
+  if (effect.node === name) {
+    return true;
+  }
+  const escaped = name.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+  return new RegExp(`(^|[^\\w.-])${escaped}($|[^\\w.-])`).test(effect.detail);
+}
+
 /** The finding that explains `effect` most directly, or undefined when nothing in the tick does. */
 function directCause(effect: Finding, all: readonly Finding[], clusterOf: ClusterLocator): Finding | undefined {
   const rank = RANK.get(effect.kind);
@@ -217,6 +243,10 @@ function directCause(effect: Finding, all: readonly Finding[], clusterOf: Cluste
         allowed.has(cause.kind) &&
         (RANK.get(cause.kind) ?? Infinity) < rank &&
         sameScope(cause, effect, clusterOf) &&
+        // A node explains a pod finding only when the pod runs there.
+        (!NODE_KINDS.includes(cause.kind) || !POD_LEVEL.includes(effect.kind) || nodeExplains(cause, effect)) &&
+        // A mount failure explains the workloads of the pods that cannot mount.
+        (cause.kind !== "volume-mount-failed" || cause.affects?.includes(effect.subject) === true) &&
         // A pod finding explains a degraded Deployment only when it is about the same workload.
         (!POD_LEVEL.includes(cause.kind) || effect.kind !== "deployment-degraded" || cause.subject === effect.subject),
     )

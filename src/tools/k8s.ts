@@ -74,7 +74,7 @@ export interface RawContainerStatus {
 export interface RawPod {
   metadata?: RawObjectMeta;
   /** Each container's name, image and resource limits (`cpu`, `memory` as Kubernetes writes them). Nothing else of it. */
-  spec?: { containers?: { name?: string; image?: string; limits?: { cpu?: string; memory?: string } }[] };
+  spec?: { nodeName?: string; containers?: { name?: string; image?: string; limits?: { cpu?: string; memory?: string } }[] };
   status?: {
     phase?: string;
     reason?: string;
@@ -503,6 +503,7 @@ function pickPod(pod: V1Pod) {
   return {
     metadata: pickMeta(pod.metadata),
     spec: {
+      nodeName: pod.spec?.nodeName,
       containers: pod.spec?.containers.map(({ name, image, resources }) => ({
         name,
         image,

@@ -35,6 +35,10 @@ export interface Finding {
   readonly rootCause?: string | undefined;
   /** Set by the Diagnostician: one plain line on why this is happening. */
   readonly why?: string | undefined;
+  /** Set by a pod rule: the node the pod (the first one of a group) runs on, from `spec.nodeName`. Only the Diagnostician reads it. */
+  readonly node?: string | undefined;
+  /** Set by `volume-mount-failed`: the workload subjects of the pods that cannot mount. Only the Diagnostician reads it. */
+  readonly affects?: readonly string[] | undefined;
 }
 
 export const FINGERPRINT = /^[0-9a-f]{16}$/;
@@ -52,6 +56,8 @@ export const findingSchema = z.object({
   related: z.array(z.string().regex(FINGERPRINT)).readonly().optional(),
   rootCause: z.string().regex(FINGERPRINT).optional(),
   why: z.string().optional(),
+  node: z.string().optional(),
+  affects: z.array(z.string()).readonly().optional(),
 });
 
 /** How many steps `to` is above `from`: 1 from warning to critical, -2 from critical to info. */

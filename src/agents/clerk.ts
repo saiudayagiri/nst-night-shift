@@ -364,6 +364,8 @@ export function detailSignature(detail: string): string {
 
 const WHAT_IS_WRONG = new Map<string, string>([
   ["node-not-ready", "A node is not Ready. Its pods may be stopped, and new pods cannot be scheduled on it."],
+  ["node-long-down", "A node has been not Ready for more than 7 days. It is not coming back by itself: its pods were moved or are stuck, and it still shows up as a problem."],
+  ["volume-mount-failed", "Pods on one node cannot mount (or attach) their volumes, so they sit in ContainerCreating or Init and do not start. The pods are listed as affected below."],
   ["pod-crashloop", "A container keeps crashing. Kubernetes waits longer before each restart (CrashLoopBackOff)."],
   ["pod-restarts", "A pod restarts more often than it should."],
   ["pod-pending", "A pod is stuck in Pending: it was not scheduled or cannot start."],
@@ -434,6 +436,8 @@ const WHAT_IS_WRONG = new Map<string, string>([
 
 const TITLES = new Map<string, string>([
   ["node-not-ready", "Node not Ready"],
+  ["node-long-down", "Node down for days"],
+  ["volume-mount-failed", "Volumes cannot be mounted"],
   ["pod-crashloop", "Crash loop"],
   ["pod-restarts", "Too many restarts"],
   ["pod-pending", "Pod stuck in Pending"],
@@ -578,6 +582,7 @@ type Target =
   | { readonly type: "site"; readonly url: string }
   | { readonly type: "site-tls"; readonly host: string }
   | { readonly type: "node"; readonly name: string }
+  | { readonly type: "node-volumes"; readonly name: string }
   | { readonly type: "cluster" }
   | { readonly type: "namespaced"; readonly resource: string; readonly namespace: string; readonly name: string }
   | { readonly type: "logs"; readonly namespace: string; readonly selector: string }
@@ -656,6 +661,10 @@ function targetOf(finding: Finding, urls: readonly string[]): Target {
   if (head === "node" && first !== undefined && rest.length === 1) {
     return { type: "node", name: first };
   }
+  if (head === "node" && first !== undefined && second === "volumes" && rest.length <= 3) {
+    // `node/<name>/volumes`, and `node/<name>/volumes/<driver>` for a second driver on the node.
+    return { type: "node-volumes", name: first };
+  }
   if (head === "cluster") {
     return { type: "cluster" };
   }
@@ -678,6 +687,8 @@ function whereOf(finding: Finding, target: Target, issuesRepo?: string): string 
       return `the certificate that ${code(target.host)} presents to visitors`;
     case "node":
       return `node ${code(target.name)} in ${cluster}`;
+    case "node-volumes":
+      return `the volumes of the pods on node ${code(target.name)} in ${cluster}`;
     case "cluster":
       return cluster;
     case "namespaced": {
@@ -729,6 +740,11 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
       return [`curl -sSvI ${sh(`https://${target.host}`)} 2>&1 | grep -i 'expire date'`];
     case "node":
       return [`${kubectl} describe node ${sh(target.name)}`];
+    case "node-volumes":
+      return [
+        `${kubectl} get pods -A -o wide --field-selector ${sh(`spec.nodeName=${target.name}`)}`,
+        `${kubectl} -n longhorn-system get volumes.longhorn.io`,
+      ];
     case "cluster":
       return [`${kubectl} get nodes`];
     case "namespaced": {
@@ -806,6 +822,8 @@ export interface RenderOptions {
   readonly related?: readonly RelatedIssue[] | undefined;
   /** The root of the finding's cause chain when it is another finding: this issue then says "Caused by" and leaves the steps to the root's issue. */
   readonly cause?: RelatedIssue | undefined;
+  /** Titles of the findings of this tick that this finding is the root of. They get no issue of their own. */
+  readonly affected?: readonly string[] | undefined;
   readonly urls?: readonly string[];
   /** How to get a shell with kubectl, by cluster name. */
   readonly access?: Readonly<Record<string, string>> | undefined;
@@ -879,6 +897,20 @@ function whyLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
   return ["", `**Why:** ${plain(finding.why)}`, ...caused];
 }
 
+/** The most lines "Also affected" lists; the rest are counted. */
+const MAX_AFFECTED_LINES = 20;
+
+/** The findings linked to this root, by title: at most 20 lines and a count of the rest. */
+function affectedLines(affected: readonly string[] | undefined): string[] {
+  if (affected === undefined || affected.length === 0) {
+    return [];
+  }
+  const sorted = affected.toSorted(byCodeUnit);
+  const shown = sorted.slice(0, MAX_AFFECTED_LINES).map((title) => `- ${code(title)}`);
+  const rest = sorted.length - shown.length;
+  return ["", "**Also affected** (no issue of their own; they clear with this one):", "", ...shown, ...(rest > 0 ? [`- and ${String(rest)} more`] : [])];
+}
+
 /** The runbook's Check and Fix. A finding caused by another one points at the root's issue instead of repeating the steps. */
 function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined): string[] {
   if (cause !== undefined) {
@@ -931,6 +963,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "",
     fenced("text", shownDetail(finding)),
     ...whyLines(finding, options.cause),
+    ...affectedLines(options.affected),
     ...likelyCauseLines(finding, options.related ?? []),
     "",
     "**How to check it by hand:**",
@@ -996,7 +1029,7 @@ type Work =
       readonly rank: number;
       readonly fingerprint: string;
       readonly issue: Issue;
-      readonly reason: "absent" | "duplicate";
+      readonly reason: "absent" | "duplicate" | "linked";
       /** The line put on top of the body, so the issue says why it was closed. */
       readonly why: string;
     };
@@ -1134,13 +1167,34 @@ function causeIssue(
   return root === undefined ? undefined : { title: issueTitle(root), number: numberOf(root.fingerprint) };
 }
 
-function dryRun(tick: ClerkTick, deps: ClerkDeps, findings: readonly Finding[], log: ClerkLog): ClerkResult {
-  // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
+/**
+ * Only root findings get an issue. A finding whose `rootCause` is another finding of the same tick
+ * (which is its own root) is linked to it: `linkedTo` has its root, `affected` lists the linked
+ * findings of each root by issue title.
+ */
+function linkedFindings(findings: readonly Finding[]): { linkedTo: Map<string, Finding>; affected: Map<string, string[]> } {
   const present = new Map(findings.map((finding) => [finding.fingerprint, finding]));
+  const linkedTo = new Map<string, Finding>();
+  const affected = new Map<string, string[]>();
+  for (const finding of findings) {
+    const root = finding.rootCause === undefined || finding.rootCause === finding.fingerprint ? undefined : present.get(finding.rootCause);
+    if (root !== undefined && root.rootCause === root.fingerprint) {
+      linkedTo.set(finding.fingerprint, root);
+      affected.set(root.fingerprint, [...(affected.get(root.fingerprint) ?? []), issueTitle(finding)]);
+    }
+  }
+  return { linkedTo, affected };
+}
+
+function dryRun(tick: ClerkTick, deps: ClerkDeps, all: readonly Finding[], log: ClerkLog): ClerkResult {
+  // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
+  const present = new Map(all.map((finding) => [finding.fingerprint, finding]));
+  const { linkedTo, affected } = linkedFindings(all);
+  const findings = all.filter((finding) => !linkedTo.has(finding.fingerprint));
   for (const finding of findings) {
     const related = relatedIssues(finding, present, () => undefined);
     const cause = causeIssue(finding, present, () => undefined);
-    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related, cause });
+    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related, cause, affected: affected.get(finding.fingerprint) });
     log.info("clerk.dry_run", {
       tickId: tick.id,
       would: "create issue",
@@ -1234,6 +1288,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     ...(tick.uncheckedScopes ?? []),
     ...findings.filter((finding) => BLIND_KINDS.has(finding.kind)).map((finding) => finding.cluster),
   ]);
+  const { linkedTo, affected } = linkedFindings(findings);
   const plan: Work[] = [];
   const absent: ClerkState["absent"] = {};
   const pending: ClerkState["pending"] = {};
@@ -1250,7 +1305,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   // A new problem is filed at once when it is an outage; any other waits until it has been seen in two ticks in a row.
   for (const finding of findings) {
     const { fingerprint } = finding;
-    if (tracked.has(fingerprint)) {
+    if (tracked.has(fingerprint) || linkedTo.has(fingerprint)) {
       continue;
     }
     if (isImmediate(finding)) {
@@ -1288,6 +1343,20 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     // The one-time clean-up of what the old rules filed: info issues and one issue per slow journey.
     if (state.migrated !== true && finding === undefined && isSuperseded(issue, marker)) {
       migrating.push({ type: "migrate", rank: 4, fingerprint, issue });
+      continue;
+    }
+
+    // A finding linked to another one of this tick has no issue of its own: an old one is closed, pointing at the root's.
+    const linkedRoot = linkedTo.get(fingerprint);
+    if (linkedRoot !== undefined) {
+      const rootNumber = tracked.get(linkedRoot.fingerprint)?.[0]?.issue.number;
+      openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt, linkedRoot.fingerprint, issue.labels.includes(ACK_LABEL));
+      if (rootNumber === undefined) {
+        // The root has no issue yet (a warning waits a tick): keep this one open until there is a number to point at.
+        tally.unchanged += 1;
+      } else {
+        plan.push({ type: "close", rank: 4, fingerprint, issue, reason: "linked", why: `> **Closed by Night Shift:** Now tracked in #${String(rootNumber)}` });
+      }
       continue;
     }
 
@@ -1333,6 +1402,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         announced: severityHeld ? finding.severity : announced,
         related: relatedOf(finding),
         cause: causeOf(finding),
+        affected: affected.get(fingerprint),
       });
       const labels = wantedLabels(issue.labels, finding.severity);
       const rewrite =
@@ -1449,7 +1519,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         tally.unchanged += 1;
         return;
       }
-      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding) });
+      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding), affected: affected.get(fingerprint) });
       await ensureLabels(rendered.labels);
       spend();
       const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });
@@ -1529,7 +1599,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const closedNumbers = new Set(tally.closed.map((ref) => ref.number));
   const closedAbsent = new Set(
     ordered.flatMap((work) =>
-      work.type === "close" && work.reason === "absent" && closedNumbers.has(work.issue.number) ? [work.fingerprint] : [],
+      work.type === "close" && work.reason !== "duplicate" && closedNumbers.has(work.issue.number) ? [work.fingerprint] : [],
     ),
   );
   state.absent = Object.fromEntries(Object.entries(state.absent).filter(([fingerprint]) => !closedAbsent.has(fingerprint)));

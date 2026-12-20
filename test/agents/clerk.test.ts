@@ -1746,3 +1746,65 @@ describe("Night Shift v2: the grouped slow request", () => {
     expect(issue(1).body).toContain(`\`\`\`text\n${detail}\n\`\`\``);
   });
 });
+
+describe("runClerk: only root findings get an issue (Pune, 20 Dec)", () => {
+  const mounts = (n: number): Finding => {
+    const root = finding(n, {
+      kind: "volume-mount-failed",
+      subject: "node/nst-n7/volumes",
+      detail: "5 pods on nst-n7 cannot mount Longhorn volumes for 2 days (1533 failures): already mounted or mount point busy",
+    });
+    return { ...root, rootCause: root.fingerprint };
+  };
+  const child = (n: number, name: string, root: Finding, kind = "pod-pending"): Finding => ({
+    ...finding(n, { kind, severity: "warning", subject: `pod/default/${name}`, detail: "Pending for 3000 min: ContainerCreating" }),
+    rootCause: root.fingerprint,
+  });
+
+  it("lists linked findings under the root's 'Also affected' and files no issue for them", async () => {
+    const root = mounts(1);
+    const result = await run(1, [root, child(1, "postgres-0", root), child(1, "loki-0", root, "pod-crashloop"), slow(1)]);
+
+    expect(api.issues.map((found) => found.title).toSorted()).toEqual(["Site slow: site/os.nstsdc.org (sites)", "Volumes cannot be mounted: node/nst-n7/volumes (pune)"]);
+    expect(result.created).toHaveLength(2);
+    const body = visible(api.issues.find((found) => found.title.startsWith("Volumes"))?.body ?? "");
+    expect(body).toContain("**Also affected**");
+    expect(body).toContain("- `Crash loop: pod/default/loki-0 (pune)`");
+    expect(body).toContain("- `Pod stuck in Pending: pod/default/postgres-0 (pune)`");
+    expect(body).toContain("ssh nst-cluster");
+    expect(body).toContain("volumes.longhorn.io");
+  });
+
+  it("lists at most 20 linked findings and counts the rest", async () => {
+    const root = mounts(1);
+    const many = Array.from({ length: 25 }, (_, index) => child(1, `pod-${String(index).padStart(2, "0")}`, root));
+    await run(1, [root, ...many]);
+
+    expect(api.issues).toHaveLength(1);
+    const body = visible(issue(1).body);
+    expect(body.match(/^- `Pod stuck in Pending/gm)).toHaveLength(20);
+    expect(body).toContain("- and 5 more");
+  });
+
+  it("closes an issue a linked finding had from before with 'Now tracked in #<root>', once", async () => {
+    const root = mounts(1);
+    const old = child(1, "postgres-0", { ...root, fingerprint: "0000000000000000" });
+    // Tick 1: the old rules, no link: two issues.
+    await run(1, [{ ...root, rootCause: undefined }, { ...old, rootCause: undefined }]);
+    expect(api.issues.map((found) => found.state)).toEqual(["open", "open"]);
+    const rootNumber = api.issues.find((found) => found.title.startsWith("Volumes"))?.number ?? 0;
+    const childNumber = api.issues.find((found) => found.title.startsWith("Pod stuck"))?.number ?? 0;
+
+    // Tick 2: linked.
+    const linked = child(2, "postgres-0", root);
+    const second = await run(2, [mounts(2), linked]);
+
+    expect(second.closed.map((ref) => ref.number)).toEqual([childNumber]);
+    expect(issue(childNumber).state).toBe("closed");
+    expect(issue(childNumber).body).toContain(`> **Closed by Night Shift:** Now tracked in #${String(rootNumber)}`);
+    expect(issue(rootNumber).state).toBe("open");
+    expect(visible(issue(rootNumber).body)).toContain("Pod stuck in Pending: pod/default/postgres-0 (pune)");
+    expect(await writesOf(() => run(2, [mounts(2), linked]))).toEqual([]);
+    expect(second.open.map((ref) => ref.number)).toEqual([rootNumber]);
+  });
+});
