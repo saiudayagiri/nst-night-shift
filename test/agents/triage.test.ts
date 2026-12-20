@@ -154,14 +154,14 @@ describe("groupPullReviews", () => {
 });
 
 describe("triagePrompt", () => {
-  it("is the findings as JSON: fingerprint, scope, kind, severity, subject and a one-line detail", () => {
+  it("is the findings as JSON: short id, scope, kind, severity, subject and a one-line detail", () => {
     const digest = nth(groupPullReviews([pull(101, 9), pull(102, 5)]), 0);
 
     expect(JSON.parse(triagePrompt([node, digest]))).toEqual({
       findings: [
-        { fingerprint: node.fingerprint, scope: "pune", kind: "node-not-ready", severity: "critical", subject: "node/pune-w-2", detail: "Ready is Unknown" },
+        { id: "f1", scope: "pune", kind: "node-not-ready", severity: "critical", subject: "node/pune-w-2", detail: "Ready is Unknown" },
         {
-          fingerprint: digest.fingerprint,
+          id: "f2",
           scope: "repo",
           kind: PR_REVIEW_DIGEST,
           severity: "warning",
@@ -288,13 +288,63 @@ describe("applyTriage", () => {
     expect(accepted(applyTriage('{"findings":[]}', [])).findings).toEqual([]);
   });
 
+  describe("small-model answers", () => {
+    const body = '{"findings":[{"id":"f1","severity":"critical","likelyCause":"Likely the node."},{"id":"f2","severity":"info"},{"id":"f3","severity":"warning"}]}';
+    const real = [node, staleAll, ci];
+    const info = finding({ severity: "info", subject: "tracker/os.nstsdc.org/week" });
+
+    it.each<[string, string]>([
+      ["plain", body],
+      ["fenced as json", `\`\`\`json\n${body}\n\`\`\``],
+      ["fenced without a language", `\`\`\`\n${body}\n\`\`\``],
+      ["after leading prose", `Sure! Here is the triage you asked for:\n\n${body}`],
+      ["before trailing prose", `${body}\n\nI kept f3 as it was. Hope this helps {as you wish}.`],
+      ["a bare list", JSON.stringify((JSON.parse(body) as { findings: unknown[] }).findings)],
+      ["a bare list after prose", `Answer: ${JSON.stringify((JSON.parse(body) as { findings: unknown[] }).findings)} done.`],
+    ])("reads the answer %s", (_name, text) => {
+      const outcome = accepted(applyTriage(text, real));
+
+      expect(outcome.findings.map((found) => found.severity)).toEqual(["critical", "info", "warning"]);
+      expect(outcome.findings[0]?.likelyCause).toBe("Likely the node.");
+      expect(outcome.covered).toBe(3);
+    });
+
+    it("maps ids back to fingerprints, in related too", () => {
+      const text = '{"findings":[{"id":"f2","severity":"warning","likelyCause":"Likely CI.","related":["f3"]},{"id":"f3","severity":"warning"}]}';
+      const [, second, third] = accepted(applyTriage(text, real)).findings;
+
+      expect(second?.related).toEqual([ci.fingerprint]);
+      expect(third?.related).toEqual([staleAll.fingerprint]);
+    });
+
+    it("accepts the findings an answer covers and leaves the rest as they were", () => {
+      const text = '{"findings":[{"id":"f2","severity":"critical","likelyCause":"Likely the cron job."}]}';
+      const outcome = accepted(applyTriage(text, real));
+
+      expect(outcome.covered).toBe(1);
+      expect(outcome.findings[0]).toEqual(node);
+      expect(outcome.findings[2]).toEqual(ci);
+      expect(outcome.findings[1]).toMatchObject({ severity: "critical", likelyCause: "Likely the cron job." });
+      expect(outcome.severityChanges).toEqual([{ fingerprint: staleAll.fingerprint, from: "warning", to: "critical" }]);
+    });
+
+    it("still rejects an id it was not given, and a covered finding that breaks a rule", () => {
+      expect(rejected(applyTriage('{"findings":[{"id":"f1","severity":"critical"},{"id":"f9","severity":"info"}]}', real))).toBe(
+        "the answer adds a finding, or changes a fingerprint",
+      );
+      expect(rejected(applyTriage('{"findings":[{"id":"f3","severity":"critical"}]}', [info]))).toBe("the answer adds a finding, or changes a fingerprint");
+      expect(rejected(applyTriage('{"findings":[{"id":"f1","severity":"critical"}]}', [info]))).toBe(
+        "the answer moves a severity by two steps (info to critical)",
+      );
+    });
+  });
+
   describe("rejects, whole,", () => {
     it.each<[string, string, string]>([
       ["text that is not JSON", "Looks bad. Page someone.", "the answer is not JSON"],
       ["JSON that is cut off", '{"findings":[{"fingerprint":"', "the answer is not JSON"],
       ["an empty answer", "", "the answer is not JSON"],
-      ["a bare list", JSON.stringify(entries(three)), "the answer is not JSON"],
-      ["an object without findings", '{"triage":[]}', "the answer does not have the agreed shape (at findings)"],
+            ["an object without findings", '{"triage":[]}', "the answer does not have the agreed shape (at findings)"],
       [
         "a severity that is not one of the three",
         answer([{ ...entries(three)[0], severity: "urgent" } as Entry, ...entries(three).slice(1)]),
@@ -303,7 +353,7 @@ describe("applyTriage", () => {
       [
         "a finding without a fingerprint",
         JSON.stringify({ findings: [{ severity: "warning" }] }),
-        "the answer does not have the agreed shape (at findings.0.fingerprint)",
+        "the answer does not have the agreed shape (at findings.0.id)",
       ],
       [
         "a likely cause that is not text",
@@ -320,8 +370,7 @@ describe("applyTriage", () => {
       expect(rejected(applyTriage(answer([...entries(three), invented]), three))).toBe("the answer adds a finding, or changes a fingerprint");
     });
 
-    it("an answer that leaves a finding out", () => {
-      expect(rejected(applyTriage(answer(entries(three).slice(1)), three))).toBe("the answer leaves out 1 finding");
+    it("an answer that covers none of the findings", () => {
       expect(rejected(applyTriage('{"findings":[]}', three))).toBe("the answer leaves out 3 findings");
     });
 

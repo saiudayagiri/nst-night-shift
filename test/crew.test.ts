@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelRequest } from "@future-agi/omega-core";
 import { functionModel } from "@future-agi/omega-core/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reportNow, type ReportRequest } from "../src/agents/reporter.ts";
 import { parseConfig } from "../src/config.ts";
 import { buildCrew, crewAgents, crewFromEnv, diagnosticsOf, MODEL_ID, modelFromEnv, modelTimeoutMs, STEPS, type Crew, type TickResult } from "../src/crew.ts";
@@ -14,7 +14,7 @@ import { fakeWorld, ISSUES_REPO, T0, TICK_MS, TRACKER_REPO, type FakeWorld } fro
 import { eventNames, readRunLog, type LogEntry } from "./workflow/helpers.ts";
 
 interface Shown {
-  fingerprint: string;
+  id: string;
   scope: string;
   kind: string;
   severity: string;
@@ -23,7 +23,7 @@ interface Shown {
 }
 
 interface Answer {
-  fingerprint: string;
+  id: string;
   severity: string;
   likelyCause?: string;
   related?: string[];
@@ -44,7 +44,7 @@ function shownTo(request: ModelRequest): Shown[] {
 }
 
 /** A model that answers as it should and changes nothing. */
-const keep: Respond = (shown) => JSON.stringify({ findings: shown.map(({ fingerprint, severity }) => ({ fingerprint, severity })) });
+const keep: Respond = (shown) => JSON.stringify({ findings: shown.map(({ id, severity }) => ({ id, severity })) });
 
 /** What a process does on start: a crew over fresh clients. `null` builds it without a model. */
 function crew(respond: Respond | null = keep): Crew {
@@ -209,12 +209,13 @@ describe("one tick, end to end over fakes", () => {
       throw new Error("the model was not asked");
     }
     expect(request.agent.id).toBe("shift-lead");
+    expect(request.agent.temperature).toBe(0);
     expect(request.tools).toEqual([]);
     expect(request.messages.map((message) => message.role)).toEqual(["system", "user"]);
     expect(request.messages[0]?.content).toContain("You are the Shift Lead of Night Shift.");
     const shown = shownTo(request);
     expect(shown.map((finding) => `${finding.kind} ${finding.subject}`).sort()).toEqual(FIVE_PROBLEMS);
-    expect(Object.keys(shown[0] ?? {})).toEqual(["fingerprint", "scope", "kind", "severity", "subject", "detail"]);
+    expect(Object.keys(shown[0] ?? {})).toEqual(["id", "scope", "kind", "severity", "subject", "detail"]);
   });
 
   it("files the pull requests of the repo as one digest issue that lists them", async () => {
@@ -250,15 +251,15 @@ describe("one tick, end to end over fakes", () => {
       await crew((shown) => {
         const linked = shown.filter((finding) => finding.kind === "tracker-stale" || finding.kind === "ci-failing");
         return JSON.stringify({
-          findings: shown.map(({ fingerprint, kind, severity }): Answer => {
-            if (!linked.some((finding) => finding.fingerprint === fingerprint)) {
-              return { fingerprint, severity };
+          findings: shown.map(({ id, kind, severity }): Answer => {
+            if (!linked.some((finding) => finding.id === id)) {
+              return { id, severity };
             }
             return {
-              fingerprint,
+              id,
               severity: kind === "ci-failing" ? "critical" : severity,
               likelyCause: "Likely the failing Incremental Cache Refresh workflow: the caches are not rebuilt.",
-              related: linked.map((finding) => finding.fingerprint).filter((other) => other !== fingerprint),
+              related: linked.map((finding) => finding.id).filter((other) => other !== id),
             };
           }),
         });
@@ -288,12 +289,12 @@ describe("one tick, end to end over fakes", () => {
 
   it("names a related issue by its number from the next tick on, with a rewrite and no comment", async () => {
     const link: Respond = (shown) => {
-      const stale = shown.filter((finding) => finding.kind === "tracker-stale").map((finding) => finding.fingerprint);
+      const stale = shown.filter((finding) => finding.kind === "tracker-stale").map((finding) => finding.id);
       return JSON.stringify({
-        findings: shown.map(({ fingerprint, severity }): Answer =>
-          stale.includes(fingerprint)
-            ? { fingerprint, severity, likelyCause: "Likely one refresh job that stopped.", related: stale.filter((other) => other !== fingerprint) }
-            : { fingerprint, severity },
+        findings: shown.map(({ id, severity }): Answer =>
+          stale.includes(id)
+            ? { id, severity, likelyCause: "Likely one refresh job that stopped.", related: stale.filter((other) => other !== id) }
+            : { id, severity },
         ),
       });
     };
@@ -381,7 +382,7 @@ describe("a model that does not keep to its job", () => {
       await crew((shown) =>
         JSON.stringify({
           findings: [
-            ...shown.map(({ fingerprint }) => ({ fingerprint, severity: "critical", likelyCause: "Likely everything is down." })),
+            ...shown.map(({ id }) => ({ id, severity: "critical", likelyCause: "Likely everything is down." })),
             { fingerprint: "0123456789abcdef", severity: "critical", likelyCause: "The database is on fire." },
           ],
         }),
@@ -396,14 +397,26 @@ describe("a model that does not keep to its job", () => {
     ]);
   });
 
-  it("rejects an answer that leaves a finding out: only the Verifier drops", async () => {
+  it("uses what a partial answer covers and files the rest untriaged", async () => {
     const outcome = succeeded(
       await crew((shown) =>
-        JSON.stringify({ findings: shown.filter((finding) => finding.kind !== "node-not-ready").map(({ fingerprint, severity }) => ({ fingerprint, severity })) }),
+        JSON.stringify({ findings: shown.filter((finding) => finding.kind === "node-not-ready").map(({ id }) => ({ id, severity: "critical", likelyCause: "Likely the switch." })) }),
       ).runTick(tick(0)),
     );
 
-    expect(outcome.triage).toMatchObject({ status: "rejected", reason: "the answer leaves out 1 finding" });
+    expect(outcome.triage).toMatchObject({ status: "partial", causes: 1, reason: "the answer covered 1 of 5 findings" });
+    expect(logged("triage.applied")).toMatchObject([{ covered: 1, of: 5, causes: 1 }]);
+    expect(logged("triage.rejected")).toHaveLength(0);
+  });
+
+  it("rejects an answer that covers none of the findings: only the Verifier drops", async () => {
+    const outcome = succeeded(
+      await crew((shown) =>
+        JSON.stringify({ findings: shown.filter((finding) => finding.kind === "none").map(({ id, severity }) => ({ id, severity })) }),
+      ).runTick(tick(0)),
+    );
+
+    expect(outcome.triage).toMatchObject({ status: "rejected", reason: "the answer leaves out 5 findings" });
     expectUntriaged(outcome);
     expect(titles()).toContain("Node not Ready: node/pune-w-2 (pune)");
     expect(logged("triage.rejected")).toHaveLength(1);
@@ -746,6 +759,28 @@ describe("the crew's parts", () => {
     expect(modelFromEnv({ MODEL_BASE_URL: env.MODEL_BASE_URL })).toBeUndefined();
     expect(modelFromEnv({ MODEL_NAME: env.MODEL_NAME, MODEL_BASE_URL: "  " })).toBeUndefined();
     expect(modelFromEnv({})).toBeUndefined();
+  });
+
+  it("asks for JSON mode for the Shift Lead only", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(init?.body as string) as Record<string, unknown>);
+      return Promise.resolve(
+        Response.json({ id: "x", object: "chat.completion", model: "m", choices: [{ index: 0, message: { role: "assistant", content: "{}" }, finish_reason: "stop" }] }),
+      );
+    });
+    try {
+      const model = modelFromEnv({ MODEL_BASE_URL: "http://ollama.test:11434/v1", MODEL_NAME: "qwen2.5:3b" });
+      for (const agent of crewAgents) {
+        await model?.generate({ agent, messages: [{ role: "system", content: agent.instructions }, { role: "user", content: "{}" }], tools: [] } as unknown as ModelRequest);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ response_format: { type: "json_object" } });
+    expect(bodies[1]?.response_format).toBeUndefined();
   });
 
   it("gives the model 300 seconds unless MODEL_TIMEOUT_SECONDS says otherwise", () => {

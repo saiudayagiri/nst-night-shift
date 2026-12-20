@@ -134,8 +134,8 @@ beforeAll(async () => {
           `All ${String(brief.run.ticks)} ticks of the night ran.`
         );
       }
-      const shown = JSON.parse(text) as { findings: { fingerprint: string; severity: string }[] };
-      return JSON.stringify({ findings: shown.findings.map(({ fingerprint, severity }) => ({ fingerprint, severity })) });
+      const shown = JSON.parse(text) as { findings: { id: string; severity: string }[] };
+      return JSON.stringify({ findings: shown.findings.map(({ id, severity }) => ({ id, severity })) });
     },
   });
 

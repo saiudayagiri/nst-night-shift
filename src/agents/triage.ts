@@ -119,16 +119,22 @@ export function mergeTriaged(findings: readonly Finding[], triaged: readonly Fin
   return findings.map((finding) => byFingerprint.get(finding.fingerprint) ?? finding);
 }
 
+/** The short id the model sees for the candidate at `index` (0-based): f1, f2, ... Code maps it back to the fingerprint. */
+export function triageId(index: number): string {
+  return `f${String(index + 1)}`;
+}
+
 /**
- * The user message for the Shift Lead's model: the Findings as JSON and nothing else. The
- * instructions are the agent's prompt, `src/prompts/shift-lead.md`.
+ * The user message for the Shift Lead's model: the Findings as JSON and nothing else, each with a
+ * short id (f1, f2, ... in list order) in place of its fingerprint, which a 3B model copies badly.
+ * The instructions are the agent's prompt, `src/prompts/shift-lead.md`.
  */
 export function triagePrompt(findings: readonly Finding[]): string {
   return JSON.stringify({
-    findings: findings.map(({ fingerprint, cluster, kind, severity, subject, detail }) => {
+    findings: findings.map(({ cluster, kind, severity, subject, detail }, index) => {
       const line = oneLine(detail);
       return {
-        fingerprint,
+        id: triageId(index),
         scope: cluster,
         kind,
         severity,
@@ -144,11 +150,13 @@ export function triagePrompt(findings: readonly Finding[]): string {
 const answerSchema = z.object({
   findings: z.array(
     z.object({
-      fingerprint: z.string(),
+      /** The short id from the prompt. A fingerprint is accepted too. */
+      id: z.string().optional(),
+      fingerprint: z.string().optional(),
       severity: z.enum(SEVERITIES),
       likelyCause: z.string().nullish(),
       related: z.array(z.string()).nullish(),
-    }),
+    }).refine((entry) => entry.id !== undefined || entry.fingerprint !== undefined, { path: ["id"] }),
   ),
 });
 
@@ -166,6 +174,8 @@ export type TriageOutcome =
       readonly severityChanges: TriageChange[];
       /** How many Findings carry a likely cause. */
       readonly causes: number;
+      /** How many Findings the answer covered; the others (`findings.length - covered`) came back as they went in. */
+      readonly covered: number;
     }
   | {
       readonly ok: false;
@@ -173,14 +183,36 @@ export type TriageOutcome =
       readonly reason: string;
     };
 
-/** The JSON object in the answer. A small model likes to wrap it in a code fence or a sentence. */
-function jsonIn(answer: string): unknown {
-  const start = answer.indexOf("{");
-  const end = answer.lastIndexOf("}");
+/** Parses the text between the first `open` and the last `close`, or undefined. */
+function between(text: string, open: string, close: string): unknown {
+  const start = text.indexOf(open);
+  const end = text.lastIndexOf(close);
   if (start === -1 || end <= start) {
-    throw new SyntaxError("no JSON object");
+    return undefined;
   }
-  return JSON.parse(answer.slice(start, end + 1));
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The JSON in the answer. A small model likes to wrap it in a code fence or a sentence: fences are
+ * stripped, and text before the first `{` (or `[`) and after the last `}` (or `]`) is ignored.
+ * A bare list is taken as the list of findings.
+ */
+function jsonIn(answer: string): unknown {
+  const text = answer.replaceAll(/```[\w-]*/g, "");
+  const object = between(text, "{", "}");
+  if (object !== undefined) {
+    return object;
+  }
+  const list = between(text, "[", "]");
+  if (Array.isArray(list)) {
+    return { findings: list };
+  }
+  throw new SyntaxError("no JSON");
 }
 
 /** The model's line, made fit to print: one line, no e-mail address (docs/PLAN.md, hard limit 4), not too long. */
@@ -195,11 +227,11 @@ function causeOf(text: string | null | undefined): string | undefined {
 /**
  * Checks the model's answer against the Findings it was given and applies it.
  *
- * The answer must name every fingerprint once and no other: the model can neither invent a
- * Finding nor drop one, and a fingerprint it changed shows up as both. A severity may differ from
- * the check's by one step. `related` may only name other Findings of this tick. Anything else
- * makes the whole answer invalid: half an answer from a model that broke one rule is not trusted
- * with the rest.
+ * The model names Findings by the ids of `triagePrompt` (f1, f2, ...; a fingerprint also works).
+ * It may not invent a Finding or name one twice. It may cover only some of them: those are
+ * applied and the rest stay as the checks made them (an answer that covers none is rejected).
+ * A severity may differ from the check's by one step. `related` may only name other Findings of
+ * this tick. Any other broken rule makes the whole answer invalid.
  *
  * Only `severity`, `likelyCause` and `related` are taken from the answer. Kind, subject, detail
  * and fingerprint stay what the checks wrote. A link is made to hold both ways.
@@ -218,18 +250,26 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
   }
 
   const known = new Map(findings.map((finding) => [finding.fingerprint, finding]));
+  const byName = new Map<string, string>(findings.map((finding, index) => [triageId(index), finding.fingerprint]));
+  for (const finding of findings) {
+    byName.set(finding.fingerprint, finding.fingerprint);
+  }
+  /** The fingerprint a name from the answer stands for. */
+  const resolve = (name: string | undefined): string | undefined => (name === undefined ? undefined : byName.get(name.trim()));
+
   const answers = new Map<string, (typeof parsed.data.findings)[number]>();
   for (const entry of parsed.data.findings) {
-    if (!known.has(entry.fingerprint)) {
+    const fingerprint = resolve(entry.id) ?? resolve(entry.fingerprint);
+    if (fingerprint === undefined) {
       return { ok: false, reason: "the answer adds a finding, or changes a fingerprint" };
     }
-    if (answers.has(entry.fingerprint)) {
+    if (answers.has(fingerprint)) {
       return { ok: false, reason: "the answer lists a finding twice" };
     }
-    answers.set(entry.fingerprint, entry);
+    answers.set(fingerprint, entry);
   }
-  if (answers.size !== known.size) {
-    return { ok: false, reason: `the answer leaves out ${plural(known.size - answers.size, "finding")}` };
+  if (answers.size === 0 && known.size > 0) {
+    return { ok: false, reason: `the answer leaves out ${plural(known.size, "finding")}` };
   }
 
   const links = new Map<string, Set<string>>(findings.map((finding) => [finding.fingerprint, new Set<string>()]));
@@ -238,8 +278,9 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
     if (before !== undefined && Math.abs(severitySteps(before.severity, entry.severity)) > 1) {
       return { ok: false, reason: `the answer moves a severity by two steps (${before.severity} to ${entry.severity})` };
     }
-    for (const other of entry.related ?? []) {
-      if (!known.has(other)) {
+    for (const name of entry.related ?? []) {
+      const other = resolve(name);
+      if (other === undefined) {
         return { ok: false, reason: "the answer links to a finding that is not there" };
       }
       if (other !== fingerprint) {
@@ -276,5 +317,6 @@ export function applyTriage(answer: string, findings: readonly Finding[]): Triag
     findings: triaged,
     severityChanges,
     causes: triaged.filter((finding) => finding.likelyCause !== undefined).length,
+    covered: answers.size,
   };
 }

@@ -134,6 +134,33 @@ export function modelTimeoutMs(env: Readonly<Record<string, string | undefined>>
   return (Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_MODEL_TIMEOUT_SECONDS) * 1000;
 }
 
+/** The start of the Shift Lead's prompt, which marks its requests. */
+const SHIFT_LEAD_MARK = "You are the Shift Lead of Night Shift.";
+
+/**
+ * `chatCompletionsModel` has no option for a plain `response_format: {type: "json_object"}` (its
+ * native structured output needs an agent output schema, which a 3B model on Ollama does not
+ * hold to), so this `fetch` adds it to the body of the Shift Lead's requests, found by its system
+ * prompt. The Reporter's requests, which want prose, go through unchanged. The agents' temperature
+ * is 0 (`crewAgent`).
+ */
+export function jsonModeFetch(base: typeof fetch = fetch): typeof fetch {
+  return (input, init) => {
+    const body = init?.body;
+    if (typeof body === "string" && body.includes(SHIFT_LEAD_MARK)) {
+      try {
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        if (Array.isArray(parsed.messages) && parsed.response_format === undefined) {
+          return base(input, { ...init, body: JSON.stringify({ ...parsed, response_format: { type: "json_object" } }) });
+        }
+      } catch {
+        // Not JSON: send it as it is.
+      }
+    }
+    return base(input, init);
+  };
+}
+
 /**
  * The Shift Lead's model: any server that speaks Chat Completions at `MODEL_BASE_URL` (Ollama's
  * `/v1` does), asked for the model `MODEL_NAME`, with `MODEL_API_KEY` as the bearer token when it
@@ -153,6 +180,7 @@ export function modelFromEnv(env: Readonly<Record<string, string | undefined>> =
     timeoutMs: modelTimeoutMs(env),
     // One more try and no long wait: a model that is down must cost the tick seconds, not minutes.
     retry: { maxRetries: 1 },
+    fetch: jsonModeFetch(),
     ...(apiKey === undefined ? {} : { apiKey }),
   });
 }
@@ -194,8 +222,8 @@ const verifierOutputSchema = z.object({
 type VerifierOutput = z.infer<typeof verifierOutputSchema>;
 
 const triageSummarySchema = z.object({
-  /** `applied`: the model's answer was used. `skipped`: it was not asked. `unavailable`: it gave no answer. `rejected`: its answer broke a rule. */
-  status: z.enum(["applied", "skipped", "unavailable", "rejected"]),
+  /** `applied`: the model's answer was used. `partial`: it covered only some findings; the rest stay untriaged. `skipped`: it was not asked. `unavailable`: it gave no answer. `rejected`: its answer broke a rule. */
+  status: z.enum(["applied", "partial", "skipped", "unavailable", "rejected"]),
   reason: z.string().optional(),
   severityChanges: z.number(),
   causes: z.number(),
@@ -547,10 +575,17 @@ export function buildCrew(options: CrewOptions): Crew {
       log.warn("triage.rejected", { tickId, reason: outcome.reason, fallback: "untriaged findings" });
       return untriaged("rejected", outcome.reason);
     }
-    log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes });
+    const total = outcome.findings.length;
+    const partial = outcome.covered < total;
+    log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes, covered: outcome.covered, of: total });
     return {
       findings: diagnose(mergeTriaged(verified.findings, outcome.findings), locator, deploys, slow),
-      triage: { status: "applied", severityChanges: outcome.severityChanges.length, causes: outcome.causes },
+      triage: {
+        status: partial ? "partial" : "applied",
+        ...(partial ? { reason: `the answer covered ${String(outcome.covered)} of ${String(total)} findings` } : {}),
+        severityChanges: outcome.severityChanges.length,
+        causes: outcome.causes,
+      },
     };
   }
 

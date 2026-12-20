@@ -421,7 +421,7 @@ function runOf(night: NightLog): NightRun {
   const { ticks } = night;
   const finished = ticks.flatMap((tick) => (tick.finished === undefined ? [] : [tick.finished]));
   const triaged = (status: string): number => finished.filter((tick) => tick.triage?.status === status).length;
-  const triage = { applied: triaged("applied"), rejected: triaged("rejected"), unavailable: triaged("unavailable") };
+  const triage = { applied: triaged("applied") + triaged("partial"), rejected: triaged("rejected"), unavailable: triaged("unavailable") };
   const failed = ticks.filter((tick) => tick.status === "failed").length;
   return {
     ticks: ticks.length,
