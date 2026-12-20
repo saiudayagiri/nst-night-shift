@@ -1,0 +1,15 @@
+# Merged onto deploy/config.yaml (the config.yaml inside the ConfigMap) while the chaos test runs.
+# Merge rule (deploy/chaos/lib.ts): objects merge key by key, lists are appended, scalars are replaced.
+schedule:
+  tickMinutes: 5
+urls:
+  - { url: "http://chaos-web.night-shift-chaos:8080/503", cluster: rishihood }
+  - { url: "http://chaos-web.night-shift-chaos:8080/530", cluster: rishihood }
+journeys:
+  - { name: chaos-slow, url: "http://chaos-web.night-shift-chaos:8080/slow?ms=4000", cluster: rishihood, everySeconds: 30, warnMs: 3000 }
+  - { name: chaos-crit, url: "http://chaos-web.night-shift-chaos:8080/slow?ms=12000", cluster: rishihood, everySeconds: 30, critMs: 10000 }
+pulseUrls:
+  - "http://chaos-web.night-shift-chaos:8080/flap"
+diagnostics:
+  cronJobs:
+    - { cluster: rishihood, namespace: night-shift-chaos, name: cron }

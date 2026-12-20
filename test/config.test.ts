@@ -255,6 +255,21 @@ describe("parseConfig", () => {
   });
 });
 
+describe("in-cluster http URLs", () => {
+  it("accepts plain http service URLs in urls, pulseUrls and journeys", () => {
+    const base = "http://chaos-web.night-shift-chaos:8080";
+    const config = parseConfig({
+      ...valid,
+      urls: [{ url: `${base}/503`, cluster: "pune" }, `${base}/530`],
+      pulseUrls: [`${base}/flap`],
+      journeys: [{ name: "chaos-slow", url: `${base}/slow?ms=4000`, everySeconds: 30 }],
+    });
+    expect(config.urls).toEqual([`${base}/503`, `${base}/530`]);
+    expect(config.pulseUrls).toEqual([`${base}/flap`]);
+    expect(config.journeys[0]).toMatchObject({ url: `${base}/slow?ms=4000`, everySeconds: 30 });
+  });
+});
+
 describe("loadConfig", () => {
   let dir: string;
 
