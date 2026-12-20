@@ -26,6 +26,8 @@ import { readRunLog, type LogEntry } from "./workflow/helpers.ts";
  * - 04:00: the cluster's API does not answer for one tick. Its issue is opened, and closed at 05:30.
  * - 05:00: the process dies as the tick starts, and the next one continues it.
  * - From 06:00: memory.airis.org.in answers 502 and stays that way: a sixth open issue, new tonight.
+ * - 20:00: a person puts the `night-shift:ack` label on the CI issue: the Clerk leaves it alone and
+ *   the report lists it under Acknowledged, not Needs a human.
  */
 
 const MINUTE_MS = 60_000;
@@ -79,6 +81,12 @@ function script(now: number): void {
   }
 
   world.cluster.down = now === ist("04:00");
+
+  if (now === ist("20:00")) {
+    const ci = world.github.issues.find((issue) => issue.title.startsWith("CI failing"));
+    ci?.labels.push("night-shift:ack");
+    world.github.labels.add("night-shift:ack");
+  }
 
   if (now === ist("05:00")) {
     // What a process leaves behind when it is killed right after it began the tick.
@@ -170,7 +178,7 @@ describe("the morning report after one night", () => {
 
   it("puts what needs a human first, then what fixed itself, the table and how the night ran, and ends with the one line", () => {
     const text = reportText();
-    const order = ["## Needs a human", "## Fixed itself overnight", "## Quiet stats", "## How the night ran", "Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST."];
+    const order = ["## Needs a human", "## Acknowledged", "## Fixed itself overnight", "## Quiet stats", "## How the night ran", "Night Shift ran 24 ticks unattended from 19:30 to 07:00 IST."];
 
     expect(order.map((part) => text.indexOf(part))).toEqual(order.map((part) => text.indexOf(part)).toSorted((a, b) => a - b));
     expect(order.every((part) => text.includes(part))).toBe(true);
@@ -209,11 +217,11 @@ describe("the morning report after one night", () => {
     expect(asked).toHaveLength(1);
     expect(asked[0]?.agent.instructions).toBe(readFileSync(new URL("../src/prompts/reporter.md", import.meta.url), "utf8").trim());
     expect(JSON.parse(shownToReporter())).toMatchObject({
-      needsHuman: { count: 6, critical: 2, warning: 4 },
+      needsHuman: { count: 5, critical: 2, warning: 3 },
       fixedItself: { count: 2 },
       run: { ticks: 24, ticksDone: 24, ticksFailed: 0, resumesAfterCrash: 1, verifierDrops: 1, modelTriage: "on" },
     });
-    expect(reportText()).toContain("6 problems need a human this morning, 2 of them critical. 2 more came up overnight and went away on their own. All 24 ticks of the night ran.");
+    expect(reportText()).toContain("5 problems need a human this morning, 2 of them critical. 2 more came up overnight and went away on their own. All 24 ticks of the night ran.");
   });
 
   it("names no student and no e-mail address, in the report or in what the model is shown", () => {

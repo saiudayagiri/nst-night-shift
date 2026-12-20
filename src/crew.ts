@@ -23,7 +23,7 @@ import {
 import { z } from "zod";
 import { diagnose, locatorFromConfig, type SlowContext } from "./agents/diagnostician.ts";
 import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
-import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
+import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkDeps, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, MAX_TRIAGE_FINDINGS, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
@@ -31,7 +31,7 @@ import { restartCounts, scoutCluster, type ClusterCheckContext } from "./checks/
 import { checkDeployTarget, DEPLOYS_SCOPE } from "./checks/deploys.ts";
 import { checkRepo, REPO_SCOPE } from "./checks/repo.ts";
 import { podPressure, type PodPressure } from "./checks/pod-pressure.ts";
-import { readJourneys, slowRequestFindings } from "./journeys.ts";
+import { hostOfSubject, readJourneys, slowRequestFindings } from "./journeys.ts";
 import { flappingFindings, readPulse } from "./pulse.ts";
 import { fileUserRunSink, type UserRunSink, type WebhookFetch } from "./user-run-sink.ts";
 import type { UserRun } from "./checks/user-runs.ts";
@@ -274,6 +274,8 @@ export interface CrewOptions {
   readonly dataDir?: string;
   /** Defaults to the run log under `dataDir`. */
   readonly log?: RunLog;
+  /** The clock of the default run log, as `main` passes its clock to `createRunLog`. Default: the real time. */
+  readonly now?: () => Date;
   /** The Shift Lead's model, registered as `MODEL_ID`. Undefined: no triage, the Findings are filed as the checks made them. */
   readonly model?: ModelProvider | undefined;
   /** How long the `triage` step may take. Default: 120 s. */
@@ -290,6 +292,8 @@ export interface CrewOptions {
   readonly github?: GitHubIssues | undefined;
   /** Default: `fileClerkStore(dataDir)`. */
   readonly clerkStore?: ClerkStore;
+  /** The Clerk's waiting rules (a warning waits for a second tick, a severity change for two). Default: the Clerk's own. */
+  readonly clerkRules?: Pick<ClerkDeps, "openAfterPresentTicks" | "commentAfterSeverityTicks">;
   /** What the deploy check remembers. Default: `fileDeployStore(dataDir)`. */
   readonly deployStore?: DeployStore;
   /**
@@ -358,7 +362,7 @@ export function crewFromEnv(
 export function buildCrew(options: CrewOptions): Crew {
   const { config } = options;
   const dataDir = options.dataDir ?? defaultDataDir();
-  const log = options.log ?? createRunLog({ dataDir });
+  const log = options.log ?? createRunLog({ dataDir, ...(options.now === undefined ? {} : { now: options.now }) });
   const history = fileHistory({ dataDir, log });
   const clerkStore = options.clerkStore ?? fileClerkStore(dataDir);
   const timeoutMs = options.modelTimeoutMs ?? DEFAULT_MODEL_TIMEOUT_SECONDS * 1000;
@@ -504,7 +508,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
-        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, ...options.clerkRules },
       );
       const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
       return json(outcome);
@@ -779,8 +783,8 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
     // The pods that serve a journey: the Deployment of the deploy target whose URL is on the same host.
     const hosts = new Set(
       slow.flatMap((finding) => {
-        const url = config.journeys.find((journey) => finding.subject === `journey/${journey.name}`)?.url;
-        return url !== undefined && URL.canParse(url) ? [new URL(url).host] : [];
+        const host = hostOfSubject(finding.subject);
+        return host === undefined ? [] : [host];
       }),
     );
     const serving = config.deployTargets.flatMap((target) =>

@@ -24,15 +24,17 @@ data:
       - { url: https://cluster.airis.org.in, cluster: rishihood }
       - { url: https://memory.airis.org.in, cluster: rishihood }
     pulseSeconds: 30
+    # Light on the fragile tracker (os.nstsdc.org): only its health route is pulsed, and its journeys run every 5 minutes.
     pulseUrls:
       - https://cluster.airis.org.in
       - https://cluster.nstsdc.org
       - https://os.nstsdc.org/api/health
+    # Slow requests are filed once per host (night-shift issue `Slow request: host/<host>`), with a table of its journeys.
     journeys:
-      - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune }
-      - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune }
-      - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune }
-      - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune }
+      - { name: tracker-home, url: "https://os.nstsdc.org/", cluster: pune, everySeconds: 300 }
+      - { name: tracker-leaderboard-api, url: "https://os.nstsdc.org/api/leaderboard", cluster: pune, everySeconds: 300 }
+      - { name: tracker-organizations, url: "https://os.nstsdc.org/organizations", cluster: pune, everySeconds: 300 }
+      - { name: tracker-contributors, url: "https://os.nstsdc.org/contributors", cluster: pune, everySeconds: 300 }
       - { name: pune-dashboard, url: "https://cluster.nstsdc.org", cluster: pune }
       - { name: rishihood-dashboard, url: "https://cluster.airis.org.in", cluster: rishihood }
       - { name: memory-airis, url: "https://memory.airis.org.in", cluster: rishihood }

@@ -1,0 +1,28 @@
+# Run once, by hand, after deploy/ollama.yaml is up (deploy.sh prints the command). It asks the ollama Service to pull
+# the model, which is the only download. Delete the Job before running it again.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ollama-pull
+  namespace: night-shift
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: ollama-pull
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: node3
+      containers:
+        - name: pull
+          image: ollama/ollama:0.5.7
+          command: [ollama, pull, "qwen2.5:3b"]
+          env:
+            - { name: OLLAMA_HOST, value: "http://ollama:11434" }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }

@@ -289,6 +289,10 @@ export function fakeWorld(overrides: { readonly diagnostics?: unknown } = {}): F
     tracker,
     options: () => ({
       config,
+      // The run log is stamped with the world's time, so no test depends on today's date.
+      now: () => new Date(T0),
+      // These tests are about what is filed, not about the waiting: one tick is enough for a warning.
+      clerkRules: { openAfterPresentTicks: 1, commentAfterSeverityTicks: 1 },
       clusterReader: () => clusterReader,
       siteProbe,
       repoReader,

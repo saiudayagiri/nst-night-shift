@@ -207,13 +207,22 @@ const journeySchema = z
     url: httpUrl,
     /** The cluster that serves it, by its name in `clusters`. */
     cluster: clusterName.optional(),
-    everySeconds: z.number().min(5).default(60),
+    /** Default: 300 for a journey on the fragile tracker host (os.nstsdc.org), 60 for any other. */
+    everySeconds: z.number().min(5).optional(),
     /** Over this many milliseconds a request is slow. */
     warnMs: z.number().positive().default(3000),
     /** Over this, or timed out at this, it is critical. */
     critMs: z.number().positive().default(10_000),
   })
-  .refine((journey) => journey.critMs > journey.warnMs, { error: "critMs must be above warnMs", path: ["critMs"] });
+  .refine((journey) => journey.critMs > journey.warnMs, { error: "critMs must be above warnMs", path: ["critMs"] })
+  .transform((journey) => ({ ...journey, everySeconds: journey.everySeconds ?? defaultEverySeconds(journey.url) }));
+
+/** The tracker's server is fragile: its journeys are sent every 5 minutes, all others every minute. */
+export const TRACKER_HOST = "os.nstsdc.org";
+
+function defaultEverySeconds(url: string): number {
+  return URL.canParse(url) && new URL(url).host === TRACKER_HOST ? 300 : 60;
+}
 
 const DEFAULT_PULSE_URLS = ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"];
 
@@ -288,14 +297,15 @@ function defaultJourneys(config: { clusters: { name: string }[]; tracker: { clus
   const known = new Set(config.clusters.map((cluster) => cluster.name));
   const on = (name: string | undefined): { cluster?: string } => (name !== undefined && known.has(name) ? { cluster: name } : {});
   const tracker = on(config.tracker.cluster ?? "pune");
-  const defaults = { everySeconds: 60, warnMs: 3000, critMs: 10_000 };
+  const defaults = { warnMs: 3000, critMs: 10_000 };
+  const every = (url: string): { everySeconds: number } => ({ everySeconds: defaultEverySeconds(url) });
   return [
-    { name: "tracker-home", url: "https://os.nstsdc.org/", ...tracker, ...defaults },
-    { name: "tracker-leaderboard-api", url: "https://os.nstsdc.org/api/leaderboard", ...tracker, ...defaults },
-    { name: "tracker-organizations", url: "https://os.nstsdc.org/organizations", ...tracker, ...defaults },
-    { name: "tracker-contributors", url: "https://os.nstsdc.org/contributors", ...tracker, ...defaults },
-    { name: "pune-dashboard", url: "https://cluster.nstsdc.org", ...on("pune"), ...defaults },
-    { name: "rishihood-dashboard", url: "https://cluster.airis.org.in", ...on("rishihood"), ...defaults },
+    { name: "tracker-home", url: "https://os.nstsdc.org/", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-leaderboard-api", url: "https://os.nstsdc.org/api/leaderboard", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-organizations", url: "https://os.nstsdc.org/organizations", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "tracker-contributors", url: "https://os.nstsdc.org/contributors", ...tracker, ...defaults, ...every("https://os.nstsdc.org/") },
+    { name: "pune-dashboard", url: "https://cluster.nstsdc.org", ...on("pune"), ...defaults, ...every("https://cluster.nstsdc.org") },
+    { name: "rishihood-dashboard", url: "https://cluster.airis.org.in", ...on("rishihood"), ...defaults, ...every("https://cluster.airis.org.in") },
   ];
 }
 

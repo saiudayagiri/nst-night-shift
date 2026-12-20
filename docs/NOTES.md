@@ -33,6 +33,14 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - Diagnostician (`diagnoseSlow`, order): deploy within 45 min -> serving pod >= 85% of a CPU/memory limit -> same-cluster findings (OOM, pod-restarts, node, rate limit, store write) -> "Cause unknown, see the p95 trend". The Clerk step calls `checks.slowContext`, which only when a slow-request exists reads `listPodMetrics` (metrics.k8s.io, `view` role) and the pods of the deploy target on the journey's host (`src/checks/pod-pressure.ts`). Not readable -> note in the `why` and `slow.usage_unavailable` in the log.
 - Report: "Slow requests" table (p50, p95, max, samples over) and the slowest hour; no section without samples.
 
+## Night Shift v2: noise rules (Task 11)
+- Clerk (`src/agents/clerk.ts`): info findings never become issues (report "Notes", from the last tick's log line). A warning is filed after 2 ticks in a row (`state.pending`); critical findings, `site-down`/`tunnel-down`/`tracker-down`/`no-backend`/`cluster-unreachable` and `deploy-*` at once (`isImmediate`). Close after 3 absent ticks as before.
+- Severity: the issue marker's `severity` is the one last *announced*; the text and label show the current one. A comment (and the marker change) happens only when the new severity held 2 ticks (`state.hold`). Detail-signature comments are unchanged. `openAfterPresentTicks`/`commentAfterSeverityTicks` are deps (crew option `clerkRules`; tests use 1).
+- Label `night-shift:ack` (from the list-issues route): no update or comment unless severity is worse than announced; the state's `ack` flag puts it under "Acknowledged" in the report.
+- Slow requests: one finding per host, subject `host/<host>`, detail = summary line + table lines (`journey | p50 | p95 | max | over limit`). Journeys default `everySeconds` 300 on os.nstsdc.org, 60 elsewhere; pulse only `/api/health` there.
+- Migration (`state.migrated`): first tick closes open issues that are info or titled `Slow request: journey/…` with the comment "Superseded by grouped/quieter rules (Night Shift v2)"; keys `migrate-v2/*`; continues next tick if the write budget stops it.
+- Known: 3 tests in `test/crew.test.ts` ("the Reporter, run by the crew") fail at HEAD too: they depend on the real clock.
+
 ## State (`$DATA_DIR`)
 - `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`, `pulse/`, `private/`.
 

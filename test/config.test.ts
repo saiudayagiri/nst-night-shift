@@ -100,8 +100,10 @@ describe("parseConfig", () => {
       ["pune-dashboard", "https://cluster.nstsdc.org"],
       ["rishihood-dashboard", "https://cluster.airis.org.in"],
     ]);
-    expect(journeys.every((journey) => journey.everySeconds === 60 && journey.warnMs === 3000 && journey.critMs === 10_000)).toBe(true);
+    expect(journeys.every((journey) => journey.warnMs === 3000 && journey.critMs === 10_000)).toBe(true);
     expect(journeys.map((journey) => journey.cluster)).toEqual(["pune", "pune", "pune", "pune", "pune", undefined]);
+    // The fragile tracker is probed every 5 minutes, the dashboards every minute.
+    expect(journeys.map((journey) => journey.everySeconds)).toEqual([300, 300, 300, 300, 60, 60]);
     const both = parseConfig({ ...valid, clusters: [...valid.clusters, { name: "rishihood", kubeconfig: "/secrets/r.kubeconfig" }] }).journeys;
     expect(both.at(-1)?.cluster).toBe("rishihood");
   });
@@ -109,7 +111,9 @@ describe("parseConfig", () => {
   it("takes the journeys from the config, checks them, and switches them off with an empty list", () => {
     const journey = { name: "home", url: "https://os.nstsdc.org/", cluster: "pune" };
 
-    expect(parseConfig({ ...valid, journeys: [journey] }).journeys).toEqual([{ ...journey, everySeconds: 60, warnMs: 3000, critMs: 10_000 }]);
+    expect(parseConfig({ ...valid, journeys: [journey] }).journeys).toEqual([{ ...journey, everySeconds: 300, warnMs: 3000, critMs: 10_000 }]);
+    expect(parseConfig({ ...valid, journeys: [{ ...journey, name: "dash", url: "https://cluster.nstsdc.org" }] }).journeys[0]?.everySeconds).toBe(60);
+    expect(parseConfig({ ...valid, journeys: [{ ...journey, everySeconds: 120 }] }).journeys[0]?.everySeconds).toBe(120);
     expect(parseConfig({ ...valid, journeys: [] }).journeys).toEqual([]);
     expect(parseConfig({ ...valid, journeys: [{ ...journey, cluster: "nowhere" }] }).journeys[0]?.cluster).toBe("nowhere");
     expect(() => parseConfig({ ...valid, journeys: [journey, journey] })).toThrow(/unique/);

@@ -166,31 +166,69 @@ function whereTheTimeWent(stats: JourneyStats): string {
     : `time to first byte p95 ${ms(stats.ttfbP95)} of ${ms(stats.p95)} in all: the first byte is fast and the rest is slow (a big page or the network)`;
 }
 
+/** The host a journey's URL is on; the URL itself when it does not parse. */
+export function journeyHost(journey: Pick<JourneyConfig, "url">): string {
+  return URL.canParse(journey.url) ? new URL(journey.url).host : journey.url;
+}
+
 /**
- * `slow-request`, one per journey whose samples show it: a warning when the p95 is over `warnMs` or
- * at least three samples are, a critical when the p95 is over `critMs` or any sample timed out at it.
+ * `slow-request`, one per host that has a slow journey (subject `host/<host>`). A journey is slow with
+ * a p95 over `warnMs` or at least three samples over it, and critical with a p95 over `critMs` or a
+ * sample that timed out. The host's severity is its worst journey's. The detail is one summary line,
+ * then a small table of every journey of the host that has samples.
  */
 export function slowRequestFindings(samples: readonly JourneySample[], journeys: readonly JourneyConfig[], now: Date): Finding[] {
-  return journeys.flatMap((journey) => {
-    const stats = journeyStats(
-      samples.filter((sample) => sample.journey === journey.name),
-      journey,
-    );
-    if (stats === undefined) {
+  const hosts = new Map<string, JourneyConfig[]>();
+  for (const journey of journeys) {
+    const host = journeyHost(journey);
+    hosts.set(host, [...(hosts.get(host) ?? []), journey]);
+  }
+  return [...hosts].flatMap(([host, members]) => {
+    const rows = members.flatMap((journey) => {
+      const stats = journeyStats(
+        samples.filter((sample) => sample.journey === journey.name),
+        journey,
+      );
+      if (stats === undefined) {
+        return [];
+      }
+      const critical = stats.p95 > journey.critMs || stats.timedOut > 0;
+      const slow = critical || stats.p95 > journey.warnMs || stats.over >= SLOW_MIN_OVER;
+      return [{ journey, stats, critical, slow }];
+    });
+    const slowRows = rows.filter((row) => row.slow);
+    const worst = slowRows.toSorted((a, b) => Number(b.critical) - Number(a.critical) || b.stats.p95 - a.stats.p95)[0];
+    if (worst === undefined) {
       return [];
     }
-    const critical = stats.p95 > journey.critMs || stats.timedOut > 0;
-    if (!critical && stats.p95 <= journey.warnMs && stats.over < SLOW_MIN_OVER) {
-      return [];
-    }
-    const timeouts = stats.timedOut > 0 ? `, ${String(stats.timedOut)} timed out at ${ms(journey.critMs)}` : "";
-    const detail = `p50 ${ms(stats.p50)}, p95 ${ms(stats.p95)}, max ${ms(stats.max)}; ${String(stats.over)} of ${String(stats.samples)} samples over ${ms(journey.warnMs)}${timeouts}; ${whereTheTimeWent(stats)}`;
-    return [makeFinding({ cluster: SITES_SCOPE, kind: "slow-request", severity: critical ? "critical" : "warning", subject: journeySubject(journey.name), detail, firstSeen: now })];
+    const timedOut = slowRows.reduce((sum, row) => sum + row.stats.timedOut, 0);
+    const timeouts = timedOut > 0 ? `, ${String(timedOut)} timed out` : "";
+    const summary = `${String(slowRows.length)} of ${String(rows.length)} journeys are slow${timeouts}; the worst is ${worst.journey.name} at p95 ${ms(worst.stats.p95)}: ${whereTheTimeWent(worst.stats)}`;
+    const table = [
+      "journey | p50 | p95 | max | over limit",
+      ...rows.map(({ journey, stats }) => `${journey.name} | ${ms(stats.p50)} | ${ms(stats.p95)} | ${ms(stats.max)} | ${String(stats.over)} of ${String(stats.samples)} (over ${ms(journey.warnMs)})`),
+    ];
+    return [
+      makeFinding({
+        cluster: SITES_SCOPE,
+        kind: "slow-request",
+        severity: worst.critical ? "critical" : "warning",
+        subject: hostSubject(host),
+        detail: [summary, ...table].join("\n"),
+        firstSeen: now,
+      }),
+    ];
   });
 }
 
-export function journeySubject(name: string): string {
-  return `journey/${name}`;
+/** What a grouped `slow-request` is filed under. */
+export function hostSubject(host: string): string {
+  return `host/${host}`;
+}
+
+/** The host a `host/<host>` subject names, or undefined for any other subject. */
+export function hostOfSubject(subject: string): string | undefined {
+  return subject.startsWith("host/") ? subject.slice("host/".length) : undefined;
 }
 
 // --- the morning report ---

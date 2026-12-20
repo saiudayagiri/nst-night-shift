@@ -131,9 +131,13 @@ describe("journeyStats and slowRequestFindings", () => {
     const [found, ...rest] = slowRequestFindings(samples("tracker-home", 60, (ago) => (ago <= 3 ? 3500 : 300), 3200), [home], NOW);
 
     expect(rest).toEqual([]);
-    expect(found).toMatchObject({ cluster: "sites", kind: "slow-request", severity: "warning", subject: "journey/tracker-home" });
+    expect(found).toMatchObject({ cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org" });
     expect(found?.detail).toBe(
-      "p50 300 ms, p95 300 ms, max 3500 ms; 3 of 60 samples over 3000 ms; time to first byte p95 300 ms of 300 ms in all: the server is slow to start answering (server work)",
+      [
+        "1 of 1 journeys are slow; the worst is tracker-home at p95 300 ms: time to first byte p95 300 ms of 300 ms in all: the server is slow to start answering (server work)",
+        "journey | p50 | p95 | max | over limit",
+        "tracker-home | 300 ms | 300 ms | 3500 ms | 3 of 60 (over 3000 ms)",
+      ].join("\n"),
     );
   });
 
@@ -141,7 +145,8 @@ describe("journeyStats and slowRequestFindings", () => {
     const [found] = slowRequestFindings(samples("tracker-home", 10, () => 4000, 150), [home], NOW);
 
     expect(found?.severity).toBe("warning");
-    expect(found?.detail).toContain("p95 4000 ms");
+    expect(found?.detail).toContain("tracker-home | 4000 ms | 4000 ms | 4000 ms");
+    expect(found?.detail).toContain("at p95 4000 ms");
     expect(found?.detail).toContain("the first byte is fast and the rest is slow (a big page or the network)");
   });
 
@@ -151,10 +156,10 @@ describe("journeyStats and slowRequestFindings", () => {
 
     expect(slow?.severity).toBe("critical");
     expect(timeout?.severity).toBe("critical");
-    expect(timeout?.detail).toContain("1 timed out at 10000 ms");
+    expect(timeout?.detail).toContain("1 timed out");
     const allCut = slowRequestFindings(samples("tracker-home", 5, () => "timeout"), [home], NOW)[0];
     expect(allCut?.severity).toBe("critical");
-    expect(allCut?.detail).toContain("5 timed out at 10000 ms; no first byte arrived");
+    expect(allCut?.detail).toContain("5 timed out; the worst is tracker-home at p95 10000 ms: no first byte arrived");
   });
 
   it("judges each journey by its own limits, and keeps the fingerprint when the severity changes", () => {
@@ -162,10 +167,42 @@ describe("journeyStats and slowRequestFindings", () => {
     const list = [...samples("tracker-home", 10, () => 400), ...samples("strict", 10, () => 400)];
     const found = slowRequestFindings(list, [home, strict], NOW);
 
-    expect(found.map((finding) => finding.subject)).toEqual(["journey/strict"]);
+    // One finding for the host, with both journeys in its table; the strict one makes it slow.
+    expect(found.map((finding) => finding.subject)).toEqual(["host/os.nstsdc.org"]);
+    expect(found[0]?.detail).toContain("1 of 2 journeys are slow; the worst is strict");
+    expect(found[0]?.detail).toContain("tracker-home | 400 ms");
     const worse = slowRequestFindings(samples("strict", 10, () => 6000), [strict], NOW)[0];
     expect(worse?.severity).toBe("critical");
     expect(worse?.fingerprint).toBe(found[0]?.fingerprint);
+  });
+});
+
+describe("slowRequestFindings: one finding per host", () => {
+  it("groups the journeys of a host into one finding whose severity is the worst journey's, with a table of all of them", () => {
+    const api = { ...home, name: "tracker-api", url: "https://os.nstsdc.org/api/leaderboard" };
+    const dash = { ...home, name: "pune-dashboard", url: "https://cluster.nstsdc.org" };
+    const list = [...samples("tracker-home", 10, () => 4000), ...samples("tracker-api", 10, () => 12_000), ...samples("pune-dashboard", 10, () => 200)];
+
+    const found = slowRequestFindings(list, [home, api, dash], NOW);
+
+    expect(found.map((finding) => [finding.subject, finding.severity])).toEqual([["host/os.nstsdc.org", "critical"]]);
+    const lines = found[0]?.detail.split("\n") ?? [];
+    expect(lines[0]).toContain("2 of 2 journeys are slow; the worst is tracker-api at p95 12000 ms");
+    expect(lines.slice(1)).toEqual([
+      "journey | p50 | p95 | max | over limit",
+      "tracker-home | 4000 ms | 4000 ms | 4000 ms | 10 of 10 (over 3000 ms)",
+      "tracker-api | 12000 ms | 12000 ms | 12000 ms | 10 of 10 (over 3000 ms)",
+    ]);
+  });
+
+  it("files one finding for each host that has a slow journey, and keeps its fingerprint when the journeys come and go", () => {
+    const dash = { ...home, name: "pune-dashboard", url: "https://cluster.nstsdc.org" };
+    const both = slowRequestFindings([...samples("tracker-home", 10, () => 4000), ...samples("pune-dashboard", 10, () => 4000)], [home, dash], NOW);
+    const alone = slowRequestFindings(samples("tracker-home", 10, () => 4000), [home, { ...home, name: "other", url: "https://os.nstsdc.org/x" }], NOW);
+
+    expect(both.map((finding) => finding.subject)).toEqual(["host/os.nstsdc.org", "host/cluster.nstsdc.org"]);
+    expect(alone[0]?.fingerprint).toBe(both[0]?.fingerprint);
+    expect(alone[0]?.detail).toContain("1 of 1 journeys");
   });
 });
 
@@ -290,13 +327,13 @@ describe("podPressure", () => {
 });
 
 describe("diagnose: slow-request", () => {
-  const slow = makeFinding({ cluster: "sites", kind: "slow-request", severity: "warning", subject: "journey/tracker-home", detail: "p95 4000 ms", firstSeen: NOW.toISOString() });
+  const slow = makeFinding({ cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail: "p95 4000 ms", firstSeen: NOW.toISOString() });
   const locate = locatorFromConfig({
     urls: [],
     urlClusters: {},
     tracker: { cluster: "pune" },
     diagnostics: {},
-    journeys: [{ name: "tracker-home", cluster: "pune" }],
+    journeys: [{ name: "tracker-home", url: "https://os.nstsdc.org/", cluster: "pune" }],
   });
   const slowContext = { journeys: [{ name: "tracker-home", url: "https://os.nstsdc.org/" }], pressure: [] };
   const deploy = (minutesBefore: number): DeployRef => ({
@@ -395,10 +432,10 @@ describe("the tick and slow requests", () => {
     const result = await buildCrew({ ...base, clusterReader: clusterReader as NonNullable<typeof base.clusterReader>, dataDir }).runTick(newTick(T0));
 
     const found = result.outcome?.findings.filter((finding) => finding.kind === "slow-request") ?? [];
-    expect(found.map((finding) => [finding.subject, finding.severity])).toEqual([["journey/tracker-home", "warning"]]);
+    expect(found.map((finding) => [finding.subject, finding.severity])).toEqual([["host/os.nstsdc.org", "warning"]]);
     expect(found[0]?.why).toContain("uses 98% of its memory limit");
     expect(reads).toEqual(["pune"]);
-    expect(world.github.open().some((issue) => issue.title.startsWith("Slow request: journey/tracker-home"))).toBe(true);
+    expect(world.github.open().some((issue) => issue.title.startsWith("Slow request: host/os.nstsdc.org"))).toBe(true);
   });
 
   it("goes on with the cause unknown, and a note, when the metrics API cannot be read; and reads nothing without a slow request", async () => {

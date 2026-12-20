@@ -910,9 +910,10 @@ describe("the tracker diagnostics, run by the crew", () => {
     expect(problems(outcome.findings)).toEqual([...FIVE_PROBLEMS, ...SIX_MORE].sort());
     expect(outcome.dropped).toEqual([]);
     expect(outcome.uncheckedScopes).toEqual([]);
-    expect(outcome.clerk.created).toHaveLength(11);
+    // The info finding (refresh-schedule-gap) is in the morning report's notes, not an issue.
+    expect(outcome.clerk.created).toHaveLength(10);
     expect(issueFor("Refresh trigger failing").body).toContain("Cause: tunnel down (Cloudflare could not reach the tracker), HTTP 530");
-    expect(issueFor("Refresh schedule gap").labels).toEqual(["night-shift", "severity:info"]);
+    expect(world.github.open().some((issue) => issue.title.startsWith("Refresh schedule gap"))).toBe(false);
     expect(issueFor("Refresh cycle stopped").body).toContain("the CronJob is suspended (spec.suspend is true); it has never succeeded");
     expect(issueFor("GitHub rate limit in the logs").body).toContain("9 log lines in the last 30 min matched github-rate-limited");
     expect(world.github.unexpected).toEqual([]);

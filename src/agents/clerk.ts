@@ -35,6 +35,31 @@ export const NIGHT_SHIFT_LABEL = "night-shift";
 /** The hard ceiling on GitHub writes in one tick, re-runs of that tick included. */
 export const MAX_WRITES_PER_TICK = 20;
 export const CLOSE_AFTER_ABSENT_TICKS = 3;
+/** A warning must be present in this many ticks in a row before it becomes an issue. */
+export const OPEN_AFTER_PRESENT_TICKS = 2;
+/** A new severity must have held this many ticks in a row before the issue gets a comment about it. */
+export const COMMENT_AFTER_SEVERITY_TICKS = 2;
+/** An open issue with this label is acknowledged: the Clerk leaves it alone unless its severity gets worse. */
+export const ACK_LABEL = "night-shift:ack";
+/** The comment on an issue closed by the one-time migration. */
+export const MIGRATION_COMMENT = "Superseded by grouped/quieter rules (Night Shift v2)";
+
+/** Problems that are filed at once, without waiting for a second tick. */
+export const IMMEDIATE_KINDS: ReadonlySet<string> = new Set([
+  "site-down",
+  "tunnel-down",
+  "tracker-down",
+  "no-backend",
+  "cluster-unreachable",
+]);
+
+/**
+ * Filed on the first tick: every critical finding, and the outages named above and every `deploy-*`
+ * problem whatever their severity. Only a warning of another kind waits for a second tick.
+ */
+export function isImmediate(finding: Pick<Finding, "kind" | "severity">): boolean {
+  return finding.severity === "critical" || IMMEDIATE_KINDS.has(finding.kind) || finding.kind.startsWith("deploy-");
+}
 
 const SEVERITY_LABEL_PREFIX = "severity:";
 /** The label every issue of Night Shift carries, the Reporter's "Morning report" issue included. */
@@ -105,6 +130,10 @@ export interface ClerkDeps {
   readonly maxWritesPerTick?: number;
   /** Default: 3. */
   readonly closeAfterAbsentTicks?: number;
+  /** Ticks in a row a warning must be seen before it is filed. Default: 2. */
+  readonly openAfterPresentTicks?: number;
+  /** Ticks in a row a new severity must hold before the issue gets a comment. Default: 2. */
+  readonly commentAfterSeverityTicks?: number;
 }
 
 export interface IssueRef {
@@ -159,8 +188,18 @@ const stateSchema = z.object({
       since: z.string().optional(),
       /** Fingerprint of the root of this problem's cause chain (the Diagnostician's). The Reporter groups by it. */
       root: z.string().optional(),
+      /** The issue carries the `night-shift:ack` label and its severity is not worse than the last one announced. */
+      ack: z.boolean().optional(),
     }),
   ),
+  /** Warnings seen in ticks in a row that have no issue yet: the issue is opened at two. */
+  pending: z.record(z.string(), z.object({ ticks: z.int().nonnegative(), lastTick: z.string() })).optional(),
+  /** An open issue whose finding has had a severity other than the announced one for `ticks` ticks in a row. */
+  hold: z
+    .record(z.string(), z.object({ severity: z.enum(SEVERITIES), ticks: z.int().nonnegative(), lastTick: z.string() }))
+    .optional(),
+  /** The one-time clean-up of the issues of the old rules (Night Shift v2) is finished. */
+  migrated: z.boolean().optional(),
   /** Ticks in a row a fingerprint with an open issue has been absent, and the last tick counted. */
   absent: z.record(z.string(), z.object({ ticks: z.int().nonnegative(), lastTick: z.string() })),
   /** The ledger: idempotency key of every write made, with the time of its tick. */
@@ -220,6 +259,7 @@ function openIssue(
   severity: Severity | undefined,
   since: string,
   root?: string,
+  ack?: boolean,
 ): ClerkState["issues"][string] {
   return {
     number: issue.number,
@@ -228,6 +268,7 @@ function openIssue(
     since,
     ...(severity === undefined ? {} : { severity }),
     ...(root === undefined ? {} : { root }),
+    ...(ack === true ? { ack } : {}),
   };
 }
 
@@ -756,6 +797,11 @@ export interface RenderOptions {
   /** The earliest `firstSeen` known for the problem. */
   readonly since: string;
   readonly note?: IssueNote | undefined;
+  /**
+   * The severity the issue last told people about (its hidden state line). The text shows the finding's
+   * severity as it is now; this one changes only when a comment announces the change. Default: the finding's.
+   */
+  readonly announced?: Severity | undefined;
   /** What `finding.related` points at, in that order. */
   readonly related?: readonly RelatedIssue[] | undefined;
   /** The root of the finding's cause chain when it is another finding: this issue then says "Caused by" and leaves the steps to the root's issue. */
@@ -780,7 +826,7 @@ export interface RenderedIssue {
  * detail is one line. Each line is made safe to publish on its own.
  */
 function shownDetail(finding: Finding): string {
-  if (finding.kind !== PR_REVIEW_DIGEST) {
+  if (finding.kind !== PR_REVIEW_DIGEST && finding.kind !== "slow-request") {
     return plain(finding.detail);
   }
   const lines = finding.detail
@@ -789,6 +835,11 @@ function shownDetail(finding: Finding): string {
     .filter((line) => line !== "")
     .join("\n");
   return lines.length > MAX_DIGEST_CHARS ? `${lines.slice(0, MAX_DIGEST_CHARS)}…` : lines;
+}
+
+/** The short name of a kind of finding, as the issue titles and the morning report's notes write it. */
+export function kindTitle(kind: string): string {
+  return TITLES.get(kind) ?? kind;
 }
 
 /** An issue's title. It never changes while the issue is open, so it holds nothing that moves. */
@@ -896,7 +947,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     v: 1,
     scope: finding.cluster,
     since: options.since,
-    severity: finding.severity,
+    severity: options.announced ?? finding.severity,
     sig: detailSignature(finding.detail),
     hash: shortHash(visible),
     ...(options.note === undefined ? {} : { note: options.note }),
@@ -928,6 +979,7 @@ function changeComment(finding: Finding, note: IssueNote): string {
 // --- one tick ---
 
 type Work =
+  | { readonly type: "migrate"; readonly rank: number; readonly fingerprint: string; readonly issue: Issue }
   | { readonly type: "create"; readonly rank: number; readonly fingerprint: string; readonly finding: Finding }
   | {
       readonly type: "update";
@@ -1008,6 +1060,18 @@ function earliest(a: string, b: string): string {
 
 function byCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * An open issue that the rules of Night Shift v2 do not produce any more: an info issue, or the
+ * one-issue-per-journey slow request (its title names `journey/<name>`; v2 files `host/<host>`).
+ */
+function isSuperseded(issue: Issue, marker: IssueMarker | undefined): boolean {
+  return (
+    marker?.severity === "info" ||
+    issue.labels.includes(`${SEVERITY_LABEL_PREFIX}info`) ||
+    issue.title.startsWith(`${TITLES.get("slow-request") ?? ""}: journey/`)
+  );
 }
 
 function sameLabels(a: readonly string[], b: readonly string[]): boolean {
@@ -1115,7 +1179,8 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     throw new TypeError(`clerk: invalid tick id ${JSON.stringify(tick.id)}`);
   }
   const log = deps.log ?? createRunLog();
-  const findings = distinct(tick.findings, log, tick.id);
+  // Info findings never become issues: they are in the morning report's notes only.
+  const findings = distinct(tick.findings, log, tick.id).filter((finding) => finding.severity !== "info");
   const { github } = deps;
   if (github === undefined) {
     return dryRun(tick, deps, findings, log);
@@ -1123,6 +1188,8 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
 
   const store = deps.store ?? fileClerkStore();
   const closeAfter = deps.closeAfterAbsentTicks ?? CLOSE_AFTER_ABSENT_TICKS;
+  const openAfter = deps.openAfterPresentTicks ?? OPEN_AFTER_PRESENT_TICKS;
+  const commentAfter = deps.commentAfterSeverityTicks ?? COMMENT_AFTER_SEVERITY_TICKS;
   const maxWrites = Math.min(deps.maxWritesPerTick ?? MAX_WRITES_PER_TICK, MAX_WRITES_PER_TICK);
   const rendering = renderDefaults(deps);
   const at = tick.now.toISOString();
@@ -1169,6 +1236,8 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   ]);
   const plan: Work[] = [];
   const absent: ClerkState["absent"] = {};
+  const pending: ClerkState["pending"] = {};
+  const hold: ClerkState["hold"] = {};
   const openIssues: ClerkState["issues"] = {};
   // A related problem is named by its issue number once it has one. An issue opened in this tick
   // has none yet when its neighbour is written: the next tick adds it with a silent rewrite.
@@ -1178,11 +1247,25 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const causeOf = (finding: Finding): RelatedIssue | undefined =>
     causeIssue(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
+  // A new problem is filed at once when it is an outage; any other waits until it has been seen in two ticks in a row.
   for (const finding of findings) {
-    if (!tracked.has(finding.fingerprint)) {
-      plan.push({ type: "create", rank: 0, fingerprint: finding.fingerprint, finding });
+    const { fingerprint } = finding;
+    if (tracked.has(fingerprint)) {
+      continue;
+    }
+    if (isImmediate(finding)) {
+      plan.push({ type: "create", rank: 0, fingerprint, finding });
+      continue;
+    }
+    // A re-run of the tick that already counted it does not count it twice.
+    const before = state.pending?.[fingerprint] ?? { ticks: 0, lastTick: "" };
+    const counted = before.lastTick === tick.id ? before : { ticks: before.ticks + 1, lastTick: tick.id };
+    pending[fingerprint] = counted;
+    if (counted.ticks >= openAfter) {
+      plan.push({ type: "create", rank: 0, fingerprint, finding });
     }
   }
+  const migrating: Extract<Work, { type: "migrate" }>[] = [];
 
   for (const [fingerprint, [first, ...duplicates]] of tracked) {
     if (first === undefined) {
@@ -1201,22 +1284,63 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
 
     const finding = present.get(fingerprint);
+
+    // The one-time clean-up of what the old rules filed: info issues and one issue per slow journey.
+    if (state.migrated !== true && finding === undefined && isSuperseded(issue, marker)) {
+      migrating.push({ type: "migrate", rank: 4, fingerprint, issue });
+      continue;
+    }
+
+    const acked = issue.labels.includes(ACK_LABEL);
     if (finding !== undefined) {
-      const changed =
-        marker !== undefined &&
-        (marker.severity !== finding.severity || marker.sig !== detailSignature(finding.detail));
+      // `marker.severity` is the severity the issue last told people about; the text shows the current one.
+      const announced = marker?.severity;
+      const worse = announced !== undefined && SEVERITY_ORDER[finding.severity] < SEVERITY_ORDER[announced];
+      const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
+      if (acked && !worse) {
+        // Acknowledged by a person: no update, no comment, until it gets worse.
+        openIssues[fingerprint] = openIssue(issue, announced ?? finding.severity, since, finding.rootCause, true);
+        tally.unchanged += 1;
+        continue;
+      }
+      // A severity change is told once the new severity has held for two ticks in a row: a flip-flop is not.
+      let severityHeld = false;
+      if (announced !== undefined && announced !== finding.severity) {
+        const before = state.hold?.[fingerprint];
+        const same = before?.severity === finding.severity ? before : undefined;
+        const counted =
+          same === undefined
+            ? { severity: finding.severity, ticks: 1, lastTick: tick.id }
+            : same.lastTick === tick.id
+              ? same
+              : { ...same, ticks: same.ticks + 1, lastTick: tick.id };
+        hold[fingerprint] = counted;
+        severityHeld = counted.ticks >= commentAfter;
+      }
+      const changed = marker !== undefined && (severityHeld || marker.sig !== detailSignature(finding.detail));
       const note: IssueNote | undefined = changed
         ? {
             key: `${tick.id}/comment/${fingerprint}`,
             after: issue.comments,
-            ...(marker.severity === finding.severity ? {} : { was: marker.severity }),
+            ...(severityHeld && announced !== undefined ? { was: announced } : {}),
           }
         : marker?.note;
-      const since = earliest(finding.firstSeen, marker?.since ?? issue.createdAt);
       openIssues[fingerprint] = openIssue(issue, finding.severity, since, finding.rootCause);
-      const rendered = renderIssue(finding, { ...rendering, since, note, related: relatedOf(finding), cause: causeOf(finding) });
+      const rendered = renderIssue(finding, {
+        ...rendering,
+        since,
+        note,
+        announced: severityHeld ? finding.severity : announced,
+        related: relatedOf(finding),
+        cause: causeOf(finding),
+      });
       const labels = wantedLabels(issue.labels, finding.severity);
-      const rewrite = marker?.hash !== rendered.marker.hash;
+      const rewrite =
+        marker === undefined
+          ? true
+          : marker.hash !== rendered.marker.hash ||
+            marker.severity !== rendered.marker.severity ||
+            marker.note?.key !== rendered.marker.note?.key;
       const relabel = !sameLabels(labels, issue.labels);
       const patch: IssuePatch | undefined =
         rewrite || relabel ? { ...(rewrite ? { body: rendered.body } : {}), ...(relabel ? { labels } : {}) } : undefined;
@@ -1232,7 +1356,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
 
     // Absent. A re-run of the tick that already counted it does not count it twice.
-    openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt, state.issues[fingerprint]?.root);
+    openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt, state.issues[fingerprint]?.root, acked);
     const before = state.absent[fingerprint] ?? { ticks: 0, lastTick: "" };
     const unknown = marker !== undefined && blind.has(marker.scope);
     const counted =
@@ -1252,7 +1376,10 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
   }
   state.absent = absent;
+  state.pending = pending;
+  state.hold = hold;
   state.issues = openIssues;
+  plan.push(...migrating);
   store.save(state);
 
   // --- write ---
@@ -1290,8 +1417,31 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
   };
 
+  const migrated = new Set<number>();
   const perform = async (work: Work): Promise<void> => {
     const { fingerprint } = work;
+    if (work.type === "migrate") {
+      const { number } = work.issue;
+      const ref = { fingerprint, number, url: work.issue.url };
+      // Keys without the tick id: a later tick that finishes the clean-up does not comment twice.
+      const commentKey = `migrate-v2/comment/${String(number)}`;
+      const closeKey = `migrate-v2/close/${String(number)}`;
+      if (!applied(commentKey)) {
+        spend();
+        await github.createComment(number, MIGRATION_COMMENT);
+        record(commentKey);
+        tally.commented.push(ref);
+      }
+      if (!applied(closeKey)) {
+        spend();
+        await github.updateIssue(number, { state: "closed", body: `> **Closed by Night Shift:** ${MIGRATION_COMMENT}.\n\n${work.issue.body}` });
+        record(closeKey);
+        tally.closed.push(ref);
+        log.info("clerk.issue_closed", { ...base, ...ref, key: closeKey, reason: "superseded" });
+      }
+      migrated.add(number);
+      return;
+    }
     if (work.type === "create") {
       const key = `${tick.id}/create/${fingerprint}`;
       if (applied(key)) {
@@ -1372,6 +1522,10 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
   }
 
+  // Done when every issue of the clean-up was closed; a stop or a failed write leaves it for the next tick.
+  if (state.migrated !== true && migrating.every((work) => migrated.has(work.issue.number))) {
+    state.migrated = true;
+  }
   const closedNumbers = new Set(tally.closed.map((ref) => ref.number));
   const closedAbsent = new Set(
     ordered.flatMap((work) =>

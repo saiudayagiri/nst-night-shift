@@ -93,6 +93,9 @@ function deps(extra: Partial<ClerkDeps> = {}): ClerkDeps {
     store: fileClerkStore(dataDir),
     log: createRunLog({ dataDir, now: () => new Date(clock) }),
     urls: URLS,
+    // The rules of these tests are about issues, not about waiting: the waiting has its own tests below.
+    openAfterPresentTicks: 1,
+    commentAfterSeverityTicks: 1,
     ...extra,
   };
 }
@@ -746,7 +749,8 @@ describe("runClerk: limits", () => {
       "severity:critical",
       "severity:critical",
     ]);
-    expect(result).toMatchObject({ writes: 5, stopped: "write-budget", deferred: 2 });
+    // The info finding is never an issue, so only one piece of work is left.
+    expect(result).toMatchObject({ writes: 5, stopped: "write-budget", deferred: 1 });
   });
 
   it("cannot be given a budget over 20", async () => {
@@ -1536,5 +1540,209 @@ describe("the pull request of a deploy", () => {
 
       expect(body).toContain("the deploy of pull request `nst-sdc/Open-Source-Tracker-NST#189`");
     }
+  });
+});
+
+/** The rules as they run in production: a warning waits a tick, a severity change two. */
+const QUIET = { openAfterPresentTicks: 2, commentAfterSeverityTicks: 2 } as const;
+
+describe("Night Shift v2: info findings", () => {
+  it("never become issues, and the Clerk writes nothing for them", async () => {
+    const note = slow(1, { severity: "info", kind: "refresh-schedule-gap" });
+
+    for (const n of [1, 2, 3]) {
+      await expect(writesOf(() => run(n, [note], QUIET))).resolves.toEqual([]);
+    }
+    expect(api.issues).toEqual([]);
+  });
+});
+
+describe("Night Shift v2: hysteresis", () => {
+  it("files a warning only when two ticks in a row saw it, and keeps the pending count in the Clerk's state", async () => {
+    await expect(writesOf(() => run(1, [slow(1)], QUIET))).resolves.toEqual([]);
+    expect(fileClerkStore(dataDir).load()?.pending?.[slow(1).fingerprint]).toMatchObject({ ticks: 1, lastTick: "tick-1" });
+
+    const routes = await writesOf(() => run(2, [slow(2)], QUIET));
+
+    expect(routes).toContain(CREATE);
+    expect(api.issues).toHaveLength(1);
+    await expect(writesOf(() => run(3, [slow(3)], QUIET))).resolves.toEqual([]);
+  });
+
+  it("counts a tick once however often it runs, and starts again after a tick without the problem", async () => {
+    await run(1, [slow(1)], QUIET);
+    await run(1, [slow(1)], QUIET);
+    expect(api.issues).toHaveLength(0);
+
+    await run(2, [], QUIET);
+    await run(3, [slow(3)], QUIET);
+    expect(api.issues).toHaveLength(0);
+    await run(4, [slow(4)], QUIET);
+    expect(api.issues).toHaveLength(1);
+  });
+
+  it("files critical findings and the outages at once, and deploy problems whatever their severity", async () => {
+    const outage = (kind: string, subject: string, cluster = "sites"): Finding => finding(1, { kind, severity: "warning", subject, cluster });
+    const findings = [
+      finding(1),
+      outage("site-down", "site/os.nstsdc.org"),
+      outage("tunnel-down", "site/cluster.nstsdc.org"),
+      outage("tracker-down", "tracker/os.nstsdc.org", "tracker"),
+      outage("no-backend", "site/memory.airis.org.in"),
+      outage("cluster-unreachable", "cluster/pune", "pune"),
+      outage("deploy-stuck", "deploy/nst-sdc/Open-Source-Tracker-NST/189", "deploys"),
+      outage("deploy-not-rolled-out", "deploy/nst-sdc/Open-Source-Tracker-NST/190", "deploys"),
+    ];
+
+    const result = await run(1, findings, QUIET);
+
+    expect(result.created).toHaveLength(findings.length);
+  });
+});
+
+describe("Night Shift v2: severity changes", () => {
+  async function opened(): Promise<void> {
+    await run(1, [slow(1)], QUIET);
+    await run(2, [slow(2)], QUIET);
+    expect(api.issues).toHaveLength(1);
+  }
+
+  it("updates the body at once but comments only when the new severity has held for two ticks", async () => {
+    await opened();
+
+    await run(3, [slow(3, { severity: "critical" })], QUIET);
+    expect(issue(1).body).toContain("**Severity:** critical");
+    expect(issue(1).labels).toContain("severity:critical");
+    expect(issue(1).comments).toEqual([]);
+
+    await run(4, [slow(4, { severity: "critical" })], QUIET);
+    expect(issue(1).comments).toHaveLength(1);
+    expect(issue(1).comments[0]).toContain("**The severity changed from warning to critical.**");
+
+    await expect(writesOf(() => run(5, [slow(5, { severity: "critical" })], QUIET))).resolves.toEqual([]);
+    expect(issue(1).comments).toHaveLength(1);
+  });
+
+  it("says nothing about a flip-flop between warning and critical", async () => {
+    await opened();
+
+    for (const [n, severity] of [[3, "critical"], [4, "warning"], [5, "critical"], [6, "warning"], [7, "critical"], [8, "warning"]] as const) {
+      await run(n, [slow(n, { severity })], QUIET);
+    }
+
+    expect(issue(1).comments).toEqual([]);
+    expect(issue(1).body).toContain("**Severity:** warning");
+  });
+
+  it("counts a tick once when it runs again", async () => {
+    await opened();
+    await run(3, [slow(3, { severity: "critical" })], QUIET);
+    await run(3, [slow(3, { severity: "critical" })], QUIET);
+
+    expect(issue(1).comments).toEqual([]);
+  });
+});
+
+describe("Night Shift v2: acknowledged issues", () => {
+  async function acknowledged(): Promise<Finding> {
+    const first = slow(1);
+    await run(1, [first]);
+    issue(1).labels.push("night-shift:ack");
+    api.labels.add("night-shift:ack");
+    return first;
+  }
+
+  it("are not updated or commented when the problem changes, and the state marks them", async () => {
+    await acknowledged();
+
+    await expect(writesOf(() => run(2, [slow(2, { detail: "p95 latency is now a very different story" })]))).resolves.toEqual([]);
+    await expect(writesOf(() => run(3, [slow(3, { severity: "info" })]))).resolves.toEqual([]);
+
+    expect(issue(1).comments).toEqual([]);
+    expect(fileClerkStore(dataDir).load()?.issues[slow(1).fingerprint]).toMatchObject({ ack: true, severity: "warning" });
+  });
+
+  it("are updated and commented again when the severity gets worse, and the person's label stays", async () => {
+    await acknowledged();
+
+    const result = await run(2, [slow(2, { severity: "critical" })]);
+
+    expect(result.errors).toEqual([]);
+    expect(issue(1).body).toContain("**Severity:** critical");
+    expect(issue(1).labels).toEqual(expect.arrayContaining(["night-shift:ack", "severity:critical"]));
+    expect(issue(1).comments).toHaveLength(1);
+    // Told once: the new severity is the one acknowledged now.
+    await expect(writesOf(() => run(3, [slow(3, { severity: "critical", detail: "something else again" })]))).resolves.toEqual([]);
+  });
+
+  it("are still closed after three absent ticks", async () => {
+    await acknowledged();
+    for (const n of [2, 3, 4]) {
+      await run(n, []);
+    }
+
+    expect(issue(1).state).toBe("closed");
+  });
+});
+
+describe("Night Shift v2: the one-time migration", () => {
+  const MIGRATED = "Superseded by grouped/quieter rules (Night Shift v2)";
+
+  function seed(found: Finding): FakeIssue {
+    const rendered = renderIssue(found, { since: found.firstSeen, urls: URLS });
+    return api.seed({ title: rendered.title, body: rendered.body, labels: rendered.labels });
+  }
+
+  it("closes the per-journey slow-request and info issues with a one-line comment, and leaves the others", async () => {
+    const perJourney = seed(finding(1, { cluster: "sites", kind: "slow-request", severity: "warning", subject: "journey/tracker-home", detail: "p95 4000 ms" }));
+    const info = seed(finding(1, { cluster: "pune", kind: "refresh-schedule-gap", severity: "info", subject: "workflow/nst-sdc/x/Refresh" }));
+    const keep = seed(crashLoop(1));
+    const grouped = seed(finding(1, { cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail: "x" }));
+
+    const result = await run(1, [crashLoop(1)]);
+
+    expect(result.closed.map((ref) => ref.number).toSorted()).toEqual([perJourney.number, info.number]);
+    for (const closed of [perJourney, info]) {
+      expect(closed.state).toBe("closed");
+      expect(closed.comments).toEqual([MIGRATED]);
+      expect(closed.body).toContain(MIGRATED);
+    }
+    expect([keep.state, keep.comments, grouped.state, grouped.comments]).toEqual(["open", [], "open", []]);
+    expect(fileClerkStore(dataDir).load()?.migrated).toBe(true);
+  });
+
+  it("is idempotent: a second tick, or a fresh state file, writes nothing more", async () => {
+    seed(finding(1, { cluster: "pune", kind: "refresh-schedule-gap", severity: "info", subject: "workflow/nst-sdc/x/Refresh" }));
+    await run(1, []);
+
+    await expect(writesOf(() => run(2, []))).resolves.toEqual([]);
+    rmSync(join(dataDir, "clerk"), { recursive: true });
+    await expect(writesOf(() => run(3, []))).resolves.toEqual([]);
+    expect(api.issues[0]?.comments).toEqual([MIGRATED]);
+  });
+
+  it("goes on in the next tick when the write budget stops it, and says nothing twice", async () => {
+    for (let n = 0; n < 4; n += 1) {
+      seed(finding(1, { cluster: "sites", kind: "slow-request", severity: "warning", subject: `journey/j${String(n)}`, detail: "x" }));
+    }
+
+    await run(1, [], { maxWritesPerTick: 5 });
+    expect(api.issues.filter((candidate) => candidate.state === "closed")).toHaveLength(2);
+    expect(fileClerkStore(dataDir).load()?.migrated).not.toBe(true);
+
+    await run(2, []);
+    expect(api.issues.every((candidate) => candidate.state === "closed")).toBe(true);
+    expect(api.issues.map((candidate) => candidate.comments)).toEqual(Array.from({ length: 4 }, () => [MIGRATED]));
+    expect(fileClerkStore(dataDir).load()?.migrated).toBe(true);
+  });
+});
+
+describe("Night Shift v2: the grouped slow request", () => {
+  it("shows the host's table of journeys, one row to a line", async () => {
+    const detail = ["1 of 2 journeys are slow; the worst is tracker-home at p95 4000 ms", "journey | p50 | p95 | max | over limit", "tracker-home | 4000 ms | 4000 ms | 4000 ms | 10 of 10 (over 3000 ms)"].join("\n");
+    await run(1, [finding(1, { cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail })]);
+
+    expect(issue(1).title).toBe("Slow request: host/os.nstsdc.org (sites)");
+    expect(issue(1).body).toContain(`\`\`\`text\n${detail}\n\`\`\``);
   });
 });

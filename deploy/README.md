@@ -19,6 +19,25 @@ readable without a token from the pod (public), or the fetch fails with an HTTP 
 | `config.yaml` | ConfigMap `night-shift-config` (the real config, no secrets) mounted at `/etc/night-shift` |
 | `pvc.yaml` | `night-shift-data`, 1Gi `local-path`, mounted at `/data` |
 | `deployment.yaml` | 1 replica, `Recreate`, node3, non-root (1000), read-only root filesystem, 100m/256Mi requests, 1 CPU/768Mi limits, 30 s grace (SIGTERM releases the lock). Liveness: the lock file `/data/night-shift.lock` must have been touched in the last minute (the process touches it every 5 s). |
+| `ollama.yaml` | A small CPU model for the agents: PVC `ollama-models` (10Gi `local-path`, `/root/.ollama`), Deployment `ollama` (`ollama/ollama:0.5.7`, node3, no GPU, 500m/3Gi requests, 3 CPU/5Gi limits, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_KEEP_ALIVE=24h`) and ClusterIP Service `ollama` on 11434. Applied by `deploy.sh`. |
+| `ollama-pull.yaml` | Job `ollama-pull`: runs `ollama pull qwen2.5:3b` against the Service. Run once by hand (below); it is not applied by `deploy.sh`. |
+
+## The model (CPU, in the namespace)
+
+`deployment.yaml` sets `MODEL_BASE_URL=http://ollama.night-shift:11434/v1`, `MODEL_NAME=qwen2.5:3b` and
+`MODEL_TIMEOUT_SECONDS=180` (CPU answers are slow) as plain env: they are not secrets. The optional `MODEL_BASE_URL` and
+`MODEL_NAME` keys of `night-shift-secrets` come later in the env list and replace them when set (`deploy/secrets.sh`).
+Nothing is downloaded when the ollama pod starts. Pull the model once, after `deploy.sh` has applied `ollama.yaml`
+(`deploy.sh` prints these commands):
+
+```sh
+ssh nst-rn1 'sudo -n k3s kubectl -n night-shift delete job ollama-pull --ignore-not-found'
+ssh nst-rn1 'sudo -n k3s kubectl apply -f -' < deploy/ollama-pull.yaml
+ssh nst-rn1 'sudo -n k3s kubectl -n night-shift logs -f job/ollama-pull'
+```
+
+Until the model is there, triage and the report summary fail soft: the tick files findings untriaged and code writes the
+summary.
 
 The Secret `night-shift-secrets` is **not** in git (see below).
 

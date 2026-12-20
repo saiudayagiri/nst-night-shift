@@ -24,9 +24,22 @@ function docsOf(name: string): Doc[] {
 const all = manifests.flatMap((name) => docsOf(name).map((doc) => ({ name, doc })));
 const CLUSTER_SCOPED = new Set(["Namespace", "ClusterRoleBinding", "ClusterRole"]);
 
+function first<T>(list: readonly T[]): T {
+  const [item] = list;
+  if (item === undefined) {
+    throw new Error("the list is empty");
+  }
+  return item;
+}
+
+/** The Night Shift Deployment (the one that is not ollama). */
+function nightShift(kind: string): Doc | undefined {
+  return all.find(({ doc }) => doc.kind === kind && doc.metadata.name === "night-shift")?.doc;
+}
+
 describe("deploy manifests", () => {
   it("parse, and every namespaced object is in night-shift", () => {
-    expect(manifests).toEqual(["config.yaml", "deployment.yaml", "namespace.yaml", "pvc.yaml", "rbac.yaml"]);
+    expect(manifests).toEqual(["config.yaml", "deployment.yaml", "namespace.yaml", "ollama-pull.yaml", "ollama.yaml", "pvc.yaml", "rbac.yaml"]);
     for (const { name, doc } of all) {
       expect(doc.kind, name).toBeTruthy();
       if (!CLUSTER_SCOPED.has(doc.kind)) {
@@ -58,7 +71,7 @@ describe("deploy manifests", () => {
     expect(all.map(({ doc }) => doc.kind)).not.toContain("Secret");
     const text = manifests.map((name) => readFileSync(new URL(name, dir), "utf8")).join("\n");
     expect(text).not.toMatch(/gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|-----BEGIN|https?:\/\/[^\s/]*:[^\s/@]*@/);
-    const deployment = all.find(({ doc }) => doc.kind === "Deployment")?.doc as unknown as {
+    const deployment = nightShift("Deployment") as unknown as {
       spec: { template: { spec: { containers: { env: { name: string; valueFrom?: { secretKeyRef: { name: string; optional?: boolean } } }[] }[] } } };
     };
     const refs = deployment.spec.template.spec.containers[0]?.env.filter((entry) => entry.valueFrom !== undefined) ?? [];
@@ -69,7 +82,7 @@ describe("deploy manifests", () => {
   });
 
   it("pins the pod to node3 with one Recreate replica, non-root, and the limits asked for", () => {
-    const deployment = all.find(({ doc }) => doc.kind === "Deployment")?.doc as unknown as {
+    const deployment = nightShift("Deployment") as unknown as {
       spec: {
         replicas: number;
         strategy: { type: string };
@@ -102,7 +115,7 @@ describe("deploy manifests", () => {
   });
 
   it("keeps a 1Gi local-path claim, and the ServiceAccount does not auto-mount a token", () => {
-    const pvc = all.find(({ doc }) => doc.kind === "PersistentVolumeClaim")?.doc as unknown as { metadata: { name: string }; spec: { storageClassName: string; resources: { requests: { storage: string } } } };
+    const pvc = all.find(({ doc }) => doc.kind === "PersistentVolumeClaim" && doc.metadata.name === "night-shift-data")?.doc as unknown as { metadata: { name: string }; spec: { storageClassName: string; resources: { requests: { storage: string } } } };
     expect(pvc.metadata.name).toBe("night-shift-data");
     expect(pvc.spec).toMatchObject({ storageClassName: "local-path", resources: { requests: { storage: "1Gi" } } });
     expect(all.find(({ doc }) => doc.kind === "ServiceAccount")?.doc.automountServiceAccountToken).toBe(false);
@@ -118,6 +131,69 @@ describe("deploy manifests", () => {
     expect(config.urls).toHaveLength(4);
     expect(config.urlClusters["https://os.nstsdc.org"]).toBe("pune");
     expect(config.urlClusters["https://memory.airis.org.in"]).toBe("rishihood");
+  });
+
+  it("probes the fragile tracker lightly: its journeys every 5 minutes, and only its health route in the 30 s pulse", () => {
+    const map = all.find(({ doc }) => doc.kind === "ConfigMap")?.doc as unknown as { data: Record<string, string> };
+    const config = parseConfig(parse(map.data["config.yaml"] ?? ""), "deploy/config.yaml");
+
+    expect(config.pulseSeconds).toBe(30);
+    expect(config.pulseUrls.filter((url) => url.includes("os.nstsdc.org"))).toEqual(["https://os.nstsdc.org/api/health"]);
+    for (const journey of config.journeys) {
+      expect(journey.everySeconds, journey.name).toBe(journey.url.includes("os.nstsdc.org") ? 300 : 60);
+    }
+  });
+});
+
+describe("the CPU model", () => {
+  interface Container {
+    image: string;
+    env?: { name: string; value?: string }[];
+    command?: string[];
+    resources: { requests: Record<string, string>; limits: Record<string, string> };
+    volumeMounts?: { name: string; mountPath: string }[];
+  }
+  const ollama = all.find(({ doc }) => doc.kind === "Deployment" && doc.metadata.name === "ollama")?.doc as unknown as {
+    spec: { replicas: number; template: { spec: { nodeSelector: Record<string, string>; initContainers?: unknown; containers: Container[] } } };
+  };
+  const container = first(ollama.spec.template.spec.containers);
+
+  it("is in night-shift, pinned to node3, on a pinned image, with no GPU and the asked-for limits", () => {
+    expect(ollama.spec.replicas).toBe(1);
+    expect(ollama.spec.template.spec.nodeSelector).toEqual({ "kubernetes.io/hostname": "node3" });
+    expect(container.image).toMatch(/^ollama\/ollama:\d+\.\d+\.\d+$/);
+    expect(container.resources).toEqual({ requests: { cpu: "500m", memory: "3Gi" }, limits: { cpu: "3", memory: "5Gi" } });
+    expect(JSON.stringify(container.resources)).not.toMatch(/gpu/i);
+    expect(ollama.spec.template.spec.initContainers).toBeUndefined();
+    expect(Object.fromEntries((container.env ?? []).map((entry) => [entry.name, entry.value]))).toEqual({ OLLAMA_NUM_PARALLEL: "1", OLLAMA_KEEP_ALIVE: "24h" });
+  });
+
+  it("keeps its models on a 10Gi local-path claim and serves them on a ClusterIP Service on 11434", () => {
+    const pvc = all.find(({ doc }) => doc.kind === "PersistentVolumeClaim" && doc.metadata.name === "ollama-models")?.doc as unknown as { spec: { storageClassName: string; resources: { requests: { storage: string } } } };
+    expect(pvc.spec).toMatchObject({ storageClassName: "local-path", resources: { requests: { storage: "10Gi" } } });
+    expect(container.volumeMounts).toEqual([{ name: "models", mountPath: "/root/.ollama" }]);
+    const service = all.find(({ doc }) => doc.kind === "Service")?.doc as unknown as { metadata: { name: string }; spec: { type: string; ports: { port: number }[] } };
+    expect(service.metadata.name).toBe("ollama");
+    expect(service.spec).toMatchObject({ type: "ClusterIP", ports: [{ port: 11434 }] });
+  });
+
+  it("pulls qwen2.5:3b once through a Job against the Service, and Night Shift points at it with plain env", () => {
+    const job = all.find(({ doc }) => doc.kind === "Job")?.doc as unknown as { metadata: { name: string; namespace: string }; spec: { template: { spec: { containers: Container[] } } } };
+    const pull = first(job.spec.template.spec.containers);
+    expect(job.metadata).toMatchObject({ name: "ollama-pull", namespace: "night-shift" });
+    expect(pull.command).toEqual(["ollama", "pull", "qwen2.5:3b"]);
+    expect(pull.env).toEqual([{ name: "OLLAMA_HOST", value: "http://ollama:11434" }]);
+    expect(pull.image).toBe(container.image);
+
+    const app = nightShift("Deployment") as unknown as { spec: { template: { spec: { containers: Container[] } } } };
+    const plain = Object.fromEntries((app.spec.template.spec.containers[0]?.env ?? []).filter((entry) => entry.value !== undefined).map((entry) => [entry.name, entry.value]));
+    expect(plain).toMatchObject({ MODEL_BASE_URL: "http://ollama.night-shift:11434/v1", MODEL_NAME: "qwen2.5:3b", MODEL_TIMEOUT_SECONDS: "180" });
+  });
+
+  it("is applied by deploy.sh, which says how to run the pull Job", () => {
+    const script = readFileSync(new URL("deploy.sh", dir), "utf8");
+    expect(script).toContain("deploy/ollama.yaml");
+    expect(script).toContain("deploy/ollama-pull.yaml");
   });
 });
 

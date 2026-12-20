@@ -2,16 +2,19 @@
 
 Covers 18 Dec, 19:00 to 19 Dec, 07:00 IST.
 
-6 problems need a human this morning, 2 of them critical. 2 more came up overnight and went away on their own. All 24 ticks of the night ran.
+5 problems need a human this morning, 2 of them critical. 2 more came up overnight and went away on their own. All 24 ticks of the night ran.
 
 ## Needs a human
 
 - **critical** [#1](https://github.com/saiudayagiri/nst-night-shift/issues/1) `Node not Ready: node/pune-w-2 (pune)`, since 18 Dec, 17:30 IST
 - **critical** [#8](https://github.com/saiudayagiri/nst-night-shift/issues/8) `Site error: site/memory.airis.org.in (sites)`, since 19 Dec, 06:00 IST (new tonight)
-- **warning** [#2](https://github.com/saiudayagiri/nst-night-shift/issues/2) `CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)`, since 18 Dec, 17:30 IST
 - **warning** [#3](https://github.com/saiudayagiri/nst-night-shift/issues/3) `Tracker data stale: tracker/os.nstsdc.org/month (tracker)`, since 18 Dec, 17:30 IST
 - **warning** [#4](https://github.com/saiudayagiri/nst-night-shift/issues/4) `Tracker data stale: tracker/os.nstsdc.org/all (tracker)`, since 18 Dec, 17:30 IST
 - **warning** [#5](https://github.com/saiudayagiri/nst-night-shift/issues/5) `PRs waiting for a review: nst-sdc/Open-Source-Tracker-NST (repo)`, since 18 Dec, 17:30 IST
+
+## Acknowledged
+
+- [#2](https://github.com/saiudayagiri/nst-night-shift/issues/2) `CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)` (warning)
 
 ## Fixed itself overnight
 

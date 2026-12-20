@@ -436,6 +436,49 @@ describe("gatherFacts: what needs a human and what fixed itself", () => {
   });
 });
 
+describe("Night Shift v2: Acknowledged and Notes", () => {
+  it("lists an acknowledged issue under Acknowledged, not Needs a human, one line each", () => {
+    busyNight();
+    clerkState({
+      aaaaaaaaaaaaaaaa: { number: 2, url: issueUrl(2), title: "Node not Ready: node/pune-w-2 (pune)", severity: "critical", since: ist("17:30") },
+      cccccccccccccccc: { number: 3, url: issueUrl(3), title: "CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)", severity: "warning", since: ist("23:00"), ack: true },
+    });
+
+    const night = facts();
+    const text = renderReport(night, plainSummary(night));
+
+    expect(night.needsHuman.map((problem) => problem.issue?.number)).toEqual([2]);
+    expect(night.acknowledged.map((problem) => problem.issue?.number)).toEqual([3]);
+    const [needs = "", rest = ""] = text.split("## Acknowledged");
+    expect(needs).toContain("issues/2");
+    expect(needs).not.toContain("issues/3");
+    expect(rest.split("## Fixed itself overnight")[0]).toBe(`\n\n- [#3](${issueUrl(3)}) \`CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)\` (warning)\n\n`);
+    expect(plainSummary(night)).toContain("1 open problem needs a human: 1 critical.");
+  });
+
+  it("has no Acknowledged or Notes section when there is nothing for them", () => {
+    busyNight();
+    const text = renderReport(facts(), "x");
+
+    expect(text).not.toContain("## Acknowledged");
+    expect(text).not.toContain("## Notes");
+  });
+
+  it("puts the info findings of the last tick in a short Notes section, and never in Needs a human", () => {
+    const gap = { fingerprint: "dddddddddddddddd", scope: "repo", kind: "refresh-schedule-gap", severity: "info", subject: "workflow/nst-sdc/Open-Source-Tracker-NST/Incremental Cache Refresh" };
+    tick("22:30", { findings: [{ ...gap, fingerprint: "eeeeeeeeeeeeeeee", subject: "workflow/old" }] });
+    tick("07:00", { findings: [gap] });
+
+    const night = facts();
+    const text = renderReport(night, plainSummary(night));
+
+    expect(night.notes).toEqual(["Refresh schedule gap: workflow/nst-sdc/Open-Source-Tracker-NST/Incremental Cache Refresh (repo)"]);
+    expect(night.needsHuman).toEqual([]);
+    expect(text).toContain("## Notes\n\n- `Refresh schedule gap: workflow/nst-sdc/Open-Source-Tracker-NST/Incremental Cache Refresh (repo)`\n");
+    expect(text.indexOf("## Notes")).toBeLessThan(text.indexOf("## Quiet stats"));
+  });
+});
+
 describe("the summary on top", () => {
   it("shows the model the facts as compact JSON with local times, and no detail of any finding", () => {
     busyNight();

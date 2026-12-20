@@ -1,0 +1,69 @@
+# A small CPU model for the agents, inside the night-shift namespace: no GPU, pinned to node3 next to Night Shift.
+# Night Shift reaches it at http://ollama.night-shift:11434/v1. The model itself is pulled once by the Job in
+# ollama-pull.yaml (nothing is downloaded when this pod starts).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-models
+  namespace: night-shift
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: night-shift
+  labels:
+    app: ollama
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: node3
+      containers:
+        - name: ollama
+          image: ollama/ollama:0.5.7
+          ports:
+            - { name: http, containerPort: 11434 }
+          env:
+            - { name: OLLAMA_NUM_PARALLEL, value: "1" }
+            - { name: OLLAMA_KEEP_ALIVE, value: 24h }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 500m, memory: 3Gi }
+            limits: { cpu: "3", memory: 5Gi }
+          volumeMounts:
+            - { name: models, mountPath: /root/.ollama }
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: ollama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: night-shift
+spec:
+  type: ClusterIP
+  selector:
+    app: ollama
+  ports:
+    - { name: http, port: 11434, targetPort: http }

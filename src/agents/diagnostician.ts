@@ -270,9 +270,8 @@ export interface SlowContext {
  * GitHub rate limits, store writes); else unknown.
  */
 function diagnoseSlow(finding: Finding, all: readonly Finding[], clusterOf: ClusterLocator, deploys: readonly DeployRef[], slow: SlowContext): Finding {
-  const name = finding.subject.replace(/^journey\//, "");
-  const url = slow.journeys.find((journey) => journey.name === name)?.url;
-  const host = url !== undefined && URL.canParse(url) ? new URL(url).host : undefined;
+  // The subject is `host/<host>`: one finding for all the journeys on that host.
+  const host = finding.subject.startsWith("host/") ? finding.subject.slice("host/".length) : undefined;
   const own = PHRASE.get(finding.kind) ?? "a user request is slow";
 
   const deploy = deployBefore(finding, deploys, clusterOf(finding), host);
@@ -354,8 +353,8 @@ export interface Placement {
   readonly diagnostics: { readonly cluster?: string | undefined };
   /** The deploy targets: a deploy finding's subject starts with `deploy/<repo>/`. */
   readonly deployTargets?: readonly { readonly repo: string; readonly cluster: string }[];
-  /** The journeys: a `slow-request` finding's subject is `journey/<name>`. */
-  readonly journeys?: readonly { readonly name: string; readonly cluster?: string | undefined }[];
+  /** The journeys: a `slow-request` finding's subject is `host/<host>`, the host of its journeys' URLs. */
+  readonly journeys?: readonly { readonly name: string; readonly url?: string | undefined; readonly cluster?: string | undefined }[];
 }
 
 /** Finds a finding's cluster: its own scope, else the config's cluster for its site, the tracker or the refresh. */
@@ -370,8 +369,9 @@ export function locatorFromConfig(config: Placement): ClusterLocator {
   return (finding) => {
     switch (finding.cluster) {
       case SITES_SCOPE: {
-        if (finding.subject.startsWith("journey/")) {
-          return config.journeys?.find((journey) => finding.subject === `journey/${journey.name}`)?.cluster;
+        if (finding.subject.startsWith("host/")) {
+          const host = finding.subject.slice("host/".length);
+          return config.journeys?.find((journey) => journey.url !== undefined && URL.canParse(journey.url) && new URL(journey.url).host === host)?.cluster;
         }
         // Subjects are `site/<host><path>` and `tls/<host>`.
         const host = /^(?:site|tls)\/([^/]+)/.exec(finding.subject)?.[1];

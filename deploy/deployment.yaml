@@ -76,6 +76,14 @@ spec:
           env:
             - name: DATA_DIR
               value: /data
+            # The small CPU model in this namespace (deploy/ollama.yaml). Not secrets. The optional Secret keys of the
+            # same names below, when set, come later in this list and replace these.
+            - name: MODEL_BASE_URL
+              value: http://ollama.night-shift:11434/v1
+            - name: MODEL_NAME
+              value: qwen2.5:3b
+            - name: MODEL_TIMEOUT_SECONDS
+              value: "180"
             - name: GITHUB_TOKEN
               valueFrom: { secretKeyRef: { name: night-shift-secrets, key: GITHUB_TOKEN, optional: true } }
             - name: GITHUB_READ_TOKEN

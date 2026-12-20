@@ -8,7 +8,7 @@ import { journeyLines, readJourneys, slowestHour, type JourneyLine, type Slowest
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
-import { ClerkStateError, fileClerkStore, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, type ClerkState, type ClerkStore } from "./clerk.ts";
+import { ClerkStateError, fileClerkStore, kindTitle, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, type ClerkState, type ClerkStore } from "./clerk.ts";
 
 /**
  * The Reporter. Once a morning it writes `<dataDir>/reports/YYYY-MM-DD.md` about the night and
@@ -159,6 +159,10 @@ export interface NightFacts {
   readonly issuesRepo?: string | undefined;
   /** Open critical and warning issues, critical first, then the oldest first. */
   readonly needsHuman: readonly OpenProblem[];
+  /** Open issues that a person acknowledged with the `night-shift:ack` label and that have not got worse. */
+  readonly acknowledged: readonly OpenProblem[];
+  /** Info findings of the last tick, one line each: they never become issues. */
+  readonly notes: readonly string[];
   /** Issues that were opened and closed again inside the window. */
   readonly fixedItself: readonly FixedProblem[];
   readonly sites: readonly SiteStat[];
@@ -326,9 +330,9 @@ function bySeverityThenAge(a: OpenProblem, b: OpenProblem): number {
 }
 
 /** The open issues as the Clerk's state has them. An issue with no known severity is left out: nothing says it is urgent. */
-function problemsFromState(state: ClerkState, fromMs: number): OpenProblem[] {
+function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean): OpenProblem[] {
   return Object.entries(state.issues).flatMap(([fingerprint, issue]) => {
-    if (!isUrgent(issue.severity)) {
+    if (!isUrgent(issue.severity) || (issue.ack === true) !== acknowledged) {
       return [];
     }
     const since = issue.since !== undefined && !Number.isNaN(Date.parse(issue.since)) ? issue.since : null;
@@ -374,6 +378,14 @@ function problemsFromLog(night: NightLog): OpenProblem[] {
       },
     ];
   });
+}
+
+/** The info findings of the last finished tick, one line each. They are not issues: this is the only place they show. */
+function notesFromLog(night: NightLog): string[] {
+  const last = night.ticks.filter((tick) => tick.finished !== undefined).at(-1);
+  return (last?.finished?.findings ?? []).flatMap((finding) =>
+    finding.severity === "info" ? [shown(`${kindTitle(finding.kind)}: ${finding.subject} (${finding.scope})`)] : [],
+  );
 }
 
 function loadClerkState(store: ClerkStore, log: Pick<RunLog, "warn"> | undefined): ClerkState | undefined {
@@ -446,7 +458,8 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const run = runOf(night);
 
   const state = run.dryRun ? undefined : loadClerkState(sources.clerkStore ?? fileClerkStore(dataDir), log);
-  const needsHuman = (state === undefined ? problemsFromLog(night) : problemsFromState(state, from.getTime())).sort(bySeverityThenAge);
+  const needsHuman = (state === undefined ? problemsFromLog(night) : problemsFromState(state, from.getTime(), false)).sort(bySeverityThenAge);
+  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true).sort(bySeverityThenAge);
 
   const journeySamples = readJourneys(dataDir, from, to);
   const measured = history.sitesBetween(from, to);
@@ -490,6 +503,8 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     timeZone: config.schedule.timeZone,
     issuesRepo: config.issuesRepo,
     needsHuman,
+    acknowledged,
+    notes: notesFromLog(night),
     fixedItself: fixedProblems(night),
     sites,
     clusters,
@@ -763,6 +778,22 @@ function needsHumanLines(facts: NightFacts): string[] {
   ];
 }
 
+/** One line per acknowledged issue: a person has seen it, so it is not a call to act. */
+function acknowledgedLines(facts: NightFacts): string[] {
+  const shownProblems = facts.acknowledged.slice(0, MAX_LISTED);
+  const more = facts.acknowledged.length - shownProblems.length;
+  return [
+    ...shownProblems.map((problem) => `- ${problem.issue === undefined ? "" : `${link(problem.issue)} `}${code(problem.title)} (${problem.severity})`),
+    ...(more > 0 ? [`- and ${String(more)} more`] : []),
+  ];
+}
+
+function noteLines(facts: NightFacts): string[] {
+  const shownNotes = facts.notes.slice(0, MAX_LISTED);
+  const more = facts.notes.length - shownNotes.length;
+  return [...shownNotes.map((note) => `- ${code(note)}`), ...(more > 0 ? [`- and ${String(more)} more`] : [])];
+}
+
 function fixedLines(facts: NightFacts): string[] {
   const { fixedItself, timeZone } = facts;
   if (fixedItself.length === 0) {
@@ -895,12 +926,14 @@ export function renderReport(facts: NightFacts, summary: string): string {
     "",
     ...needsHumanLines(facts),
     "",
+    ...(facts.acknowledged.length === 0 ? [] : ["## Acknowledged", "", ...acknowledgedLines(facts), ""]),
     "## Fixed itself overnight",
     "",
     ...fixedLines(facts),
     "",
     ...(facts.deploys.length === 0 ? [] : ["## Deploys", "", ...deployLines(facts), ""]),
     ...(facts.slowRequests.length === 0 ? [] : ["## Slow requests", "", ...slowRequestLines(facts), ""]),
+    ...(facts.notes.length === 0 ? [] : ["## Notes", "", ...noteLines(facts), ""]),
     "## Quiet stats",
     "",
     ...statsTable(facts),
