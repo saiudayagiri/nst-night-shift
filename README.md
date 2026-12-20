@@ -10,6 +10,21 @@ Night Shift is an Omega crew that does the nightly rounds nobody does, for the i
 
 Built for the WeMakeDevs Night Shift hackathon (17–23 Dec 2026). The plan and its hard limits are in [docs/PLAN.md](docs/PLAN.md).
 
+## Try it yourself (2 minutes)
+
+You need only Node 22 (22.18 or later): no cluster, no token, no model, no network. The demo runs the real crew (the same Omega workflow, Verifier, Diagnostician, Clerk and Reporter) over a simulated world: a crash-looping deployment, a node whose pods cannot mount volumes (three stuck pods that end up under one root), a site that times out, a slow site, a student namespace with a failed run (counts only) and a pull request waiting for a review. GitHub is a local fake tracker in `demo-data/github.json`.
+
+```bash
+git clone https://github.com/saiudayagiri/nst-night-shift.git && cd nst-night-shift
+npm ci
+npm run demo          # one round, about 8 s: a line when each step starts and ends
+# run it again and press Ctrl-C in the middle of the round (or close the terminal), then:
+npm run demo          # "resumed from checkpoint <id> at step <name>": it finishes the round, no issue twice
+npm run demo:plug     # automated pull-the-plug: SIGKILL at the verifier, restart, prints PASS or FAIL (exit 0/1)
+```
+
+More: `npm run demo -- --rounds 3 --fix-after 1` (the problems clear after round 1; the issues are closed after 3 clean rounds, so it runs 4), `npm run demo -- --report` (the morning report for the demo data), `npm run demo -- --reset` (delete `demo-data/`). Each step waits about 2 s, a delay that only the demo adds, so there is time to pull the plug.
+
 ## The chore
 
 Nobody wants to check dashboards, two clusters and a CI page at 3 a.m. Night Shift does it, keeps the noise down, and leaves a human a morning report that starts with what needs them.

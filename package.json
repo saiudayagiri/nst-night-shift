@@ -13,6 +13,8 @@
     "tick": "node src/main.ts --once",
     "start": "node src/main.ts",
     "fixer": "node src/fixer/main.ts",
+    "demo": "node src/demo/main.ts",
+    "demo:plug": "node src/demo/plug.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --coverage",

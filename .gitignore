@@ -14,3 +14,6 @@ data/
 .scannerwork/
 
 .DS_Store
+
+# the demo's simulated GitHub and run state (npm run demo)
+demo-data/

@@ -348,7 +348,15 @@ export interface CrewOptions {
   readonly userRunWebhook?: string | undefined;
   /** Default: the global `fetch`. */
   readonly userRunFetch?: WebhookFetch;
+  /**
+   * Wraps every code step (not the model's): `run` does the step's work. Only the demo sets it, to
+   * print a line when a step starts and ends and to wait a little in between. Production never does.
+   */
+  readonly stepHook?: StepHook;
 }
+
+/** See `CrewOptions.stepHook`. `step` is the workflow step id; the result is the step's output. */
+export type StepHook = (step: string, run: () => Promise<JsonValue>) => Promise<JsonValue>;
 
 export interface TickResult {
   readonly tick: TickRef;
@@ -446,7 +454,7 @@ export function buildCrew(options: CrewOptions): Crew {
     return tool({ name, description, inputSchema: { type: "object", additionalProperties: true }, execute });
   }
 
-  const tools = {
+  const rawTools = {
     [STEPS.shiftLead]: codeStep("open_tick", "Shift Lead: open the tick and write down what will be checked.", (input) => {
       const tick = tickSchema.parse(input);
       const now = new Date(tick.now);
@@ -572,6 +580,17 @@ export function buildCrew(options: CrewOptions): Crew {
       return json(outcome);
     }),
   };
+
+  const hook = options.stepHook;
+  const tools =
+    hook === undefined
+      ? rawTools
+      : (Object.fromEntries(
+          Object.entries(rawTools).map(([step, definition]) => [
+            step,
+            { ...definition, execute: (...args: Parameters<ToolDefinition["execute"]>) => hook(step, async () => definition.execute(...args)) },
+          ]),
+        ) as typeof rawTools);
 
   /**
    * What the Clerk files: the model's triage when there is a valid one, else the Findings as the
