@@ -22,7 +22,7 @@ targets:
     # An entry matches a rule key (typescript:S3776) or the key without the language (S3776).
     ruleDenylist: [S3776, S1541, S104, S138, S2068, S5122]
     autoMerge: true # the gate watcher squash-merges a PR whose gate and checks passed; false: it labels it night-shift-fix:ready
-    gateCheckName: SonarQube # the check run of the workflow job that runs the scanner with sonar.qualitygate.wait=true
+    gateCheckName: SonarQube analysis # the check run of the workflow job that runs the scanner with sonar.qualitygate.wait=true
     maxAttempts: 2 # first fix + retries after a failed gate (1 or 2); then the PR is closed for a human
 
 tirion:
