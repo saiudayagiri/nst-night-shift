@@ -74,6 +74,72 @@ export async function fetchSonarIssues(fetchFn: SonarFetch, target: FixerTarget,
   return parsed.data.issues;
 }
 
+export interface GateCondition {
+  readonly metric: string;
+  readonly status: string;
+  readonly actual: string | undefined;
+  readonly comparator: string | undefined;
+  readonly threshold: string | undefined;
+}
+
+export interface GateStatus {
+  /** `OK`, `WARN`, `ERROR` or `NONE` (SonarCloud has no analysis of the pull request yet). */
+  readonly status: string;
+  readonly conditions: GateCondition[];
+}
+
+const gateSchema = z.object({
+  projectStatus: z.object({
+    status: z.string(),
+    conditions: z
+      .array(
+        z.object({
+          status: z.string(),
+          metricKey: z.string(),
+          comparator: z.string().optional(),
+          errorThreshold: z.string().optional(),
+          actualValue: z.string().optional(),
+        }),
+      )
+      .default([]),
+  }),
+});
+
+/** The quality gate of one pull request of a public project (a token is optional). */
+export async function fetchGateStatus(fetchFn: SonarFetch, project: string, pullRequest: number, token: string | undefined): Promise<GateStatus> {
+  const query = new URLSearchParams({ projectKey: project, pullRequest: String(pullRequest) });
+  const parsed = gateSchema.safeParse(await getJson(fetchFn, `${SONAR_API}/api/qualitygates/project_status?${query.toString()}`, token));
+  if (!parsed.success) {
+    throw new SonarError("sonar answered with an unexpected gate status");
+  }
+  return {
+    status: parsed.data.projectStatus.status,
+    conditions: parsed.data.projectStatus.conditions.map((condition) => ({
+      metric: condition.metricKey,
+      status: condition.status,
+      actual: condition.actualValue,
+      comparator: condition.comparator,
+      threshold: condition.errorThreshold,
+    })),
+  };
+}
+
+/** One failed condition as a short text: `new_coverage is 40 (the limit is LT 80)`. */
+export function conditionText(condition: GateCondition): string {
+  const limit = condition.threshold === undefined ? "" : ` (limit ${[condition.comparator, condition.threshold].filter((part) => part !== undefined).join(" ")})`;
+  return `${condition.metric}${condition.actual === undefined ? "" : ` is ${condition.actual}`}${limit}`;
+}
+
+/** The open issues SonarCloud found in the new code of one pull request. */
+export async function fetchPullRequestIssues(fetchFn: SonarFetch, project: string, pullRequest: number, token: string | undefined): Promise<SonarIssue[]> {
+  const query = new URLSearchParams({ componentKeys: project, pullRequest: String(pullRequest), resolved: "false", ps: "100" });
+  const parsed = issuesSchema.safeParse(await getJson(fetchFn, `${SONAR_API}/api/issues/search?${query.toString()}`, token));
+  if (!parsed.success) {
+    throw new SonarError("sonar answered with an unexpected issue list");
+  }
+  return parsed.data.issues;
+}
+
 function stripHtml(html: string): string {
   return html
     .replaceAll(/<(?:script|style)[\s\S]*?<\/(?:script|style)>/gi, " ")

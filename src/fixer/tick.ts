@@ -21,14 +21,26 @@ import type { RunLog } from "../log.ts";
 import { pruneCheckpoints, runCrashSafe } from "../workflow/runner.ts";
 import { assertFixBranch, assertTargetAllowed, fixBranchOf, type FixerConfig, type FixerTarget } from "./config.ts";
 import { lastLines, redact, type Exec, type ExecResult } from "./exec.ts";
-import type { FixerGitHub } from "./github.ts";
-import { effortMinutes, fetchRuleText, fetchSonarIssues, fileOfComponent, selectCandidates, type SonarFetch } from "./sonar.ts";
+import type { CheckRun, FixerGitHub, PullRequest } from "./github.ts";
+import { FIX_LABEL, prMarkerLine, readGateMarker, withGateMarker, withPrMarker, type GateMarker } from "./marker.ts";
+import {
+  conditionText,
+  effortMinutes,
+  fetchGateStatus,
+  fetchPullRequestIssues,
+  fetchRuleText,
+  fetchSonarIssues,
+  fileOfComponent,
+  selectCandidates,
+  type GateStatus,
+  type SonarFetch,
+} from "./sonar.ts";
 import { fileFixerState, pickSchema, type FixerState, type FixPick, type IssueState } from "./state.ts";
-import { parseTirionResult, promptFor, tirionArgs } from "./tirion.ts";
+import { parseTirionResult, promptFor, retryPromptFor, tirionArgs } from "./tirion.ts";
 
 /**
- * The Fixer's tick, an Omega workflow `fixer-tick` of four tool steps in a row:
- * `sonar-scout` → `tirion-worker` → `change-checker` → `publisher`.
+ * The Fixer's tick, an Omega workflow `fixer-tick` of five tool steps in a row:
+ * `gate-watcher` → `sonar-scout` → `tirion-worker` → `change-checker` → `publisher`.
  *
  * Each step goes by `state.json`, never by what an earlier run of the same step did in memory, so a
  * step that was in flight when the process died runs again from its start and does the same thing:
@@ -42,6 +54,7 @@ import { parseTirionResult, promptFor, tirionArgs } from "./tirion.ts";
 
 export const FIXER_WORKFLOW_ID = "fixer-tick";
 export const FIXER_STEPS = {
+  gateWatcher: "gate-watcher",
   scout: "sonar-scout",
   worker: "tirion-worker",
   checker: "change-checker",
@@ -49,7 +62,9 @@ export const FIXER_STEPS = {
 } as const;
 const INPUT = "input";
 const FINAL = "final";
-export const FIX_LABEL = "night-shift-fix";
+export { FIX_LABEL };
+/** On a PR whose gate and checks passed when `autoMerge` is off: a person merges it. */
+export const READY_LABEL = "night-shift-fix:ready";
 const COMMAND_TIMEOUT_MS = 10 * 60_000;
 /** An issue whose fix was tried this often without a PR is given up. */
 const MAX_ATTEMPTS = 3;
@@ -201,6 +216,23 @@ class StepContext {
     return worktree;
   }
 
+  /** A worktree on the branch as it is on GitHub (the first fix, already pushed), for a retry. */
+  async prepareRetryWorktree(target: FixerTarget, branch: string): Promise<string> {
+    assertFixBranch(branch, target.baseBranch);
+    const repoDir = this.repoDir(target.repo);
+    const worktree = this.worktreeDir(target.repo, branch);
+    if (existsSync(join(repoDir, ".git"))) {
+      await this.gitOk(repoDir, ["fetch", "origin", "--prune"], true);
+    } else {
+      mkdirSync(join(this.deps.dataDir, "repos"), { recursive: true });
+      await this.gitOk(undefined, ["clone", `https://github.com/${target.repo}.git`, repoDir], true);
+    }
+    await this.removeWorktree(target, branch);
+    mkdirSync(join(this.deps.dataDir, "worktrees", target.repo.replace("/", "__")), { recursive: true });
+    await this.gitOk(repoDir, ["worktree", "add", "-B", branch, worktree, `origin/${branch}`]);
+    return worktree;
+  }
+
   async removeWorktree(target: FixerTarget, branch: string): Promise<void> {
     const repoDir = this.repoDir(target.repo);
     const worktree = this.worktreeDir(target.repo, branch);
@@ -208,6 +240,230 @@ class StepContext {
     rmSync(worktree, { recursive: true, force: true });
     await this.git(repoDir, ["worktree", "prune"]);
   }
+}
+
+// --- step 0: gate-watcher ---
+
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
+
+function without(entry: IssueState, key: "retry" | "checked"): IssueState {
+  const { retry, checked, ...rest } = entry;
+  return { ...rest, ...(key === "checked" || checked === undefined ? {} : { checked }), ...(key === "retry" || retry === undefined ? {} : { retry }) };
+}
+
+interface Verdict {
+  readonly kind: "waiting" | "passed" | "failed";
+  readonly conditions: string[];
+  readonly failedChecks: CheckRun[];
+}
+
+/** Reads the checks of the head commit and SonarCloud's gate and says whether to wait, merge or retry. */
+function judge(runs: readonly CheckRun[], gateCheckName: string, sonar: GateStatus | undefined): Verdict {
+  const gateRun = runs.find((run) => run.name === gateCheckName);
+  if (gateRun === undefined || runs.some((run) => run.status !== "completed")) {
+    return { kind: "waiting", conditions: [], failedChecks: [] };
+  }
+  const failedChecks = runs.filter((run) => FAILED_CONCLUSIONS.has(run.conclusion ?? ""));
+  const sonarConditions = (sonar?.conditions ?? []).filter((condition) => condition.status === "ERROR").map(conditionText);
+  const gateFailed = FAILED_CONCLUSIONS.has(gateRun.conclusion ?? "") || sonar?.status === "ERROR";
+  if (!gateFailed && failedChecks.length === 0) {
+    return { kind: "passed", conditions: [], failedChecks: [] };
+  }
+  const conditions = [
+    ...sonarConditions,
+    ...failedChecks.filter((run) => run !== gateRun || sonarConditions.length === 0).map((run) => `check ${run.name} failed`),
+  ];
+  return { kind: "failed", conditions: conditions.length === 0 ? ["the quality gate failed"] : conditions, failedChecks };
+}
+
+async function gateWatcher(ctx: StepContext, tick: FixerTickRef): Promise<JsonValue> {
+  const { deps, state, log } = ctx;
+  const results: { key: string; outcome: string }[] = [];
+  const watching = state.all().filter((entry) => entry.pr !== undefined && (entry.status === "pr-open" || (entry.status === "rejected" && entry.retry !== undefined)));
+  for (const entry of watching) {
+    if (deps.dryRun) {
+      log.info("fixer.would_watch_gate", { tickId: tick.id, key: entry.key, pr: entry.pr });
+      continue;
+    }
+    try {
+      const target = ctx.target(entry.pick);
+      const github = deps.github(target.repo);
+      if (github === undefined) {
+        log.warn("fixer.gate.no_token", { tickId: tick.id, key: entry.key });
+        continue;
+      }
+      assertFixBranch(entry.branch, target.baseBranch);
+      const outcome = await watchOne(ctx, tick, entry, target, github);
+      results.push({ key: entry.key, outcome });
+      log.info("fixer.gate", { tickId: tick.id, key: entry.key, pr: entry.pr, outcome });
+    } catch (error) {
+      log.error("fixer.gate.failed", { tickId: tick.id, key: entry.key, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+    }
+  }
+  return json({ results });
+}
+
+/** The gate marker in the PR body, changed only when it differs. A body that cannot be written does not stop the watcher. */
+async function writeGate(ctx: StepContext, github: FixerGitHub, pull: PullRequest, marker: GateMarker): Promise<void> {
+  const current = readGateMarker(pull.body);
+  if (JSON.stringify(current) === JSON.stringify(marker)) {
+    return;
+  }
+  try {
+    await github.setBody(pull.number, withGateMarker(pull.body, marker));
+  } catch (error) {
+    ctx.log.warn("fixer.gate.body_failed", { pr: pull.number, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+  }
+}
+
+async function watchOne(ctx: StepContext, tick: FixerTickRef, entry: IssueState, target: FixerTarget, github: FixerGitHub): Promise<string> {
+  const { deps, state } = ctx;
+  const number = entry.pr ?? 0;
+  const pull = await github.getPull(number);
+  const attempt = Math.max(1, entry.attempts);
+
+  // A merge or close that already happened (by a person, or by an earlier run that died before it wrote the state).
+  if (pull.merged) {
+    const gatePassed = entry.gate?.result === "merging" || entry.gate?.result === "passed";
+    state.update(entry.key, {
+      status: "merged",
+      gate: { result: "passed", conditions: [] },
+      reasons: [...entry.reasons, gatePassed ? "merged, gate passed" : "merged by a person"],
+    });
+    await ctx.removeWorktree(target, entry.branch);
+    return "merged";
+  }
+  if (pull.state === "closed") {
+    const ours = entry.gate?.result === "closing";
+    state.update(entry.key, { status: ours ? "closed-needs-human" : "closed-by-human", reasons: [...entry.reasons, ours ? "closed by Night Shift" : "closed by a person"] });
+    await ctx.removeWorktree(target, entry.branch);
+    return ours ? "closed-needs-human" : "closed-by-human";
+  }
+  if (entry.status === "rejected") {
+    // The retry's checks failed: there is nothing to push, the first fix does not pass.
+    return closeForHuman(ctx, entry, pull, github, `the retry could not be completed (${oneLine(entry.reasons.at(-1) ?? "rejected").slice(0, 300)})`, entry.gate?.conditions ?? []);
+  }
+
+  const runs = await github.listCheckRuns(pull.headSha);
+  let sonar: GateStatus | undefined;
+  try {
+    sonar = await fetchGateStatus(deps.sonarFetch, target.sonarProject, number, deps.env.SONAR_TOKEN);
+  } catch (error) {
+    ctx.log.warn("fixer.gate.sonar_failed", { tickId: tick.id, key: entry.key, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+  }
+  const verdict = judge(runs, target.gateCheckName, sonar);
+
+  if (verdict.kind === "waiting") {
+    if (entry.gate?.result !== "waiting" || entry.gate.sha !== pull.headSha) {
+      state.update(entry.key, { gate: { result: "waiting", sha: pull.headSha, conditions: [] } });
+      await writeGate(ctx, github, pull, { result: "waiting", attempt, conditions: [] });
+    }
+    return "waiting for gate";
+  }
+
+  if (verdict.kind === "passed") {
+    if (!target.autoMerge) {
+      if (entry.gate?.result !== "ready" || entry.gate.sha !== pull.headSha) {
+        await github.addLabels(number, [READY_LABEL]);
+        state.update(entry.key, { gate: { result: "ready", sha: pull.headSha, conditions: [] } });
+        await writeGate(ctx, github, pull, { result: "ready", attempt, conditions: [] });
+      }
+      return "ready";
+    }
+    state.update(entry.key, { gate: { result: "merging", sha: pull.headSha, conditions: [] } });
+    await writeGate(ctx, github, pull, { result: "passed", attempt, conditions: [] });
+    const merged = await github.merge(number, { sha: pull.headSha });
+    if (!merged.merged) {
+      ctx.log.warn("fixer.gate.merge_refused", { tickId: tick.id, key: entry.key, pr: number });
+      return "merge refused";
+    }
+    state.update(entry.key, { status: "merged", gate: { result: "passed", sha: pull.headSha, conditions: [] }, reasons: [...entry.reasons, "merged, gate passed"] });
+    await ctx.removeWorktree(target, entry.branch);
+    return "merged";
+  }
+
+  // The gate or the tests failed.
+  const session = entry.sessions.at(-1);
+  if (entry.attempts < target.maxAttempts && session !== undefined) {
+    return retry(ctx, tick, entry, target, github, pull, verdict, session);
+  }
+  const times = entry.attempts <= 1 ? "" : entry.attempts === 2 ? " twice" : ` ${String(entry.attempts)} times`;
+  return closeForHuman(ctx, entry, pull, github, `the quality gate failed${times}: ${verdict.conditions.join("; ")}`, verdict.conditions);
+}
+
+async function closeForHuman(ctx: StepContext, entry: IssueState, pull: PullRequest, github: FixerGitHub, why: string, conditions: readonly string[]): Promise<string> {
+  const target = ctx.target(entry.pick);
+  const attempt = Math.max(1, entry.attempts);
+  const text = ctx.safe(why);
+  // Written before the act: a rerun that finds the PR closed knows Night Shift closed it.
+  ctx.state.update(entry.key, { gate: { result: "closing", conditions: [...conditions] } });
+  await github.close(pull.number, { body: withGateMarker(pull.body, { result: "closed", attempt, conditions: conditions.map((condition) => ctx.safe(condition)) }) });
+  await github.comment(pull.number, `Closed by Night Shift: ${text}. Needs a human.`);
+  ctx.state.update(entry.key, {
+    status: "closed-needs-human",
+    gate: { result: "closed", conditions: [...conditions] },
+    reasons: [...entry.reasons, oneLine(text).slice(0, 300)],
+  });
+  await ctx.removeWorktree(target, entry.branch);
+  return "closed-needs-human";
+}
+
+async function retry(
+  ctx: StepContext,
+  tick: FixerTickRef,
+  entry: IssueState,
+  target: FixerTarget,
+  github: FixerGitHub,
+  pull: PullRequest,
+  verdict: Verdict,
+  session: string,
+): Promise<string> {
+  const { deps, state, log } = ctx;
+  let sonarIssues: string[] = [];
+  try {
+    const found = await fetchPullRequestIssues(deps.sonarFetch, target.sonarProject, pull.number, deps.env.SONAR_TOKEN);
+    sonarIssues = found
+      .slice(0, 20)
+      .map((issue) => oneLine(`${issue.rule} ${fileOfComponent(issue.component)}${issue.line === undefined ? "" : `:${String(issue.line)}`}: ${issue.message}`));
+  } catch (error) {
+    log.warn("fixer.gate.sonar_issues_failed", { tickId: tick.id, key: entry.key, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+  }
+  const failed = verdict.conditions.join("; ");
+  const attempt = entry.attempts + 1;
+  const checks = verdict.failedChecks.map((run) => oneLine(`${run.name}: ${run.output ?? run.conclusion ?? "failed"}`));
+  const promptDir = join(deps.dataDir, "prompts");
+  mkdirSync(promptDir, { recursive: true });
+  const promptFile = join(promptDir, `${entry.branch.slice("night-shift/".length)}-attempt${String(attempt)}.md`);
+  writeFileSync(promptFile, ctx.safe(retryPromptFor({ attempt, failed: verdict.conditions, sonarIssues, checks }, target.testCommand)));
+
+  const worktree = await ctx.prepareRetryWorktree(target, entry.branch);
+  log.info("fixer.tirion.resuming", { tickId: tick.id, key: entry.key, branch: entry.branch, session, attempt });
+  const run = await deps.tirion("tirion", tirionArgs(promptFile, deps.config.tirion, session), {
+    cwd: worktree,
+    env: ctx.cleanEnv,
+    timeoutMs: (deps.config.tirion.timeoutSeconds + 120) * 1000,
+  });
+  const outcome = parseTirionResult(run.stdout, run.stderr);
+  log.info("fixer.tirion.finished", { tickId: tick.id, key: entry.key, code: run.code, status: outcome.status, session: outcome.sessionId, cost: outcome.cost, attempt });
+  const cost = entry.cost + outcome.cost;
+  if (run.code !== 0) {
+    state.update(entry.key, { attempts: attempt, cost });
+    const why = run.timedOut === true ? "tirion timed out" : `tirion exited with ${String(run.code)}`;
+    return closeForHuman(ctx, { ...entry, attempts: attempt }, pull, github, `the quality gate failed: ${failed}, and the retry did not run (${why})`, verdict.conditions);
+  }
+  const sessions = outcome.sessionId === undefined || entry.sessions.includes(outcome.sessionId) ? entry.sessions : [...entry.sessions, outcome.sessionId];
+  // Back to `fixed`, unchecked: the checker and the publisher below finish it, and do the same after a crash.
+  state.put({
+    ...without(entry, "checked"),
+    status: "fixed",
+    attempts: attempt,
+    sessions,
+    cost,
+    retry: { attempt, failed },
+    gate: { result: "retrying", conditions: verdict.conditions },
+  });
+  await writeGate(ctx, github, pull, { result: "retrying", attempt, conditions: verdict.conditions.map((condition) => ctx.safe(condition)) });
+  return "retrying";
 }
 
 // --- step 1: sonar-scout ---
@@ -473,7 +729,6 @@ async function checker(ctx: StepContext, tick: FixerTickRef, picks: readonly Fix
 export function prBody(entry: IssueState, pick: FixPick, target: FixerTarget): string {
   const checked = entry.checked;
   const session = entry.sessions.at(-1) ?? "unknown";
-  const marker = JSON.stringify({ issueKey: pick.key, rule: pick.rule, session, attempt: 1 }).replaceAll(">", "\\u003e");
   return [
     `## What SonarQube said`,
     ``,
@@ -495,9 +750,39 @@ export function prBody(entry: IssueState, pick: FixPick, target: FixerTarget): s
     ``,
     `Tirion session: \`${session}\`, cost: $${entry.cost.toFixed(2)}`,
     ``,
-    `<!-- night-shift-fix ${marker} -->`,
+    prMarkerLine({ issueKey: pick.key, rule: pick.rule, session, attempt: 1 }),
     ``,
   ].join("\n");
+}
+
+/** After a retry's push: say what happened on the same PR and hand it back to the gate watcher. */
+async function publishRetry(
+  ctx: StepContext,
+  tick: FixerTickRef,
+  entry: IssueState,
+  retryInfo: { attempt: number; failed: string },
+  github: FixerGitHub,
+  worktree: string,
+  sha: string,
+): Promise<void> {
+  const number = entry.pr ?? 0;
+  const pull = await github.getPull(number);
+  if (pull.state !== "open") {
+    ctx.state.update(entry.key, pull.merged ? { status: "merged", reasons: [...entry.reasons, "merged by a person"] } : { status: "closed-by-human", reasons: [...entry.reasons, "closed by a person"] });
+    return;
+  }
+  const names = (await ctx.gitOk(worktree, ["diff", "--name-only", "--no-renames", "HEAD~1", "HEAD"])).split("\n").filter((name) => name !== "");
+  const changed = names.length === 0 ? "Tirion changed the code" : `Tirion changed ${names.join(", ")}`;
+  await github.comment(number, `Attempt ${String(retryInfo.attempt)}: ${ctx.safe(retryInfo.failed)} → ${ctx.safe(changed)}`);
+  const session = entry.sessions.at(-1) ?? "unknown";
+  const body = withGateMarker(withPrMarker(pull.body, { attempt: retryInfo.attempt, session }), { result: "waiting", attempt: retryInfo.attempt, conditions: [] });
+  try {
+    await github.setBody(number, body);
+  } catch (error) {
+    ctx.log.warn("fixer.publish.body_failed", { tickId: tick.id, key: entry.key, error: ctx.safe(error instanceof Error ? error.message : String(error)) });
+  }
+  ctx.state.put({ ...without(entry, "retry"), status: "pr-open", gate: { result: "waiting", sha, conditions: [] } });
+  ctx.log.info("fixer.pr_retried", { tickId: tick.id, key: entry.key, pr: number, attempt: retryInfo.attempt, sha });
 }
 
 async function publisher(ctx: StepContext, tick: FixerTickRef, picks: readonly FixPick[]): Promise<JsonValue> {
@@ -505,7 +790,8 @@ async function publisher(ctx: StepContext, tick: FixerTickRef, picks: readonly F
   for (const pick of picks) {
     const target = ctx.target(pick);
     const branch = fixBranchOf(pick.key);
-    const subject = oneLine(`fix(sonar): ${pick.rule} in ${pick.file}`);
+    const retrying = state.get(pick.key)?.retry;
+    const subject = oneLine(`fix(sonar): ${pick.rule} in ${pick.file}${retrying === undefined ? "" : ` (attempt ${String(retrying.attempt)})`}`);
     if (deps.dryRun) {
       log.info("fixer.would_publish", { tickId: tick.id, key: pick.key, branch, base: target.baseBranch, title: subject });
       continue;
@@ -523,7 +809,8 @@ async function publisher(ctx: StepContext, tick: FixerTickRef, picks: readonly F
     const worktree = ctx.worktreeDir(target.repo, branch);
     try {
       const ahead = Number((await ctx.gitOk(worktree, ["rev-list", "--count", `origin/${target.baseBranch}..HEAD`])).trim());
-      if (!(ahead > 0)) {
+      const dirty = (await ctx.gitOk(worktree, ["status", "--porcelain"])).trim() !== "";
+      if (!(ahead > 0) || dirty) {
         const session = entry.sessions.at(-1) ?? "unknown";
         await ctx.gitOk(worktree, ["add", "-A"]);
         await ctx.gitOk(worktree, [
@@ -542,6 +829,10 @@ async function publisher(ctx: StepContext, tick: FixerTickRef, picks: readonly F
       }
       const sha = (await ctx.gitOk(worktree, ["rev-parse", "HEAD"])).trim();
       await ctx.gitOk(worktree, ["push", "origin", `refs/heads/${branch}:refs/heads/${branch}`], true);
+      if (entry.retry !== undefined && entry.pr !== undefined) {
+        await publishRetry(ctx, tick, entry, entry.retry, github, worktree, sha);
+        continue;
+      }
       const found = await github.listPullsByHead(branch, "open");
       const pull = found[0] ?? (await github.createPull({ title: subject, body: prBody(entry, pick, target), head: branch, base: target.baseBranch }));
       await github.addLabels(pull.number, [FIX_LABEL]);
@@ -590,6 +881,7 @@ export function buildFixer(deps: FixerDeps): FixerCrew {
   };
 
   const tools = {
+    [FIXER_STEPS.gateWatcher]: codeStep("watch_gate", "Merge, label, retry or close each open Fixer pull request by its quality gate.", (input) => gateWatcher(ctx, tickSchema.parse(input))),
     [FIXER_STEPS.scout]: codeStep("scout_sonar", "Find SonarQube issues the Fixer may work on.", (input) => scout(ctx, tickSchema.parse(input))),
     [FIXER_STEPS.worker]: codeStep("run_tirion", "Have Tirion fix each picked issue in its own worktree.", (input) => {
       const { tick, picks } = picksOf(input);
@@ -610,6 +902,7 @@ export function buildFixer(deps: FixerDeps): FixerCrew {
     name: "Night Shift Fixer tick",
     steps: [
       inputStep(INPUT),
+      toolStep(FIXER_STEPS.gateWatcher, tools[FIXER_STEPS.gateWatcher], { inputFrom: INPUT }),
       toolStep(FIXER_STEPS.scout, tools[FIXER_STEPS.scout], { inputFrom: INPUT }),
       toolStep(FIXER_STEPS.worker, tools[FIXER_STEPS.worker], { inputFrom: "nodes" }),
       toolStep(FIXER_STEPS.checker, tools[FIXER_STEPS.checker], { inputFrom: "nodes" }),
@@ -617,7 +910,8 @@ export function buildFixer(deps: FixerDeps): FixerCrew {
       outputStep(FINAL),
     ],
     edges: [
-      workflowEdge(INPUT, FIXER_STEPS.scout),
+      workflowEdge(INPUT, FIXER_STEPS.gateWatcher),
+      workflowEdge(FIXER_STEPS.gateWatcher, FIXER_STEPS.scout),
       workflowEdge(FIXER_STEPS.scout, FIXER_STEPS.worker),
       workflowEdge(FIXER_STEPS.worker, FIXER_STEPS.checker),
       workflowEdge(FIXER_STEPS.checker, FIXER_STEPS.publisher),

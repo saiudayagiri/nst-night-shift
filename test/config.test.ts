@@ -61,6 +61,7 @@ describe("parseConfig", () => {
       ...defaultPulse,
       urlClusters: {},
       issuesRepo,
+      fixerRepos: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],
@@ -336,6 +337,7 @@ describe("loadConfig", () => {
       },
       siteLabels: { "https://os.nstsdc.org": "Tracker", "https://cluster.nstsdc.org": "Pune dashboard", "https://memory.airis.org.in": "Team Memory" },
       issuesRepo,
+      fixerRepos: ["saiudayagiri/Open-Source-Tracker-NST"],
       tracker: { ...defaultTracker, cluster: "pune" },
       // The example names the cluster the tracker runs in, so a CronJob that is missing there is a finding.
       diagnostics: {
@@ -359,6 +361,7 @@ describe("loadConfig", () => {
       ...defaultPulse,
       urlClusters: {},
       issuesRepo,
+      fixerRepos: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],
@@ -384,6 +387,7 @@ describe("loadConfig", () => {
       ...defaultPulse,
       urlClusters: {},
       issuesRepo,
+      fixerRepos: [],
       tracker: defaultTracker,
       diagnostics: defaultDiagnostics,
       deployTargets: [trackerDeploy],

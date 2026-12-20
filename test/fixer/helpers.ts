@@ -43,16 +43,37 @@ export function issue(key: string, over: Partial<SonarIssue> & { file?: string }
   };
 }
 
-export function sonar(issues: SonarIssue[]): { fetch: SonarFetch; urls: string[] } {
+export interface FakeSonar {
+  fetch: SonarFetch;
+  urls: string[];
+  /** What `api/qualitygates/project_status` answers. */
+  gate: { status: string; conditions: { status: string; metricKey: string; comparator?: string; errorThreshold?: string; actualValue?: string }[] };
+  /** What `api/issues/search?pullRequest=` answers. */
+  prIssues: SonarIssue[];
+}
+
+export function sonar(issues: SonarIssue[]): FakeSonar {
   const urls: string[] = [];
-  const fetchFn: SonarFetch = (url) => {
-    urls.push(url);
-    const body = url.includes("/api/rules/show")
-      ? { rule: { name: "Unused locals", htmlDesc: "<p>Dead code is <b>bad</b>.</p>" } }
-      : { issues, paging: { total: issues.length } };
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  const fake: FakeSonar = {
+    urls,
+    gate: { status: "OK", conditions: [] },
+    prIssues: [],
+    fetch: (url) => {
+      urls.push(url);
+      let body: unknown;
+      if (url.includes("/api/rules/show")) {
+        body = { rule: { name: "Unused locals", htmlDesc: "<p>Dead code is <b>bad</b>.</p>" } };
+      } else if (url.includes("/api/qualitygates/project_status")) {
+        body = { projectStatus: fake.gate };
+      } else if (url.includes("pullRequest=")) {
+        body = { issues: fake.prIssues, paging: { total: fake.prIssues.length } };
+      } else {
+        body = { issues, paging: { total: issues.length } };
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    },
   };
-  return { fetch: fetchFn, urls };
+  return fake;
 }
 
 export interface Call {
@@ -67,6 +88,8 @@ export interface FakeExecOptions {
   numstat?: string;
   /** `git diff --name-only` text. */
   names?: string;
+  /** `git status --porcelain` text. Default: clean. */
+  status?: string;
   /** Make a command fail: the result for a call, or undefined to let it work. */
   fail?: (call: Call) => ExecResult | undefined;
 }
@@ -93,6 +116,8 @@ export function fakeExec(options: FakeExecOptions = {}): { exec: Exec; calls: Ca
         stdout = " app/x.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n";
       } else if (verb === "rev-list") {
         stdout = committed ? "1\n" : "0\n";
+      } else if (verb === "status") {
+        stdout = options.status ?? "";
       } else if (verb === "rev-parse") {
         stdout = "abc123def456\n";
       } else if (rest.includes("commit")) {
@@ -124,16 +149,30 @@ export function fakeTirion(cost = 0.42): { exec: Exec; calls: Call[] } {
 export interface FakeGitHub extends FixerGitHub {
   readonly pulls: PullRequest[];
   readonly writes: string[];
+  /** `#<number>: <text>`, one per comment. */
+  readonly comments: string[];
+  /** What `listCheckRuns` answers. */
+  runs: CheckRun[];
   failLabelsOnce: boolean;
 }
 
 export function fakeGitHub(): FakeGitHub {
   const pulls: PullRequest[] = [];
   const writes: string[] = [];
+  const comments: string[] = [];
+  const change = (number: number, patch: Partial<{ -readonly [K in keyof PullRequest]: PullRequest[K] }>): void => {
+    const index = pulls.findIndex((pull) => pull.number === number);
+    const current = pulls[index];
+    if (current !== undefined) {
+      pulls[index] = { ...current, ...patch };
+    }
+  };
   const fake: FakeGitHub = {
     repo: REPO,
     pulls,
     writes,
+    comments,
+    runs: [],
     failLabelsOnce: false,
     listPullsByHead: (branch) => Promise.resolve(pulls.filter((pull) => pull.head === branch && pull.state === "open")),
     createPull(pull) {
@@ -151,10 +190,26 @@ export function fakeGitHub(): FakeGitHub {
       writes.push(`labels ${String(number)} ${labels.join(",")}`);
       return Promise.resolve();
     },
-    comment: () => Promise.resolve(),
-    merge: () => Promise.resolve({ merged: true }),
-    close: () => Promise.resolve(),
-    listCheckRuns: () => Promise.resolve([] as CheckRun[]),
+    comment(number, body) {
+      comments.push(`#${String(number)}: ${body}`);
+      return Promise.resolve();
+    },
+    merge(number) {
+      writes.push(`merge ${String(number)}`);
+      change(number, { merged: true, state: "closed" });
+      return Promise.resolve({ merged: true });
+    },
+    close(number, options = {}) {
+      writes.push(`close ${String(number)}`);
+      change(number, { state: "closed", ...(options.body === undefined ? {} : { body: options.body }) });
+      return Promise.resolve();
+    },
+    setBody(number, body) {
+      writes.push(`body ${String(number)}`);
+      change(number, { body });
+      return Promise.resolve();
+    },
+    listCheckRuns: () => Promise.resolve(fake.runs),
   };
   return fake;
 }

@@ -44,6 +44,8 @@ data:
       - { name: memory-airis, label: Team Memory, url: "https://memory.airis.org.in", cluster: rishihood }
     repo: nst-sdc/Open-Source-Tracker-NST
     issuesRepo: saiudayagiri/nst-night-shift
+    # The fork where the Fixer (on the owner's Mac) opens `night-shift-fix` PRs: the report's "Fixer" section reads them from GitHub.
+    fixerRepos: [saiudayagiri/Open-Source-Tracker-NST]
     tracker:
       url: https://os.nstsdc.org
       cluster: pune

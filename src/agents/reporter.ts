@@ -7,7 +7,9 @@ import { deploysBetween, type DeployLine } from "../deploy-state.ts";
 import { journeyHost, journeyLines, percentile, readJourneys, slowestHour, type JourneyLine, type JourneySample, type SlowestHour } from "../journeys.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
+import { FIX_LABEL, readGateMarker, readPrMarker } from "../fixer/marker.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
+import type { FixerPull, FixerPullReader } from "../tools/github-read.ts";
 import { ClerkStateError, fileClerkStore, kindTitle, knownKinds, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, runbookOf, type ClerkState, type ClerkStore } from "./clerk.ts";
 
 /**
@@ -235,6 +237,46 @@ export interface Comparison {
 }
 
 /** Everything a report says, as plain JSON. Code computed every number in it. */
+/** What became of one Fixer pull request, from its labels, its state and the hidden markers in its body. */
+export type FixerOutcome = "merged" | "ready" | "waiting" | "needs-human" | "closed";
+
+export interface FixerLine {
+  /** `owner/name`. */
+  readonly repo: string;
+  readonly number: number;
+  readonly url: string;
+  readonly outcome: FixerOutcome;
+  /** The gate passed (a merge by a person says nothing about it: false). */
+  readonly gatePassed: boolean;
+  /** The SonarQube rule, `unknown` when the body has no marker. */
+  readonly rule: string;
+  /** The Tirion session id. */
+  readonly session: string;
+  readonly attempt: number;
+  /** The failed conditions of a PR that needs a human. */
+  readonly conditions: readonly string[];
+}
+
+export interface FixerFacts {
+  readonly lines: readonly FixerLine[];
+}
+
+/** The line for one pull request. A PR without the gate marker has not been judged yet: it waits. */
+export function fixerLineOf(repo: string, pull: FixerPull): FixerLine {
+  const marker = readPrMarker(pull.body);
+  const gate = readGateMarker(pull.body);
+  const base = { repo, number: pull.number, url: pull.url, rule: marker?.rule ?? "unknown", session: marker?.session ?? "unknown", attempt: gate?.attempt ?? marker?.attempt ?? 1 };
+  if (pull.accepted) {
+    return { ...base, outcome: "merged", gatePassed: gate?.result === "passed" || gate?.result === "ready", conditions: [] };
+  }
+  if (pull.state === "closed") {
+    return gate?.result === "closed"
+      ? { ...base, outcome: "needs-human", gatePassed: false, conditions: gate.conditions }
+      : { ...base, outcome: "closed", gatePassed: false, conditions: [] };
+  }
+  return { ...base, outcome: gate?.result === "ready" ? "ready" : "waiting", gatePassed: gate?.result === "ready", conditions: [] };
+}
+
 export interface NightFacts {
   readonly date: string;
   readonly from: string;
@@ -267,6 +309,8 @@ export interface NightFacts {
   readonly incidents: readonly Incident[];
   /** Against the report before this one. Undefined when there is none. */
   readonly comparison?: Comparison | undefined;
+  /** The Fixer's pull requests updated in the window. Undefined when there were none. */
+  readonly fixer?: FixerFacts | undefined;
 }
 
 // --- reading the run log ---
@@ -1260,9 +1304,58 @@ function link(issue: IssueLink): string {
 
 const STATUS_MARK: Readonly<Record<Status, string>> = { ok: "✅", warn: "⚠️", down: "❌" };
 
-/** `Tracker ⚠️ slow 3h · Pune cluster ✅ · Team Memory ❌ down all night`. */
+function fixerCount(fixer: FixerFacts, ...outcomes: FixerOutcome[]): number {
+  return fixer.lines.filter((line) => outcomes.includes(line.outcome)).length;
+}
+
+/** `Fixer ✅ 2 merged · ⚠️ 1 needs a human`: only the parts that are not zero. */
+function fixerStatus(fixer: FixerFacts): string | undefined {
+  const parts = [
+    ...(fixerCount(fixer, "merged") > 0 ? [`✅ ${String(fixerCount(fixer, "merged"))} merged`] : []),
+    ...(fixerCount(fixer, "needs-human") > 0 ? [`⚠️ ${String(fixerCount(fixer, "needs-human"))} needs a human`] : []),
+    ...(fixerCount(fixer, "waiting", "ready") > 0 ? [`⏳ ${String(fixerCount(fixer, "waiting", "ready"))} waiting`] : []),
+  ];
+  return parts.length === 0 ? undefined : `Fixer ${parts.join(" · ")}`;
+}
+
+/** `Tracker ⚠️ slow 3h · Pune cluster ✅ · Team Memory ❌ down all night`, and the Fixer's part when it had pull requests. */
 function statusRow(facts: NightFacts): string {
-  return facts.systems.map((system) => `${system.name} ${STATUS_MARK[system.status]}${system.note === "" ? "" : ` ${system.note}`}`).join(" · ");
+  const systems = facts.systems.map((system) => `${system.name} ${STATUS_MARK[system.status]}${system.note === "" ? "" : ` ${system.note}`}`);
+  const fixer = facts.fixer === undefined ? undefined : fixerStatus(facts.fixer);
+  return [...systems, ...(fixer === undefined ? [] : [fixer])].join(" · ");
+}
+
+const FIXER_GROUPS: readonly { outcome: FixerOutcome; mark: string; title: string }[] = [
+  { outcome: "needs-human", mark: "⚠️", title: "Closed, needs a human" },
+  { outcome: "merged", mark: "✅", title: "Merged" },
+  { outcome: "ready", mark: "👀", title: "Ready, gate passed (merge it by hand)" },
+  { outcome: "waiting", mark: "⏳", title: "Waiting for the gate" },
+  { outcome: "closed", mark: "➖", title: "Closed by a person" },
+];
+
+/** The "Fixer" section: totals, then one line per pull request with its rule, Tirion session and link. Empty without pull requests. */
+function fixerSection(facts: NightFacts): string[] {
+  const { fixer } = facts;
+  if (fixer === undefined || fixer.lines.length === 0) {
+    return [];
+  }
+  const totals = [
+    `${String(fixerCount(fixer, "merged"))} merged`,
+    `${String(fixerCount(fixer, "waiting", "ready"))} waiting for the gate`,
+    `${String(fixerCount(fixer, "needs-human"))} needs a human`,
+    ...(fixerCount(fixer, "closed") > 0 ? [`${String(fixerCount(fixer, "closed"))} closed by a person`] : []),
+  ];
+  const lines = FIXER_GROUPS.flatMap((group) =>
+    fixer.lines
+      .filter((line) => line.outcome === group.outcome)
+      .map((line) => {
+        const gate = line.outcome === "merged" ? (line.gatePassed ? ", gate passed" : ", by a person") : "";
+        const failed = line.conditions.length === 0 ? "" : `. Failed: ${line.conditions.map(code).join(", ")}`;
+        const attempt = line.attempt > 1 ? `, attempt ${String(line.attempt)}` : "";
+        return `- ${group.mark} ${group.title}${gate}: [${line.repo}#${String(line.number)}](${line.url}), rule ${code(line.rule)}, Tirion session ${code(line.session)}${attempt}${failed}`;
+      }),
+  );
+  return ["## Fixer", "", `Totals: ${totals.join(" · ")}`, "", ...lines, ""];
 }
 
 /** The (at most three) open root problems to deal with first, each with why and a first step. */
@@ -1544,6 +1637,7 @@ export function renderReport(facts: NightFacts, summary: string): string {
     "## Systems",
     "",
     ...(sections.length === 0 ? ["Nothing was measured in this window.", ""] : sections),
+    ...fixerSection(facts),
     "## Compared with last night",
     "",
     ...comparisonLines(facts),
@@ -1703,6 +1797,8 @@ export interface ReporterDeps extends FactsSources {
   readonly summarize?: ((prompt: string) => Promise<string | undefined>) | undefined;
   /** Default: `fileReporterStore(dataDir)`. */
   readonly store?: ReporterStore;
+  /** The reader of a Fixer repository (`config.fixerRepos`). Undefined, or no reader for a repo: that repo is left out. */
+  readonly fixerReader?: ((repo: string) => FixerPullReader | undefined) | undefined;
 }
 
 export interface ReportOptions {
@@ -1727,6 +1823,32 @@ export interface ReportResult {
   readonly comment?: string;
   /** A code such as `HTTP 502`, when the outcome is `not-posted`. */
   readonly error?: string;
+}
+
+/** The Fixer's pull requests updated in the window, read from GitHub alone. A repo that cannot be read is logged and left out. */
+async function readFixer(request: ReportRequest, deps: ReporterDeps): Promise<FixerFacts | undefined> {
+  if (deps.fixerReader === undefined) {
+    return undefined;
+  }
+  const to = Date.parse(request.to);
+  const lines: FixerLine[] = [];
+  for (const repo of deps.config.fixerRepos) {
+    const reader = deps.fixerReader(repo);
+    if (reader === undefined) {
+      deps.log.warn("reporter.fixer_unreadable", { repo, reason: "no token" });
+      continue;
+    }
+    try {
+      const pulls = await reader.listLabelledPulls(FIX_LABEL, new Date(request.from));
+      lines.push(...pulls.filter((pull) => Date.parse(pull.updatedAt) <= to).map((pull) => fixerLineOf(repo, pull)));
+    } catch (error) {
+      if (!(error instanceof GitHubError)) {
+        throw error;
+      }
+      deps.log.warn("reporter.fixer_unreadable", { repo, route: error.route, reason: error.reason });
+    }
+  }
+  return lines.length === 0 ? undefined : { lines: lines.toSorted((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number) };
 }
 
 /** The text of the "Morning report" issue. Its last line is the marker the issue is found by. */
@@ -1823,7 +1945,8 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
   if (text === undefined) {
     const facts = gatherFacts(request, deps);
     const summary = await writeSummary(facts, deps);
-    text = renderReport(facts, summary.text);
+    const fixer = await readFixer(request, deps);
+    text = renderReport(fixer === undefined ? facts : { ...facts, fixer }, summary.text);
     written = { summary: summary.source, ...(summary.reason === undefined ? {} : { summaryReason: summary.reason }) };
     if (!preview) {
       // The summary for the next report to compare with goes first: the .md is what says the report is whole.

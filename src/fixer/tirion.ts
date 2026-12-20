@@ -30,8 +30,9 @@ export function promptFor(pick: FixPick, testCommand: string | undefined): strin
 }
 
 /** The arguments of `tirion` for one fix. The prompt file is passed as `@file`. */
-export function tirionArgs(promptFile: string, tirion: FixerConfig["tirion"]): string[] {
+export function tirionArgs(promptFile: string, tirion: FixerConfig["tirion"], resume?: string): string[] {
   return [
+    ...(resume === undefined ? [] : ["--resume", resume]),
     "--prompt",
     `@${promptFile}`,
     "--access",
@@ -99,4 +100,41 @@ export function parseTirionResult(stdout: string, stderr: string): TirionOutcome
     status: parsed?.outcome?.status,
     cost: nested ?? parsed?.cost_usd ?? parsed?.usage?.cost_usd ?? costFromStderr(stderr) ?? 0,
   };
+}
+
+export interface RetryFeedback {
+  readonly attempt: number;
+  readonly failed: readonly string[];
+  /** New SonarQube issues on the pull request, one line each. */
+  readonly sonarIssues: readonly string[];
+  /** The failing checks' titles and summaries. */
+  readonly checks: readonly string[];
+}
+
+/** What a resumed Tirion session is told after the pull request failed its gate or tests. */
+export function retryPromptFor(feedback: RetryFeedback, testCommand: string | undefined): string {
+  const list = (items: readonly string[], none: string): string[] => (items.length === 0 ? [none] : items.map((item) => `- ${item}`));
+  return [
+    `# Attempt ${String(feedback.attempt)}: your pull request did not pass`,
+    ``,
+    `You fixed a SonarQube issue and opened a pull request. It failed:`,
+    ``,
+    ...list(feedback.failed, "(no detail)"),
+    ``,
+    `## New SonarQube issues on the pull request`,
+    ``,
+    ...list(feedback.sonarIssues, "(none reported)"),
+    ``,
+    `## Failing checks`,
+    ``,
+    ...list(feedback.checks, "(none reported)"),
+    ``,
+    `## Instructions`,
+    ``,
+    `- Change the code so the quality gate and the checks pass. Keep the original fix; touch as little as you can.`,
+    `- Keep the behaviour of the code exactly as it is. Do not refactor, rename or reformat anything else.`,
+    testCommand === undefined ? `- Check your change before you finish.` : `- Run the test command \`${testCommand}\` and make sure it passes.`,
+    `- Do NOT commit and do not create branches. Leave your change in the working tree.`,
+    ``,
+  ].join("\n");
 }

@@ -24,7 +24,7 @@ describe("the fixer GitHub writer", () => {
       createPull: { method: "POST", path: "/repos/{owner}/{repo}/pulls", write: true },
       listPulls: { method: "GET", path: "/repos/{owner}/{repo}/pulls", write: false },
       getPull: { method: "GET", path: "/repos/{owner}/{repo}/pulls/{number}", write: false },
-      closePull: { method: "PATCH", path: "/repos/{owner}/{repo}/pulls/{number}", write: true },
+      updatePull: { method: "PATCH", path: "/repos/{owner}/{repo}/pulls/{number}", write: true },
       mergePull: { method: "PUT", path: "/repos/{owner}/{repo}/pulls/{number}/merge", write: true },
       addLabels: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/labels", write: true },
       createComment: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: true },

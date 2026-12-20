@@ -7,7 +7,7 @@ import { z } from "zod";
  * the steps go by when a tick is resumed, and what part 2 (gate watcher, retry, merge, report) reads.
  */
 
-export const ISSUE_STATUSES = ["picked", "fixed", "rejected", "pr-open", "merged", "closed-needs-human"] as const;
+export const ISSUE_STATUSES = ["picked", "fixed", "rejected", "pr-open", "merged", "closed-needs-human", "closed-by-human"] as const;
 
 export const pickSchema = z.object({
   key: z.string(),
@@ -43,6 +43,16 @@ const issueStateSchema = z.object({
     .object({ files: z.array(z.string()), lines: z.int(), diffstat: z.string(), lint: z.string(), test: z.string() })
     .optional(),
   tirionStatus: z.string().optional(),
+  /** What the gate watcher saw last. `closing` and `merging` are written before the act, so a rerun knows who closed or merged the PR. */
+  gate: z
+    .object({
+      result: z.enum(["waiting", "ready", "passed", "retrying", "merging", "closing", "closed"]),
+      sha: z.string().optional(),
+      conditions: z.array(z.string()).default([]),
+    })
+    .optional(),
+  /** Set while a retry is in progress: the new commit is not pushed yet. */
+  retry: z.object({ attempt: z.int(), failed: z.string() }).optional(),
 });
 
 export type IssueState = z.infer<typeof issueStateSchema>;

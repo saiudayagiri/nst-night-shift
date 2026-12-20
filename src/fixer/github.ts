@@ -11,7 +11,7 @@ export const FIXER_GITHUB_ROUTES = {
   createPull: { method: "POST", path: "/repos/{owner}/{repo}/pulls", write: true },
   listPulls: { method: "GET", path: "/repos/{owner}/{repo}/pulls", write: false },
   getPull: { method: "GET", path: "/repos/{owner}/{repo}/pulls/{number}", write: false },
-  closePull: { method: "PATCH", path: "/repos/{owner}/{repo}/pulls/{number}", write: true },
+  updatePull: { method: "PATCH", path: "/repos/{owner}/{repo}/pulls/{number}", write: true },
   mergePull: { method: "PUT", path: "/repos/{owner}/{repo}/pulls/{number}/merge", write: true },
   addLabels: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/labels", write: true },
   createComment: { method: "POST", path: "/repos/{owner}/{repo}/issues/{number}/comments", write: true },
@@ -34,6 +34,8 @@ export interface CheckRun {
   readonly name: string;
   readonly status: string;
   readonly conclusion: string | null;
+  /** The title and summary the check wrote, when it did. */
+  readonly output?: string;
 }
 
 export interface FixerGitHub {
@@ -47,7 +49,10 @@ export interface FixerGitHub {
   comment(number: number, body: string): Promise<void>;
   /** Squash-merges. `sha` makes GitHub refuse when the head moved. */
   merge(number: number, options?: { sha?: string }): Promise<{ merged: boolean }>;
-  close(number: number): Promise<void>;
+  /** Closes the pull request, and changes its body in the same request when `body` is given. */
+  close(number: number, options?: { body?: string }): Promise<void>;
+  /** Changes the body (the hidden gate marker). */
+  setBody(number: number, body: string): Promise<void>;
   listCheckRuns(ref: string): Promise<CheckRun[]>;
 }
 
@@ -62,7 +67,12 @@ const pullSchema = z.object({
 });
 
 const checkRunsSchema = z.object({
-  check_runs: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable() })),
+  check_runs: z.array(z.object({
+      name: z.string(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+      output: z.object({ title: z.string().nullish(), summary: z.string().nullish() }).nullish(),
+    })),
 });
 
 function toPull(raw: z.infer<typeof pullSchema>): PullRequest {
@@ -75,6 +85,14 @@ function toPull(raw: z.infer<typeof pullSchema>): PullRequest {
     headSha: raw.head.sha,
     body: raw.body ?? "",
   };
+}
+
+function outputOf(output: { title?: string | null | undefined; summary?: string | null | undefined } | null | undefined): { output?: string } {
+  const text = [output?.title, output?.summary]
+    .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+    .join(": ")
+    .slice(0, 1500);
+  return text === "" ? {} : { output: text };
 }
 
 function numberParam(route: Route, number: number): string {
@@ -116,8 +134,14 @@ export function githubFixer(options: GitHubTransportOptions): FixerGitHub {
       });
       return { merged: status === 200 };
     },
-    async close(number) {
-      await send("closePull", { param: numberParam("closePull", number), body: { state: "closed" } });
+    async close(number, closeOptions = {}) {
+      await send("updatePull", {
+        param: numberParam("updatePull", number),
+        body: { state: "closed", ...(closeOptions.body === undefined ? {} : { body: closeOptions.body }) },
+      });
+    },
+    async setBody(number, body) {
+      await send("updatePull", { param: numberParam("updatePull", number), body: { body } });
     },
     async listCheckRuns(ref) {
       const { data } = await send("listCheckRuns", { param: ref, query: { per_page: "100" } });
@@ -125,6 +149,7 @@ export function githubFixer(options: GitHubTransportOptions): FixerGitHub {
         name: run.name,
         status: run.status,
         conclusion: run.conclusion,
+        ...outputOf(run.output),
       }));
     },
   };

@@ -279,6 +279,11 @@ const configShape = z.strictObject({
    * repo, not the tracker: filing there waits for a maintainer's OK (docs/PLAN.md, hard limit 2).
    */
   issuesRepo: z.string().regex(REPO, "expected owner/name").default("saiudayagiri/nst-night-shift"),
+  /**
+   * The repositories where the Fixer opens its `night-shift-fix` pull requests (`owner/name`). The morning
+   * report lists them in a "Fixer" section, read from GitHub alone. `[]`: no section.
+   */
+  fixerRepos: z.array(z.string().regex(REPO, "expected owner/name")).default([]),
   tracker: trackerSchema.prefault({}),
   diagnostics: diagnosticsSchema.prefault({}),
   /**

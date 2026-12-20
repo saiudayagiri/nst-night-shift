@@ -55,8 +55,12 @@ const targetSchema = z.strictObject({
   maxLinesChanged: z.int().min(1).default(150),
   maxEffortMinutes: z.int().min(1).default(30),
   ruleDenylist: z.array(z.string().trim().min(1)).default([...DEFAULT_RULE_DENYLIST]),
-  /** Used by part 2 (the gate watcher). Off unless asked for. */
+  /** The gate watcher squash-merges a PR whose gate and checks passed. Off: it labels the PR `night-shift-fix:ready`. */
   autoMerge: z.boolean().default(false),
+  /** The name of the check run of the SonarQube workflow job (it fails when the gate fails). */
+  gateCheckName: z.string().trim().min(1).default("SonarQube"),
+  /** How often one issue is worked on: the first fix and the retries after a failed gate. At most 2 (the tick gives up at 3). */
+  maxAttempts: z.int().min(1).max(2).default(2),
 });
 
 const tirionSchema = z.strictObject({

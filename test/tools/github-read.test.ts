@@ -521,7 +521,7 @@ describe("githubReader over the real fetch", () => {
 describe("GET-only guard on src/tools/github-read.ts", () => {
   /** A method or a verb that changes something on GitHub, anywhere in a word. Strict enough to reject `Array.push`. */
   const forbiddenWord =
-    /\w*(?:post|patch|delete|merge|push|fork|transfer|dispatch|upload|rerun|cancel|approve|dismiss)\w*|\bput\b/gi;
+    /\w*(?:post|patch|delete|merge(?!d_at\b)|push|fork|transfer|dispatch|upload|rerun|cancel|approve|dismiss)\w*|\bput\b/gi;
   /** Any path under a pull request, a run or an alert that acts on it, and any path outside the three resources. */
   const forbiddenPath =
     /\/(merge|update-branch|requested_reviewers|comments|dismissals|events|rerun|rerun-failed-jobs|cancel|force-cancel|approve|dispatches|artifacts|secrets|variables|issues|labels|git|branches|releases|hooks|keys|collaborators)\b/gi;

@@ -141,6 +141,29 @@ export type DependabotAnswer =
     }
   | { readonly readable: false; readonly reason: string };
 
+/** A pull request the Fixer opened, as the morning report sees it. */
+export interface FixerPull {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly state: "open" | "closed";
+  /** A closed pull request that was taken into the base branch. */
+  readonly accepted: boolean;
+  /** The text of the body, where the Fixer's hidden markers are. */
+  readonly body: string;
+  readonly labels: string[];
+  /** ISO time of the last change. */
+  readonly updatedAt: string;
+}
+
+/** The only read of the Fixer repositories: their pull requests with one label, changed since a time. */
+export interface FixerPullReader {
+  /** `owner/name`. */
+  readonly repo: string;
+  /** Pull requests of any state that carry `label` and were updated at or after `since`, newest change first. */
+  listLabelledPulls(label: string, since: Date): Promise<FixerPull[]>;
+}
+
 /** The only GitHub calls Night Shift makes about the tracker repo. All of them read. */
 export interface RepoReader {
   /** `owner/name`. */
@@ -180,6 +203,17 @@ const pullSchema = z.object({
   draft: z.boolean().nullish(),
   created_at: z.string(),
   user: account,
+});
+
+const fixerPullSchema = z.object({
+  number: z.int().positive(),
+  title: z.string(),
+  html_url: z.string(),
+  state: z.enum(["open", "closed"]),
+  body: z.string().nullish(),
+  updated_at: z.string(),
+  merged_at: z.string().nullish(),
+  labels: z.array(z.object({ name: z.string() })).default([]),
 });
 
 const reviewSchema = z.object({ state: z.string(), user: account });
@@ -251,7 +285,7 @@ export function getOnly(doFetch: GitHubFetch): GitHubFetch {
 // --- the client ---
 
 /** The read-only REST client. Tests pass `fetch`; everything else has a default. */
-export function githubReader(options: GitHubReaderOptions): RepoReader {
+export function githubReader(options: GitHubReaderOptions): RepoReader & FixerPullReader {
   const { maxPages = 10, ...transportOptions } = options;
   const { repo, send, rateLimit } = githubTransport(GITHUB_READ_ROUTES, {
     ...transportOptions,
@@ -259,8 +293,44 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
     userAgent: USER_AGENT,
   });
 
+  /** The one place the pull request list is asked for. */
+  async function pullsPage(query: Record<string, string>): Promise<unknown> {
+    const { data } = await send("listPulls", { query });
+    return data;
+  }
+
   return {
     repo,
+
+    async listLabelledPulls(label, since) {
+      let found: FixerPull[] = [];
+      for (let page = 1; ; page += 1) {
+        if (page > maxPages) {
+          throw new GitHubError("listPulls", `more than ${String(maxPages * PER_PAGE)} pull requests changed`);
+        }
+        const data = await pullsPage({ state: "all", sort: "updated", direction: "desc", per_page: String(PER_PAGE), page: String(page) });
+        const raw = parseAnswer("listPulls", z.array(fixerPullSchema), data);
+        found = [
+          ...found,
+          ...raw
+            .filter((pull) => Date.parse(pull.updated_at) >= since.getTime() && pull.labels.some((entry) => entry.name === label))
+            .map((pull) => ({
+              number: pull.number,
+              title: pull.title,
+              url: pull.html_url,
+              state: pull.state,
+              accepted: pull.merged_at !== undefined && pull.merged_at !== null,
+              body: pull.body ?? "",
+              labels: pull.labels.map((entry) => entry.name),
+              updatedAt: pull.updated_at,
+            })),
+        ];
+        const oldest = raw.at(-1);
+        if (raw.length < PER_PAGE || (oldest !== undefined && Date.parse(oldest.updated_at) < since.getTime())) {
+          return found;
+        }
+      }
+    },
 
     async listOpenPulls() {
       let pulls: PullRequest[] = [];
@@ -268,9 +338,7 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
         if (page > maxPages) {
           throw new GitHubError("listPulls", `more than ${String(maxPages * PER_PAGE)} open pull requests`);
         }
-        const { data } = await send("listPulls", {
-          query: { state: "open", sort: "created", direction: "asc", per_page: String(PER_PAGE), page: String(page) },
-        });
+        const data = await pullsPage({ state: "open", sort: "created", direction: "asc", per_page: String(PER_PAGE), page: String(page) });
         const raw = parseAnswer("listPulls", z.array(pullSchema), data);
         pulls = [
           ...pulls,
@@ -408,7 +476,7 @@ export function githubReader(options: GitHubReaderOptions): RepoReader {
 export function githubReaderFromEnv(
   repo: string,
   options: Omit<GitHubReaderOptions, "repo" | "token"> & { readonly env?: Readonly<Record<string, string | undefined>> } = {},
-): RepoReader | undefined {
+): (RepoReader & FixerPullReader) | undefined {
   const { env = process.env, ...rest } = options;
   const token = [env.GITHUB_READ_TOKEN, env.GITHUB_TOKEN].map((value) => value?.trim()).find((value) => value !== undefined && value !== "");
   return token === undefined ? undefined : githubReader({ ...rest, repo, token });

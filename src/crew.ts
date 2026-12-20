@@ -44,7 +44,7 @@ import { createRunLog, defaultDataDir, type RunLog } from "./log.ts";
 import { inQuietHours } from "./schedule.ts";
 import type { TickRef } from "./ticks.ts";
 import { githubIssuesFromEnv, type GitHubIssues } from "./tools/github.ts";
-import { githubReaderFromEnv, type RepoReader } from "./tools/github-read.ts";
+import { githubReaderFromEnv, type FixerPullReader, type RepoReader } from "./tools/github-read.ts";
 import { clusterReaderFromKubeconfig, type ClusterReader, type RawPod } from "./tools/k8s.ts";
 import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/runner.ts";
 
@@ -321,6 +321,8 @@ export interface CrewOptions {
   readonly repoReader?: RepoReader | undefined;
   /** Default: the global `fetch`. */
   readonly trackerFetch?: TrackerFetch;
+  /** The reader of a Fixer repository (`config.fixerRepos`), for the report's Fixer section. Undefined: no section. */
+  readonly fixerReader?: ((repo: string) => FixerPullReader | undefined) | undefined;
   /** The Clerk's GitHub client. Undefined: a dry run, the Clerk logs what it would do and sends nothing. */
   readonly github?: GitHubIssues | undefined;
   /** Default: `fileClerkStore(dataDir)`. */
@@ -380,6 +382,7 @@ export function crewFromEnv(
     model: modelFromEnv(env),
     modelTimeoutMs: modelTimeoutMs(env),
     repoReader: githubReaderFromEnv(config.repo, { env }),
+    fixerReader: (repo) => githubReaderFromEnv(repo, { env }),
     userRunWebhook: setting(env.USER_RUN_WEBHOOK_URL),
     // A dry run has no client for the issues, whatever the environment holds.
     github: options.dryRun === true ? undefined : githubIssuesFromEnv(config.issuesRepo, { env }),
@@ -676,7 +679,7 @@ export function buildCrew(options: CrewOptions): Crew {
     runReport(request, reportOptions) {
       return runReporter(
         request,
-        { config, dataDir, log, history, clerkStore, github: options.github, summarize: options.model === undefined ? undefined : summarize },
+        { config, dataDir, log, history, clerkStore, github: options.github, fixerReader: options.fixerReader, summarize: options.model === undefined ? undefined : summarize },
         reportOptions,
       );
     },

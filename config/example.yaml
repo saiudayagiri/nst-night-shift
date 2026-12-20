@@ -66,6 +66,11 @@ issuesRepo: saiudayagiri/nst-night-shift
 # GITHUB_TOKEN must then be a fine-grained token with resource owner nst-sdc, repository
 # Open-Source-Tracker-NST only, and the Issues permission read and write. The org may need to approve it.
 
+# Optional. Repositories where the Fixer crew (src/fixer/, runs on the owner's Mac) opens `night-shift-fix` pull requests.
+# The morning report lists them in a "Fixer" section, read from GitHub alone (public repos need no extra token). Default: none.
+fixerRepos:
+  - saiudayagiri/Open-Source-Tracker-NST
+
 # Optional. The tracker whose leaderboard cache is checked, and the periods to check. These are the defaults.
 # Night Shift only reads it: GET /api/health and GET /api/refresh?period=<period>, never anything else.
 tracker:
