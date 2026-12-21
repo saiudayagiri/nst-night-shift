@@ -882,6 +882,21 @@ export function kindTitle(kind: string): string {
   return TITLES.get(kind) ?? kind;
 }
 
+/** The "What is wrong" text. A grouped root says what it covers, not what one member would. */
+function whatIsWrong(finding: Finding): string {
+  if (isGroupRoot(finding)) {
+    const nodes = finding.kind === "volume-mount-failed" ? groupedNodeCount(finding) : undefined;
+    if (nodes !== undefined) {
+      return `Pods on ${String(nodes)} nodes cannot mount (or attach) their volumes, so they sit in ContainerCreating or Init and do not start. When several nodes fail at once, look at the storage system (Longhorn) first, not at one node.`;
+    }
+    const host = /^site\/([^/]+)$/.exec(finding.subject)?.[1];
+    if (host !== undefined) {
+      return `Several related problems on ${code(host)} at once; the worst is ${code(finding.kind)}. ${WHAT_IS_WRONG.get(finding.kind) ?? ""}`.trim();
+    }
+  }
+  return WHAT_IS_WRONG.get(finding.kind) ?? `The ${code(finding.kind)} check found a problem.`;
+}
+
 /** An issue's title. It never changes while the issue is open, so it holds nothing that moves. */
 function issueTitle(finding: Finding): string {
   const nodes = finding.kind === "volume-mount-failed" && isGroupRoot(finding) ? groupedNodeCount(finding) : undefined;
@@ -977,7 +992,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
         ];
 
   const visible = [
-    `**What is wrong:** ${WHAT_IS_WRONG.get(finding.kind) ?? `The ${code(finding.kind)} check found a problem.`}`,
+    `**What is wrong:** ${whatIsWrong(finding)}`,
     "",
     `**Where:** ${whereOf(finding, target, options.issuesRepo)}`,
     "",
@@ -1215,6 +1230,20 @@ function linkedFindings(findings: readonly Finding[]): { linkedTo: Map<string, F
   return { linkedTo, affected };
 }
 
+const SITE_TITLES: readonly string[] = ["site-down", "no-backend", "site-flapping", "slow-request"].map((kind) => TITLES.get(kind) ?? kind);
+
+/** The site-health root of this tick that an open issue of a site symptom (found by its title) belongs to. */
+function siteRootOfIssue(issue: Pick<Issue, "title">, marker: IssueMarker | undefined, roots: ReadonlyMap<string, Finding>): Finding | undefined {
+  if (marker === undefined || roots.size === 0) {
+    return undefined;
+  }
+  const match = /^(.+?): (?:site|host)\/([^/?\s]+)\S* \(/.exec(issue.title);
+  if (match?.[1] === undefined || match[2] === undefined || !SITE_TITLES.includes(match[1])) {
+    return undefined;
+  }
+  return roots.get(JSON.stringify([marker.scope, match[2]]));
+}
+
 function dryRun(tick: ClerkTick, deps: ClerkDeps, all: readonly Finding[], log: ClerkLog): ClerkResult {
   // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
   const present = new Map(all.map((finding) => [finding.fingerprint, finding]));
@@ -1342,8 +1371,23 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const relatedOf = (finding: Finding): RelatedIssue[] =>
     relatedIssues(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
+  // The site-health roots of this tick by scope and host.
+  const siteRoots = new Map<string, Finding>();
+  for (const found of findings) {
+    const host = isGroupRoot(found) ? /^site\/([^/]+)$/.exec(found.subject)?.[1] : undefined;
+    if (host !== undefined) {
+      siteRoots.set(JSON.stringify([found.cluster, host]), found);
+    }
+  }
+
   /** The open issues a grouped root replaces: those of its symptoms, and what its own issue already says. */
   const replacedBy = new Map<string, Issue[]>();
+  for (const [fingerprint, [first]] of tracked) {
+    const root = first === undefined || present.has(fingerprint) ? undefined : siteRootOfIssue(first.issue, first.marker, siteRoots);
+    if (first !== undefined && root !== undefined) {
+      replacedBy.set(root.fingerprint, [...(replacedBy.get(root.fingerprint) ?? []), first.issue]);
+    }
+  }
   for (const [symptom, root] of linkedTo) {
     const old = tracked.get(symptom)?.[0]?.issue;
     if (old !== undefined && isGroupRoot(root)) {
@@ -1407,7 +1451,9 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
 
     // A finding linked to another one of this tick has no issue of its own: an old one is closed, pointing at the root's.
-    const linkedRoot = linkedTo.get(fingerprint);
+    // An issue whose own finding is gone, but whose host now has a site-health root, is a symptom of it too:
+    // the problem has not gone, the root tells it.
+    const linkedRoot = linkedTo.get(fingerprint) ?? (finding === undefined ? siteRootOfIssue(issue, marker, siteRoots) : undefined);
     if (linkedRoot !== undefined) {
       const rootNumber = tracked.get(linkedRoot.fingerprint)?.[0]?.issue.number;
       openIssues[fingerprint] = openIssue(issue, marker?.severity, marker?.since ?? issue.createdAt, linkedRoot.fingerprint, issue.labels.includes(ACK_LABEL));

@@ -1822,6 +1822,8 @@ describe("runClerk: grouped roots (21 Dec)", () => {
     expect(api.issues[0]?.title).toBe("Volumes cannot be mounted on 5 nodes (pune)");
     const body = visible(issue(1).body);
     expect(body).toContain("nst-n7: 3 pods, 40 failures");
+    expect(body).toContain("**What is wrong:** Pods on 5 nodes cannot mount (or attach) their volumes, so they sit in ContainerCreating or Init and do not start. When several nodes fail at once, look at the storage system (Longhorn) first, not at one node.");
+    expect(body).not.toContain("on one node");
     expect(body).toContain("**Also affected**");
     expect(body).toContain("longhorn-system get volumes.longhorn.io");
 
@@ -1845,3 +1847,73 @@ describe("runClerk: grouped roots (21 Dec)", () => {
     expect(await writesOf(() => run(2, grouped(2, NODES.slice(0, 2))))).toEqual([]);
   });
 });
+
+describe("runClerk: old issues under a site-health root (21 Dec, 12:00 tick)", () => {
+  const flap = (n: number, path: string): Finding => ({
+    ...finding(n, { cluster: "sites", kind: "site-flapping", severity: "warning", subject: `site/os.nstsdc.org${path}`, detail: "3 outages in 30 min" }),
+    rootCause: undefined,
+  });
+  const slowHost = (n: number): Finding => ({
+    ...finding(n, { cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail: "1 of 6 journeys are slow\njourney | p95" }),
+    rootCause: undefined,
+  });
+  const own = (found: Finding): Finding => ({ ...found, rootCause: found.fingerprint });
+  const grouped = (n: number): Finding[] => groupRoots([own(flap(n, "/api/health")), own(flap(n, "/api/orgs")), own(slowHost(n))]);
+  const old = (n: number): Finding[] => [flap(n, "/api/health"), flap(n, "/api/orgs")];
+
+  it("leaves the old issues open and untouched while the root's issue is pending, then closes them as grouped", async () => {
+    await run(1, old(1));
+    expect(api.issues.map((found) => found.state)).toEqual(["open", "open"]);
+    const bodies = api.issues.map((found) => found.body);
+
+    for (const n of [2, 3, 4]) {
+      await run(n, grouped(n), { openAfterPresentTicks: 2 });
+      if (n === 2) {
+        expect(api.issues).toHaveLength(2);
+      }
+      if (n === 3) {
+        break;
+      }
+    }
+    // Root filed on its second tick (3): the old ones go with "Grouped into".
+    const root = api.issues.find((found) => found.title.startsWith("Site"));
+    expect(api.issues.length).toBe(3);
+    expect(root).toBeDefined();
+    expect(issue(1).state).toBe("closed");
+    expect(issue(2).state).toBe("closed");
+    expect(issue(1).body).toContain(`> **Closed by Night Shift:** Grouped into #${String(issue(3).number)}`);
+    expect(issue(1).body).not.toContain("looks fixed");
+    expect(bodies).toHaveLength(2);
+  });
+
+  it("never closes them as absent while the root is pending, even over many ticks", async () => {
+    await run(1, old(1));
+    const before = api.issues.map((found) => found.body);
+    for (const n of [2, 3, 4, 5]) {
+      await run(n, grouped(n), { openAfterPresentTicks: 99 });
+    }
+    expect(api.issues).toHaveLength(2);
+    expect(api.issues.map((found) => found.state)).toEqual(["open", "open"]);
+    expect(api.issues.map((found) => found.body)).toEqual(before);
+  });
+
+  it("also treats an old issue whose own finding is gone as a symptom of its host's root", async () => {
+    await run(1, [flap(1, "/api/stale"), flap(1, "/api/other")]);
+    await run(2, grouped(2), { openAfterPresentTicks: 2 });
+    await run(3, grouped(3), { openAfterPresentTicks: 2 });
+    await run(4, grouped(4), { openAfterPresentTicks: 2 });
+    await run(5, grouped(5), { openAfterPresentTicks: 2 });
+    const root = api.issues.find((found) => found.title.startsWith("Site flapping: site/os.nstsdc.org ("));
+    expect(root).toBeDefined();
+    expect(visible(root?.body ?? "")).toContain("Replaces #1, #2");
+    expect(issue(1).body).toContain(`> **Closed by Night Shift:** Grouped into #${String(root?.number)}`);
+    expect(issue(1).body).not.toContain("looks fixed");
+  });
+
+  it("gives the site-health root its own 'What is wrong': the host and the worst symptom", async () => {
+    await run(1, grouped(1), { openAfterPresentTicks: 1 });
+    const body = visible(api.issues[0]?.body ?? "");
+    expect(body).toContain("**What is wrong:** Several related problems on `os.nstsdc.org` at once; the worst is `site-flapping`.");
+  });
+});
+
