@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
+import { safePath } from "../paths.ts";
 import type { GitHubFetch, GitHubRequest, GitHubResponse } from "../tools/github.ts";
 
 /**
@@ -39,9 +40,13 @@ export function readDemoIssues(file: string): readonly DemoIssue[] {
   return load(file).issues;
 }
 
+function guarded(file: string): string {
+  return safePath(dirname(file), basename(file));
+}
+
 function load(file: string): Stored {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<Stored>;
+    const parsed = JSON.parse(readFileSync(guarded(file), "utf8")) as Partial<Stored>;
     return { issues: parsed.issues ?? [], labels: parsed.labels ?? [] };
   } catch {
     return { issues: [], labels: [] };
@@ -57,7 +62,8 @@ function answer(status: number, body: unknown): GitHubResponse {
 }
 
 export function demoGitHub(options: { readonly file: string; readonly repo: string; readonly now?: () => number }): DemoGitHub {
-  const { file, repo } = options;
+  const { repo } = options;
+  const file = guarded(options.file);
   const now = options.now ?? Date.now;
   const prefix = `/repos/${repo}`;
   let writes = 0;

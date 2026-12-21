@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { safePathIn } from "../paths.ts";
 
 /**
  * The Fixer's config (`config/fixer.yaml`). The Fixer writes to GitHub, so two limits are checked
@@ -116,7 +117,17 @@ export function parseFixerConfig(raw: unknown, source = "fixer config"): FixerCo
   return result.data;
 }
 
-export function loadFixerConfig(path: string): FixerConfig {
+/**
+ * Reads the config file at `requested` (from argv or env). It must lie under one of `allowedDirs`
+ * (default: the working directory, which holds `config/`), else a `FixerConfigError`.
+ */
+export function loadFixerConfig(requested: string, allowedDirs: readonly string[] = [process.cwd()]): FixerConfig {
+  let path: string;
+  try {
+    path = safePathIn(allowedDirs, requested);
+  } catch (cause) {
+    throw new FixerConfigError(`${requested}: config file is outside the allowed directories`, { cause });
+  }
   let text: string;
   try {
     text = readFileSync(path, "utf8");

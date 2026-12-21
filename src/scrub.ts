@@ -124,7 +124,7 @@ export function countsOnly(findings: readonly Finding[], scope: PersonalScope): 
       if (existing !== undefined) {
         result[index] = { ...existing, detail: `${existing.detail}; ${addition}` };
       } else {
-        const firstSeen = group.map((finding) => finding.firstSeen).toSorted()[0] ?? new Date(0).toISOString();
+        const firstSeen = group.map((finding) => finding.firstSeen).toSorted((a, b) => a.localeCompare(b))[0] ?? new Date(0).toISOString();
         result.push(makeFinding({ cluster, kind, severity: kind === "user-run-stopped" ? "warning" : "info", subject, detail: addition, firstSeen: new Date(firstSeen) }));
       }
     }

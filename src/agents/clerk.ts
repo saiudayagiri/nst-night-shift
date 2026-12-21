@@ -9,6 +9,7 @@ import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
 import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
 import { countsOnly, DEFAULT_PERSONAL_NAMESPACE_PATTERNS, scrubbedIssues, scrubContextOf, type PersonalScope } from "../scrub.ts";
+import { safePath } from "../paths.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
   GitHubError,
@@ -234,7 +235,7 @@ export interface ClerkStore {
 
 /** The state in `<dataDir>/clerk/state.json`, replaced in one step (write a tmp file, flush, rename). */
 export function fileClerkStore(dataDir: string = defaultDataDir()): ClerkStore & { readonly file: string } {
-  const file = join(dataDir, "clerk", "state.json");
+  const file = safePath(dataDir, join("clerk", "state.json"));
   return {
     file,
     load() {

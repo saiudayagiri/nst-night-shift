@@ -40,6 +40,8 @@ export interface FixerMainOptions {
   readonly print?: (line: string) => void;
   readonly signal?: AbortSignal;
   readonly lock?: LockOptions;
+  /** Directories the config file may be in. Default: the working directory. */
+  readonly configDirs?: readonly string[];
   readonly sonarFetch?: SonarFetch;
   readonly exec?: Exec;
   readonly tirion?: Exec;
@@ -75,7 +77,7 @@ export async function runFixerMain(options: FixerMainOptions = {}): Promise<numb
 
   let config: FixerConfig;
   try {
-    config = loadFixerConfig(flags.config ?? env.FIXER_CONFIG ?? DEFAULT_FIXER_CONFIG);
+    config = loadFixerConfig(flags.config ?? env.FIXER_CONFIG ?? DEFAULT_FIXER_CONFIG, options.configDirs);
   } catch (error) {
     print(error instanceof FixerConfigError ? error.message : String(error));
     return 2;

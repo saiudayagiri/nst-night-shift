@@ -29,6 +29,7 @@ describe("main", () => {
     const s = sonar([issue("k1")]);
     const exec = fakeExec();
     const code = await runFixerMain({
+      configDirs: [tmpdir()],
       argv: ["--config", file, "--once", "--dry-run"],
       env: { FIXER_DATA_DIR: dir, FIXER_GITHUB_TOKEN: "tok_abcdef" },
       print: (line) => lines.push(line),
@@ -45,7 +46,7 @@ describe("main", () => {
   it("is a dry run without FIXER_GITHUB_TOKEN", async () => {
     const { dir, file } = setup();
     const lines: string[] = [];
-    await runFixerMain({ argv: ["--config", file, "--once"], env: { FIXER_DATA_DIR: dir }, print: (line) => lines.push(line), sonarFetch: sonar([]).fetch });
+    await runFixerMain({ configDirs: [tmpdir()], argv: ["--config", file, "--once"], env: { FIXER_DATA_DIR: dir }, print: (line) => lines.push(line), sonarFetch: sonar([]).fetch });
     expect(lines[0]).toMatch(/dry run/);
   });
 
@@ -55,6 +56,7 @@ describe("main", () => {
     const sleeps: number[] = [];
     let ticks = 0;
     const code = await runFixerMain({
+      configDirs: [tmpdir()],
       argv: ["--config", file],
       env: { FIXER_DATA_DIR: dir },
       print: () => undefined,
@@ -83,13 +85,13 @@ describe("main", () => {
   it("exits 1 for a failed --once tick, 2 for a bad config or flag", async () => {
     const { dir, file } = setup();
     const failing = { workflow: undefined as never, runTick: () => Promise.resolve({ status: "failed" as const, error: "x", resumed: false }) };
-    expect(await runFixerMain({ argv: ["--config", file, "--once"], env: { FIXER_DATA_DIR: dir }, print: () => undefined, crew: () => failing })).toBe(1);
-    expect(await runFixerMain({ argv: ["--config", join(dir, "missing.yaml")], print: () => undefined })).toBe(2);
-    expect(await runFixerMain({ argv: ["--nope"], print: () => undefined })).toBe(2);
-    expect(await runFixerMain({ argv: ["--help"], print: () => undefined })).toBe(0);
+    expect(await runFixerMain({ configDirs: [tmpdir()], argv: ["--config", file, "--once"], env: { FIXER_DATA_DIR: dir }, print: () => undefined, crew: () => failing })).toBe(1);
+    expect(await runFixerMain({ configDirs: [tmpdir()], argv: ["--config", join(dir, "missing.yaml")], print: () => undefined })).toBe(2);
+    expect(await runFixerMain({ configDirs: [tmpdir()], argv: ["--nope"], print: () => undefined })).toBe(2);
+    expect(await runFixerMain({ configDirs: [tmpdir()], argv: ["--help"], print: () => undefined })).toBe(0);
     const bad = join(dir, "bad.yaml");
     writeFileSync(bad, YAML.replace("saiudayagiri/Open", "other/Open"));
-    expect(await runFixerMain({ argv: ["--config", bad], print: () => undefined })).toBe(2);
+    expect(await runFixerMain({ configDirs: [tmpdir()], argv: ["--config", bad], print: () => undefined })).toBe(2);
   });
 });
 

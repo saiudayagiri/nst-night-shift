@@ -13,6 +13,7 @@ import { FIX_LABEL, readGateMarker, readPrMarker } from "../fixer/marker.ts";
 import { scrubbedIssues, scrubContextOf, scrubPublic, type ScrubContext } from "../scrub.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
 import type { FixerPull, FixerPullReader } from "../tools/github-read.ts";
+import { assertInside, safePath } from "../paths.ts";
 import { ClerkStateError, fileClerkStore, kindTitle, knownKinds, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, runbookOf, type ClerkState, type ClerkStore } from "./clerk.ts";
 
 /**
@@ -980,6 +981,25 @@ function runbookSection(text: string, heading: string): string | undefined {
   return text.split(/^## /m).slice(1).find((section) => section.startsWith(heading))?.split("\n").slice(1).join("\n");
 }
 
+/**
+ * `line` without a trailing comment: from the first `#` that follows two or more white-space characters
+ * (and those characters) to the end. Linear, unlike a `\s{2,}#.*$` pattern.
+ */
+export function withoutTrailingComment(line: string): string {
+  let hash = line.indexOf("#");
+  while (hash !== -1) {
+    let start = hash;
+    while (start > 0 && /\s/.test(line.charAt(start - 1))) {
+      start -= 1;
+    }
+    if (hash - start >= 2) {
+      return line.slice(0, start);
+    }
+    hash = line.indexOf("#", hash + 1);
+  }
+  return line;
+}
+
 /** What a runbook says in plain words, and the first command of its Check block. */
 function runbookStart(kind: string, subject: string | undefined): { meaning?: string; command?: string } {
   const text = runbookOf(kind);
@@ -989,11 +1009,11 @@ function runbookStart(kind: string, subject: string | undefined): { meaning?: st
   const meaning = runbookSection(text, "What it means")?.trim().split(/\n\s*\n/)[0];
   const block = /```[a-z]*\n([\s\S]*?)```/.exec(runbookSection(text, "Check") ?? "")?.[1];
   const host = subject === undefined ? undefined : /^(?:site|host)\/([^/]+)/.exec(subject)?.[1];
-  const command = block
+  const first = block
     ?.split("\n")
     .map((line) => line.trim())
-    .find((line) => line !== "" && !line.startsWith("#"))
-    ?.replace(/\s{2,}#.*$/, "")
+    .find((line) => line !== "" && !line.startsWith("#"));
+  const command = first === undefined ? undefined : withoutTrailingComment(first)
     .replaceAll("<host>", host ?? "<host>")
     .replaceAll("<url>", host === undefined ? "<url>" : `https://${host}`);
   return {
@@ -1049,7 +1069,7 @@ function summaryOf(facts: Pick<NightFacts, "date" | "needsHuman" | "acknowledged
 
 /** The summary of the latest report before `date`, or undefined when there is none or it cannot be used. */
 function readPreviousSummary(dataDir: string, date: string): ReportSummary | undefined {
-  const dir = join(dataDir, "reports");
+  const dir = safePath(dataDir, "reports");
   if (!existsSync(dir)) {
     return undefined;
   }
@@ -1061,7 +1081,7 @@ function readPreviousSummary(dataDir: string, date: string): ReportSummary | und
     return undefined;
   }
   try {
-    const parsed = reportSummarySchema.safeParse(JSON.parse(readFileSync(join(dir, latest), "utf8")));
+    const parsed = reportSummarySchema.safeParse(JSON.parse(readFileSync(safePath(dir, latest), "utf8")));
     return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
@@ -1730,7 +1750,8 @@ export interface ReporterStore {
   save(state: ReporterState): void;
 }
 
-function writeAtomically(file: string, text: string): void {
+function writeAtomically(base: string, requested: string, text: string): void {
+  const file = assertInside(base, requested);
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
   writeFileSync(tmp, text, { flush: true });
@@ -1743,7 +1764,7 @@ function writeAtomically(file: string, text: string): void {
  * the date's comment is there.
  */
 export function fileReporterStore(dataDir: string, log?: Pick<RunLog, "warn">): ReporterStore & { readonly file: string } {
-  const file = join(dataDir, "reporter", "state.json");
+  const file = safePath(dataDir, join("reporter", "state.json"));
   return {
     file,
     load() {
@@ -1764,19 +1785,19 @@ export function fileReporterStore(dataDir: string, log?: Pick<RunLog, "warn">): 
       }
     },
     save(state) {
-      writeAtomically(file, JSON.stringify(state));
+      writeAtomically(dataDir, file, JSON.stringify(state));
     },
   };
 }
 
 /** Where the report of a date is kept: `<dataDir>/reports/YYYY-MM-DD.md`. */
 export function reportFile(dataDir: string, date: string): string {
-  return join(dataDir, "reports", `${date}.md`);
+  return safePath(dataDir, join("reports", `${date}.md`));
 }
 
 /** What a report leaves for the next one to compare with: `<dataDir>/reports/YYYY-MM-DD.json`. */
 export function summaryFile(dataDir: string, date: string): string {
-  return join(dataDir, "reports", `${date}.json`);
+  return safePath(dataDir, join("reports", `${date}.json`));
 }
 
 /**
@@ -1927,9 +1948,9 @@ async function writeSummary(facts: NightFacts, deps: ReporterDeps): Promise<{ te
 }
 
 /** The date's report when it is on disk and whole: the rename that put it there happened after the last byte. */
-function keptReport(file: string, date: string): string | undefined {
+function keptReport(dataDir: string, file: string, date: string): string | undefined {
   try {
-    const text = readFileSync(file, "utf8");
+    const text = readFileSync(assertInside(dataDir, file), "utf8");
     return text.includes(reportMarker(date)) ? text : undefined;
   } catch {
     return undefined;
@@ -1993,7 +2014,7 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
   const store = deps.store ?? fileReporterStore(dataDir, log);
   const file = reportFile(dataDir, date);
 
-  let text = preview ? undefined : keptReport(file, date);
+  let text = preview ? undefined : keptReport(dataDir, file, date);
   let written: Pick<ReportResult, "summary" | "summaryReason">;
   if (text === undefined) {
     const facts = gatherFacts(request, deps);
@@ -2003,8 +2024,8 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
     written = { summary: summary.source, ...(summary.reason === undefined ? {} : { summaryReason: summary.reason }) };
     if (!preview) {
       // The summary for the next report to compare with goes first: the .md is what says the report is whole.
-      writeAtomically(summaryFile(dataDir, date), `${JSON.stringify(summaryOf(facts), null, 2)}\n`);
-      writeAtomically(file, text);
+      writeAtomically(dataDir, summaryFile(dataDir, date), `${JSON.stringify(summaryOf(facts), null, 2)}\n`);
+      writeAtomically(dataDir, file, text);
     }
     log.info("reporter.written", { date, from: request.from, to: request.to, ...(preview ? {} : { file }), ...written, ticks: facts.run.ticks, needsHuman: facts.needsHuman.length });
   } else {

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { safePath } from "./paths.ts";
 
 /**
  * The file lock that keeps Night Shift to one process per data directory. Two processes on one
@@ -92,7 +93,9 @@ function touchedAt(file: string): number | undefined {
  * Takes the lock, waiting up to `waitMs` for a holder that is alive. Rejects with a
  * `LockHeldError` when the holder keeps touching the lock for that long.
  */
-export async function acquireLock(file: string, options: LockOptions = {}): Promise<FileLock> {
+export async function acquireLock(requested: string, options: LockOptions = {}): Promise<FileLock> {
+  // The lock is one file name in its own directory: no separators or `..` may slip in through the name.
+  const file = safePath(dirname(requested), basename(requested));
   const staleMs = options.staleMs ?? DEFAULT_STALE_MS;
   const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const waitMs = options.waitMs ?? staleMs + 5000;
@@ -165,7 +168,7 @@ export async function acquireLock(file: string, options: LockOptions = {}): Prom
   heartbeat.unref();
 
   return {
-    file,
+    file: requested,
     release() {
       if (released) {
         return;

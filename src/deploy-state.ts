@@ -1,5 +1,5 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { safePath } from "./paths.ts";
 import { z } from "zod";
 import { defaultDataDir } from "./log.ts";
 
@@ -79,7 +79,7 @@ export interface DeployStore {
 }
 
 export function deployDir(dataDir: string): string {
-  return join(dataDir, "deploys");
+  return safePath(dataDir, "deploys");
 }
 
 function parseState(text: string): DeployState | undefined {
@@ -96,14 +96,14 @@ export function fileDeployStore(dataDir: string = defaultDataDir()): DeployStore
   return {
     load(key) {
       try {
-        return parseState(readFileSync(join(dir, `${key}.json`), "utf8")) ?? EMPTY_DEPLOY_STATE;
+        return parseState(readFileSync(safePath(dir, `${key}.json`), "utf8")) ?? EMPTY_DEPLOY_STATE;
       } catch {
         return EMPTY_DEPLOY_STATE;
       }
     },
     save(key, state) {
       mkdirSync(dir, { recursive: true });
-      const file = join(dir, `${key}.json`);
+      const file = safePath(dir, `${key}.json`);
       const temporary = `${file}.tmp`;
       writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
       renameSync(temporary, file);
@@ -156,7 +156,7 @@ export function deploysBetween(dataDir: string, from: Date, to: Date): DeployLin
   for (const name of names) {
     let state: DeployState | undefined;
     try {
-      state = parseState(readFileSync(join(dir, name), "utf8"));
+      state = parseState(readFileSync(safePath(dir, name), "utf8"));
     } catch {
       state = undefined;
     }

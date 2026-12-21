@@ -1,5 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { safePath, safePathIn } from "../paths.ts";
 import { setTimeout as timer } from "node:timers/promises";
 import { reportNow } from "../agents/reporter.ts";
 import type { Config } from "../config.ts";
@@ -57,14 +59,15 @@ interface DemoState {
 
 function readState(file: string): DemoState {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<DemoState>;
+    const parsed = JSON.parse(readFileSync(safePath(dirname(file), basename(file)), "utf8")) as Partial<DemoState>;
     return { rounds: typeof parsed.rounds === "number" ? parsed.rounds : 0 };
   } catch {
     return { rounds: 0 };
   }
 }
 
-function writeState(file: string, state: DemoState): void {
+function writeState(target: string, state: DemoState): void {
+  const file = safePath(dirname(target), basename(target));
   const tmp = `${file}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), { flush: true });
   renameSync(tmp, file);
@@ -171,7 +174,8 @@ function demoCrew(
 
 /** Returns the process exit code. */
 export async function runDemo(options: DemoOptions = {}): Promise<number> {
-  const dataDir = options.dataDir ?? DEMO_DATA_DIR;
+  // The data directory may come from argv: it must stay under the working directory or the temp directory.
+  const dataDir = safePathIn([process.cwd(), tmpdir()], options.dataDir ?? DEMO_DATA_DIR);
   const print = options.print ?? console.log;
   const realClock = options.clock ?? Date.now;
   const stepDelayMs = options.stepDelayMs ?? DEMO_STEP_DELAY_MS;
@@ -182,7 +186,7 @@ export async function runDemo(options: DemoOptions = {}): Promise<number> {
 
   if (options.reset === true) {
     rmSync(dataDir, { recursive: true, force: true });
-    print(`deleted ${dataDir}`);
+    print(`deleted the demo data directory (${basename(dataDir)})`);
     return 0;
   }
 

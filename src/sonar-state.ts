@@ -1,11 +1,12 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { safePath } from "./paths.ts";
 import type { SonarProjectStatus } from "./checks/sonar.ts";
 
 /** What the SonarQube Watcher last read per project, for the morning report: `<dataDir>/sonar/latest.json`. */
 export function sonarFile(dataDir: string): string {
-  return join(dataDir, "sonar", "latest.json");
+  return safePath(dataDir, join("sonar", "latest.json"));
 }
 
 const statusSchema = z.object({

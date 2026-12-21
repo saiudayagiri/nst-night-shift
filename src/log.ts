@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { safePath } from "./paths.ts";
 
 export type LogLevel = "info" | "warn" | "error";
 export type LogFields = Readonly<Record<string, unknown>>;
@@ -46,7 +46,7 @@ const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
  * is left out.
  */
 export function readRunLog(dataDir: string, from: Date, to: Date): RunLogLine[] {
-  const dir = join(dataDir, "runlog");
+  const dir = safePath(dataDir, "runlog");
   let names: string[];
   try {
     names = readdirSync(dir);
@@ -63,7 +63,7 @@ export function readRunLog(dataDir: string, from: Date, to: Date): RunLogLine[] 
     }
     let text: string;
     try {
-      text = readFileSync(join(dir, name), "utf8");
+      text = readFileSync(safePath(dir, name), "utf8");
     } catch {
       continue;
     }
@@ -100,7 +100,7 @@ function replacer(_key: string, value: unknown): unknown {
  * before the next step starts, which is what the pull-the-plug test relies on.
  */
 export function createRunLog(options: RunLogOptions = {}): RunLog {
-  const dir = join(options.dataDir ?? defaultDataDir(), "runlog");
+  const dir = safePath(options.dataDir ?? defaultDataDir(), "runlog");
   const now = options.now ?? (() => new Date());
 
   function write(level: LogLevel, event: string, fields: LogFields = {}): string {
@@ -116,7 +116,7 @@ export function createRunLog(options: RunLogOptions = {}): RunLog {
       line = JSON.stringify({ ...head, logError });
     }
 
-    const file = join(dir, `${ts.slice(0, 10)}.jsonl`);
+    const file = safePath(dir, `${ts.slice(0, 10)}.jsonl`);
     mkdirSync(dir, { recursive: true });
     appendFileSync(file, `${line}\n`);
     return file;

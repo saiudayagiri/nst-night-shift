@@ -140,18 +140,62 @@ export async function fetchPullRequestIssues(fetchFn: SonarFetch, project: strin
   return parsed.data.issues;
 }
 
-function stripHtml(html: string): string {
-  return html
-    .replaceAll(/<(?:script|style)[\s\S]*?<\/(?:script|style)>/gi, " ")
-    .replaceAll(/<\/(?:p|li|h\d|pre|div)>/gi, "\n")
-    .replaceAll(/<[^>]*>/g, "")
+/** `html` without the `<script>` and `<style>` elements (each becomes a space). Linear: it stops at the first opening tag that has no closing one. */
+function removeBlocks(html: string): string {
+  const open = /<(?:script|style)/gi;
+  const close = /<\/(?:script|style)>/gi;
+  let result = "";
+  let from = 0;
+  for (;;) {
+    open.lastIndex = from;
+    const start = open.exec(html);
+    if (start === null) {
+      break;
+    }
+    close.lastIndex = start.index + start[0].length;
+    const end = close.exec(html);
+    if (end === null) {
+      break;
+    }
+    result += `${html.slice(from, start.index)} `;
+    from = end.index + end[0].length;
+  }
+  return result + html.slice(from);
+}
+
+/** `html` without its tags (`<` up to the next `>`); a `<` with no `>` after it stays. Linear. */
+function removeTags(html: string): string {
+  let result = "";
+  let from = 0;
+  for (;;) {
+    const start = html.indexOf("<", from);
+    const end = start === -1 ? -1 : html.indexOf(">", start + 1);
+    if (end === -1) {
+      return result + html.slice(from);
+    }
+    result += html.slice(from, start);
+    from = end + 1;
+  }
+}
+
+/** Every stretch of white space that holds two or more line breaks becomes one blank line (the spaces outside the first and last break stay). */
+function collapseBlankLines(text: string): string {
+  return text.replaceAll(/\s+/g, (run) => {
+    const first = run.indexOf("\n");
+    const last = run.lastIndexOf("\n");
+    return first === last ? run : `${run.slice(0, first)}\n\n${run.slice(last + 1)}`;
+  });
+}
+
+/** A rule's HTML description as plain text. */
+export function stripHtml(html: string): string {
+  const text = removeTags(removeBlocks(html).replaceAll(/<\/(?:p|li|h\d|pre|div)>/gi, "\n"))
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
     .replaceAll("&#39;", "'")
-    .replaceAll("&amp;", "&")
-    .replaceAll(/\n\s*\n+/g, "\n\n")
-    .trim();
+    .replaceAll("&amp;", "&");
+  return collapseBlankLines(text).trim();
 }
 
 export interface RuleText {
@@ -199,7 +243,7 @@ export function fileOfComponent(component: string): string {
   return colon === -1 ? component : component.slice(colon + 1);
 }
 
-const TEST_FILE = /(?:^|\/)(?:tests?|__tests__|__mocks__|e2e|cypress)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_FILE = /(?:(?:^|\/)(?:tests?|__tests__|__mocks__|e2e|cypress)\/)|(?:\.(?:test|spec)\.[cm]?[jt]sx?$)/i;
 
 export function isTestFile(path: string): boolean {
   return TEST_FILE.test(path);
