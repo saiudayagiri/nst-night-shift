@@ -41,7 +41,7 @@ File: [`2026-12-20-pune-unattended.jsonl`](2026-12-20-pune-unattended.jsonl) (2,
   (its control node dropped off our network, so we could not stop it) with the same GitHub token. It closed issues for
   problems it could not see, and this copy opened them again under new numbers. Fixed in commit `85bcc3f`: each copy
   now only touches issues for the clusters it checks itself, and reopens the same issue instead of opening a new one.
-  The old copy's token was then replaced.
+  Pune was given its own new token; deleting the old one stops the Rishihood copy from writing at all.
 - **A personal namespace name reached a public issue and the morning report.** The `proj-*` namespaces were not on the
   personal list. We removed the names from GitHub by hand, and commit `85bcc3f` added `scrubPublic`, a filter every
   public text passes through before it is sent, with `proj-*` personal by default.
