@@ -1,133 +1,147 @@
 # NST Night Shift
 
-Night Shift is an Omega crew that does the nightly rounds nobody does, for the infrastructure its author runs.
-
-- Every 30 minutes it reads two k3s clusters, the sites they serve and the tracker's GitHub repo, read-only.
-- It opens **one GitHub issue per real problem**, with the check to run by hand, a runbook and a likely root cause. It comments only when something changes and closes the issue when the problem has been gone for three ticks.
-- Warnings must show in two ticks in a row before they become an issue, and info findings never do. A person silences an issue with the label `night-shift:ack`.
-- At 07:00 IST it posts a **morning report** a maintainer can act on in a minute: one status row per system, what to do first (with the why and the first command), a chart of the night, per-system numbers, and what changed since last night.
-- Kill the pod in the middle of a tick and the next pod resumes from the checkpoint, with no duplicate issue.
+Night Shift does the nightly rounds nobody wants to do. It watches our two k3s clusters (Pune and Rishihood), our public open-source tracker [os.nstsdc.org](https://os.nstsdc.org) and its repo `nst-sdc/Open-Source-Tracker-NST`. It files one deduplicated GitHub issue per root cause, with the why and what to do. At 07:00 IST it writes a morning report. SonarQube issues go to Tirion through the Fixer, which opens pull requests that GitHub merges only when SonarQube passes.
 
 Built for the WeMakeDevs Night Shift hackathon (17–23 Dec 2026). The plan and its hard limits are in [docs/PLAN.md](docs/PLAN.md).
 
-## Try it yourself (2 minutes)
+## Proof, live
 
-You need only Node 22 (22.18 or later): no cluster, no token, no model, no network. The demo runs the real crew (the same Omega workflow, Verifier, Diagnostician, Clerk and Reporter) over a simulated world: a crash-looping deployment, a node whose pods cannot mount volumes (three stuck pods that end up under one root), a site that times out, a slow site, a student namespace with a failed run (counts only) and a pull request waiting for a review. GitHub is a local fake tracker in `demo-data/github.json`.
+| What | Where |
+|---|---|
+| Issues board | <https://github.com/saiudayagiri/nst-night-shift/issues?q=label%3Anight-shift> |
+| Morning report | <https://github.com/saiudayagiri/nst-night-shift/issues/20> |
+| SonarQube (gate passing on main) | <https://sonarcloud.io/project/overview?id=saiudayagiri_nst-night-shift> |
+| Unattended run log | [runs/2026-12-20-pune-unattended.jsonl](runs/2026-12-20-pune-unattended.jsonl): 20 h 48 min, 42/42 ticks. Read [runs/README.md](runs/README.md) first |
+| Pull the plug on the real cluster | [runs/pull-the-plug-2026-12-21.log](runs/pull-the-plug-2026-12-21.log) |
+| Fixer PRs, merged only after SonarQube passed | [PR 1](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pull/1) and [PR 2](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pull/2). SonarQube then marked 3 issues CLOSED FIXED (bugs 66 → 63) |
+| Night Shift catching its own gate failing | Issue #185. Tirion fixed all 30 new SonarQube issues (commit `83da776`) and the gate is green again |
+
+## The crew
+
+One tick (every 30 minutes) is an Omega workflow: `shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker ‖ sonar-watcher] → verifier → triage → clerk` ([src/crew.ts](src/crew.ts)). Code decides what is true and what is filed. The model only advises.
+
+**Watch crew**
+
+| Agent (step name) | Job | Code or model |
+|---|---|---|
+| Shift Lead (`shift-lead`) | opens the tick, makes the checklist from the config, prunes old history | code |
+| Cluster checker (`cluster-scout`) | nodes, pods, events, volumes, certificates, CronJobs, log signals, student-run counts | code |
+| Sites checker (`site-prober`) | GET each site, TLS expiry, p95 latency, flapping, slow requests per host | code |
+| Tracker checker (`data-checker`) | tracker health and cache age | code |
+| Repo checker (`repo-keeper`) | unreviewed PRs, failing CI, Dependabot alerts | code |
+| Deploy checker | build and roll-out of deploys (part of the repo and cluster checks) | code |
+| User-run checker | counts of students' runs, never names | code |
+| Sonar checker (`sonar-watcher`) | quality gate and new bugs on SonarCloud | code |
+| Verifier (`verifier`) | runs the check behind each finding again, drops what does not show twice | code |
+| Diagnostician (after triage) | root-cause chain, the "why", runbook steps | code |
+| Triage (`triage`) | moves a severity by one step, one line of likely cause, links related findings | **model** (optional; skipped with no model) |
+| Clerk (`clerk`) | opens, updates, comments on and closes issues; waits for two ticks before a warning; 20-write budget | code |
+| Reporter (after the tick) | the morning report; the model writes only 2–3 summary sentences, which code checks | code, plus an optional **model** summary |
+
+**Fixer crew** ([src/fixer/tick.ts](src/fixer/tick.ts), workflow `fixer-tick`)
+
+| Agent (step name) | Job | Code or model |
+|---|---|---|
+| Gate watcher (`gate-watcher`) | watches open fix PRs: checks, SonarQube gate, merge, retry or close | code |
+| Sonar scout (`sonar-scout`) | picks open SonarQube issues of the target repo | code |
+| Tirion worker (`tirion-worker`) | runs Tirion on one issue in its own git worktree | **model** (Tirion) |
+| Change checker (`change-checker`) | allowed paths, size limits, lint, tests | code |
+| Publisher (`publisher`) | commits, pushes a `night-shift/fix-<key>` branch, opens or updates the PR | code |
+
+Noise rules: info findings appear only in the report. A warning needs two ticks in a row. Critical outages are filed at once. An issue is closed after three ticks without the problem. A person silences an issue with the label `night-shift:ack`.
+
+## Tirion + SonarQube working together
+
+The Fixer loop:
+
+1. SonarQube reports an issue on the fork of the tracker.
+2. Tirion fixes it in a separate git worktree.
+3. Night Shift runs lint and tests, then opens a pull request.
+4. The required **SonarQube analysis** check and the quality gate must pass. Then the PR is merged.
+5. If they fail, Tirion gets one retry. It resumes the same session with SonarQube's feedback.
+6. If the retry fails too, the PR is closed and the issue is marked needs-a-human.
+
+Branch protection on the fork makes GitHub enforce this. Night Shift cannot merge around it.
+
+## Omega
+
+- `AgentWorkflowRunner` runs both crews ([src/workflow/runner.ts](src/workflow/runner.ts)). Workflows are built with `defineWorkflow`, `toolStep` and `agentStep`.
+- Omega saves no checkpoints itself, so `runCrashSafe` writes one after every step to `$DATA_DIR/checkpoints/<runId>.json` (tmp file, flush, rename).
+- Resume is crash-safe. The next process finds the file and calls `runner.resume`. The log says `resumed from checkpoint <id> at step <name>`.
+- The step that was in flight re-runs from its start. The Clerk is idempotent: GitHub is the record (a hidden fingerprint line in each issue), so nothing is filed twice.
+
+Details: [docs/NOTES.md](docs/NOTES.md).
+
+## Run it yourself (judges)
+
+You need only Node 22 (22.18 or later). No cluster, no token, no model, no network. The demo runs the real crew over a simulated world and a local fake GitHub (`demo-data/github.json`).
 
 ```bash
 git clone https://github.com/saiudayagiri/nst-night-shift.git && cd nst-night-shift
 npm ci
-npm run demo          # one round, about 8 s: a line when each step starts and ends
-# run it again and press Ctrl-C in the middle of the round (or close the terminal), then:
+npm run demo          # one round, about 8 s
+# run it again, press Ctrl-C in the middle of the round, then:
 npm run demo          # "resumed from checkpoint <id> at step <name>": it finishes the round, no issue twice
-npm run demo:plug     # automated pull-the-plug: SIGKILL at the verifier, restart, prints PASS or FAIL (exit 0/1)
+npm run demo:plug     # automated pull-the-plug: SIGKILL at the verifier, restart, prints PASS or FAIL
 ```
 
-More: `npm run demo -- --rounds 3 --fix-after 1` (the problems clear after round 1; the issues are closed after 3 clean rounds, so it runs 4), `npm run demo -- --report` (the morning report for the demo data), `npm run demo -- --reset` (delete `demo-data/`). Each step waits about 2 s, a delay that only the demo adds, so there is time to pull the plug.
+More: `npm run demo -- --rounds 3 --fix-after 1` (problems clear after round 1, issues close after 3 clean rounds), `npm run demo -- --report` (the morning report for the demo data), `npm run demo -- --reset` (delete `demo-data/`). Each step waits about 2 s, a delay only the demo adds.
 
-## The chore
-
-Nobody wants to check dashboards, two clusters and a CI page at 3 a.m. Night Shift does it, keeps the noise down, and leaves a human a morning report that starts with what needs them.
-
-**What it watches** (all the author's own systems):
-
-- the NST Open-Source-Tracker contributions: `os.nstsdc.org`, its leaderboard caches, refresh CronJob and workflow, pull requests, CI, deploys and Dependabot alerts (the tracker is fragile, so it is probed lightly: GET only, one request at a time, journeys every 5 minutes);
-- the cluster-watch dashboards: `cluster.nstsdc.org`, `cluster.airis.org.in`, `memory.airis.org.in`;
-- the Pune and Rishihood k3s clusters the author runs: nodes, pods, restarts, OOM kills, volumes, certificates, tunnels, and student runs (counts only).
-
-## The crew
-
-One tick is an Omega workflow: `shift-lead → [cluster-scout ‖ site-prober ‖ repo-keeper ‖ data-checker] → verifier → triage → clerk` ([src/crew.ts](src/crew.ts)). Code decides what is true and what is filed; the model only advises.
-
-| Agent / step | Job | Code or model |
-|---|---|---|
-| Shift Lead (`shift-lead`) | opens the tick: checklist from the config, old history pruned | code |
-| Cluster Scout (`cluster-scout`) | nodes, pods, events, volumes, certificates, CronJobs, log signals, student-run counts | code |
-| Site Prober (`site-prober`) | GET each site, TLS expiry, p95 latency, pulse flapping, slow requests grouped per host | code |
-| Repo Keeper (`repo-keeper`) | unreviewed PRs, failing CI, Dependabot, deploys | code |
-| Data Checker (`data-checker`) | tracker health and cache age per period | code |
-| Verifier (`verifier`) | runs the check behind each finding once more; drops what does not show twice | code |
-| Triage (`triage`) | moves a severity by one step, one line of likely cause, links related findings | **model** (optional; skipped with no model) |
-| Diagnostician (after triage) | root-cause chain, "why", runbook steps | code |
-| Clerk (`clerk`) | opens, updates, comments, closes issues; hysteresis, acknowledge, 20-write budget | code |
-| Reporter (after the tick) | the morning report; the model writes only the 2–3 sentences on top, which code checks | code, plus an optional **model** summary |
-
-Noise rules (Night Shift v2): info findings appear only in the report's *Notes*; a warning needs two ticks in a row, while critical outages are filed at once; a severity change is commented only after it held for two ticks; slow requests are one issue per host with a table of its journeys; an issue labelled `night-shift:ack` is left alone until it gets worse and is listed under *Acknowledged* in the report.
-
-**Omega pieces used** (`@future-agi/omega-core` 1.5.0, see [docs/NOTES.md](docs/NOTES.md)):
-
-- `AgentWorkflowRunner`: built in [src/workflow/runner.ts](src/workflow/runner.ts) and runs the workflow that [src/crew.ts](src/crew.ts) defines with `defineWorkflow`, `toolStep` and `agentStep`.
-- A **checkpoint saver**: Omega saves nothing, so `runCrashSafe` in [src/workflow/runner.ts](src/workflow/runner.ts) writes every checkpoint event to `$DATA_DIR/checkpoints/<runId>.json` (tmp file, flush, rename).
-- **Resume**: `runner.resume(workflow, input, { checkpoint })`, called by the same module when that file exists at start. Every step is idempotent, so a rerun writes nothing twice.
-
-## Safety limits
-
-- **Clusters are read-only.** RBAC is the built-in `view` ClusterRole plus `get, list, watch` on nodes ([deploy/rbac.yaml](deploy/rbac.yaml)); no Secret reads. The k8s client calls only list methods and one pod-log read, and a test fails on any other call.
-- **The tracker is GET only.** A test fails if the checks send anything else.
-- **GitHub client allowlist.** [src/tools/github.ts](src/tools/github.ts) can list, create and update issues, read and add comments and make sure a label exists, nothing else. Reads of the tracker repo go through a second client with six GET routes. A test fails if either gains a route. At most 20 writes per tick.
-- **Privacy of student namespaces.** Student runs (`s-*` namespaces) are reduced to counts per reason; their names go only to a private file and an optional webhook. A test scans issues, comments, the report, model prompts and state for any `s-` name. Reports show titles, hosts, counts and times, never details or personal data.
-- **Dry run without a token.** With no `GITHUB_TOKEN` (or `--dry-run`) nothing is written to GitHub; the run log shows the issues it would open and the full report.
-
-## Pull the plug
-
-The tick in flight is recorded in `$DATA_DIR/ticks/current.json` and Omega's checkpoints are in `$DATA_DIR/checkpoints`. If the process dies, the next one finds the unfinished tick and resumes it; the run log says `resumed from checkpoint <id> at step <name>`. GitHub is the record for issues (a hidden fingerprint line in each body), so even a lost state file creates no duplicate.
+**Real run, read-only:**
 
 ```sh
-deploy/pull-the-plug.sh   # needs gh, logged in
-```
-
-It prints the open `night-shift` issue count, waits for a tick in progress, deletes the pod mid-tick, waits for the new pod, then prints the resume line and the count again. The count must not change. Details: [deploy/README.md](deploy/README.md).
-
-## Run locally
-
-Needs Node 22.18 or newer. Config: start from [config/example.yaml](config/example.yaml) (validated by [src/config.ts](src/config.ts)); secrets come from the environment, never from the config.
-
-```sh
-npm install
-# One tick, reading everything and writing nothing to GitHub. The run log shows the issues it would open.
 DATA_DIR=/tmp/night-shift node src/main.ts --once --dry-run --config config/example.yaml
-# The loop: a tick now, then one at every slot start.
-node src/main.ts --config config/night-shift.yaml
-# The morning report for the last 12 hours, printed to stdout: no tick, nothing posted.
-node src/main.ts --report-now --dry-run --config config/night-shift.yaml
+node src/main.ts --report-now --dry-run --config config/night-shift.yaml   # report to stdout
 ```
+
+Config starts from [config/example.yaml](config/example.yaml). Secrets come from the environment, never from the config.
 
 | Variable | What for |
 |---|---|
 | `DATA_DIR` | run logs, checkpoints, history, reports, the lock. Default `./data` |
-| `MODEL_BASE_URL`, `MODEL_NAME` | the runtime model: any OpenAI-compatible server. Not set: model steps are skipped and code fallbacks are used |
-| `MODEL_API_KEY`, `MODEL_TIMEOUT_SECONDS` | optional bearer token; seconds per answer (120) |
+| `MODEL_BASE_URL`, `MODEL_NAME` | the runtime model: any OpenAI-compatible server. Not set: model steps are skipped |
+| `MODEL_API_KEY`, `MODEL_TIMEOUT_SECONDS` | optional bearer token; seconds per answer |
 | `GITHUB_TOKEN` | the issues repo. Not set: dry run |
 | `GITHUB_READ_TOKEN` | the tracker repo, read only. Falls back to `GITHUB_TOKEN` |
+| `SONAR_TOKEN` | optional, for SonarCloud reads |
+| `FIXER_GITHUB_TOKEN` | the Fixer's token for the fork |
 
-Checks: `npm run lint`, `npm run typecheck`, `npm test`.
+**Deploy** (one pod per cluster; steps in [deploy/README.md](deploy/README.md)):
 
-## The Fixer (second crew)
+```sh
+TARGET=pune ./deploy/deploy.sh        # or TARGET=rishihood
+TARGET=pune ./deploy/pull-the-plug.sh # needs gh, logged in
+```
 
-Runs on the owner's Mac, where the `tirion` CLI is installed and logged in. Each tick it picks open SonarQube issues of the target repo, has Tirion fix each in its own git worktree, checks the diff (allowed paths, size limits, lint, tests) and opens a `night-shift/fix-<key>` pull request labelled `night-shift-fix`. It refuses owners outside `allowedOwners` and never pushes the base branch.
+**Fixer** (runs on the owner's Mac, where `tirion` is installed and logged in):
 
 ```sh
 cp config/fixer.example.yaml config/fixer.yaml
-npm run fixer -- --once --dry-run          # reads SonarCloud, changes nothing
-FIXER_GITHUB_TOKEN=... npm run fixer       # live, one tick every tickMinutes
+npm run fixer -- --once --dry-run                 # reads SonarCloud, changes nothing
+FIXER_GITHUB_TOKEN=... npm run fixer -- --once    # live, one tick
 ```
 
-State and logs: `$FIXER_DATA_DIR` (default `data/fixer`). Details: [docs/NOTES.md](docs/NOTES.md).
+Checks: `npm run lint`, `npm run typecheck`, `npm test`.
 
-## Deploy
+## Safety
 
-Night Shift runs as one pod on the Rishihood k3s cluster. Manifests, the config map, secrets and the steps are in [deploy/README.md](deploy/README.md) (`deploy/deploy.sh`, `deploy/secrets.sh`, `deploy/logs.sh`).
+- **Clusters are read-only.** The role is the built-in `view` ClusterRole plus `get, list, watch` on nodes ([deploy/rbac.yaml](deploy/rbac.yaml)). No Secret reads. A test fails on any other k8s call.
+- **The tracker is GET only.** A test fails if a check sends anything else.
+- **GitHub route allowlist.** [src/tools/github.ts](src/tools/github.ts) can only list, create and update issues, read and add comments and make sure a label exists. A test fails if a route is added. At most 20 writes per tick.
+- **The Fixer works on the fork only.** Its owner must be in `allowedOwners`. It never pushes the base branch, only `night-shift/fix-<key>` branches. Its token reaches git through `GIT_ASKPASS`, never argv.
+- **Privacy guard.** Student and personal namespaces become counts. `scrubPublic` ([src/scrub.ts](src/scrub.ts)) filters every public title, body, comment and report right before it is sent.
+- **Secrets are never committed.** CI runs gitleaks.
+- **Dry run without a token.** With no `GITHUB_TOKEN` (or `--dry-run`) nothing is written to GitHub.
 
-## Code quality and build log
+## What went wrong and what we fixed
 
-- SonarQube Cloud: <https://sonarcloud.io/project/overview?id=saiudayagiri_nst-night-shift>
-- How it was built, session by session: [docs/BUILD_LOG.md](docs/BUILD_LOG.md). The task list is [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md).
+An old copy of Night Shift fought the new one over issues. A personal namespace name reached a public issue. The CPU model was slow. Read the honest list in [runs/README.md](runs/README.md#what-went-wrong-honestly). The build, session by session, is in [docs/BUILD_LOG.md](docs/BUILD_LOG.md).
 
 ## AI tools used
 
 - **Tirion** (main tool): wrote all the code. Its sessions are in [docs/BUILD_LOG.md](docs/BUILD_LOG.md).
-- **Claude Code**: planned the tasks in [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md), reviewed Tirion's output, and ran the deploys and checks.
-- **Model used by the agents at runtime:** any OpenAI-compatible server (`MODEL_BASE_URL` / `MODEL_NAME`). With none configured, the model steps are skipped and code fallbacks are used.
+- **Claude Code** (Anthropic): planned the tasks, reviewed Tirion's output and ran the deploys. It wrote [docs/PLAN.md](docs/PLAN.md), [docs/TIRION_TASKS.md](docs/TIRION_TASKS.md) and [runs/README.md](runs/README.md).
+- **Ollama `qwen2.5:3b`**: the model Night Shift uses at runtime for triage. Any OpenAI-compatible server works. With none configured, the model steps are skipped and code fallbacks are used.
 
 ## License
 

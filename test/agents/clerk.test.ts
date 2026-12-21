@@ -19,6 +19,7 @@ import {
   type ClerkStore,
   type ClerkTick,
 } from "../../src/agents/clerk.ts";
+import { groupRoots } from "../../src/agents/grouping.ts";
 import { makeFinding, type Finding, type FindingParts } from "../../src/findings.ts";
 import { createRunLog } from "../../src/log.ts";
 import { GITHUB_ROUTES, githubIssues, githubIssuesFromEnv } from "../../src/tools/github.ts";
@@ -1806,5 +1807,41 @@ describe("runClerk: only root findings get an issue (Pune, 20 Dec)", () => {
     expect(visible(issue(rootNumber).body)).toContain("Pod stuck in Pending: pod/default/postgres-0 (pune)");
     expect(await writesOf(() => run(2, [mounts(2), linked]))).toEqual([]);
     expect(second.open.map((ref) => ref.number)).toEqual([rootNumber]);
+  });
+});
+
+describe("runClerk: grouped roots (21 Dec)", () => {
+  const nodeMount = (n: number, node: string): Finding =>
+    finding(n, { kind: "volume-mount-failed", subject: `node/${node}/volumes`, detail: `3 pods on ${node} cannot mount Longhorn volumes for 2 days (40 failures): busy` });
+  const grouped = (n: number, nodes: string[]): Finding[] => groupRoots(nodes.map((node) => ({ ...nodeMount(n, node), rootCause: undefined })).map((found) => ({ ...found, rootCause: found.fingerprint })));
+  const NODES = ["nst-n7", "nst-n8", "nst-n9", "nst-n10", "nst-n11"];
+
+  it("files five nodes as one issue, and a node leaving does not open another", async () => {
+    await run(1, grouped(1, NODES));
+    expect(api.issues).toHaveLength(1);
+    expect(api.issues[0]?.title).toBe("Volumes cannot be mounted on 5 nodes (pune)");
+    const body = visible(issue(1).body);
+    expect(body).toContain("nst-n7: 3 pods, 40 failures");
+    expect(body).toContain("**Also affected**");
+    expect(body).toContain("longhorn-system get volumes.longhorn.io");
+
+    await run(2, grouped(2, NODES.slice(0, 4)));
+    expect(api.issues).toHaveLength(1);
+    expect(issue(1).state).toBe("open");
+  });
+
+  it("says 'Replaces #n, #m' and closes the old per-node issues at once with 'Grouped into #new'", async () => {
+    await run(1, NODES.slice(0, 2).map((node) => ({ ...nodeMount(1, node), rootCause: nodeMount(1, node).fingerprint })));
+    expect(api.issues.map((found) => found.state)).toEqual(["open", "open"]);
+
+    const result = await run(2, grouped(2, NODES.slice(0, 2)));
+    const created = api.issues.find((found) => found.title.startsWith("Volumes cannot be mounted on 2 nodes"));
+    expect(created).toBeDefined();
+    expect(visible(created?.body ?? "")).toContain("Replaces #1, #2");
+    expect(issue(1).state).toBe("closed");
+    expect(issue(2).state).toBe("closed");
+    expect(issue(1).body).toContain(`> **Closed by Night Shift:** Grouped into #${String(created?.number)}`);
+    expect(result.closed.map((ref) => ref.number).toSorted()).toEqual([1, 2]);
+    expect(await writesOf(() => run(2, grouped(2, NODES.slice(0, 2))))).toEqual([]);
   });
 });

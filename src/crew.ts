@@ -22,6 +22,7 @@ import {
 } from "@future-agi/omega-core";
 import { z } from "zod";
 import { diagnose, locatorFromConfig, type SlowContext } from "./agents/diagnostician.ts";
+import { groupRoots } from "./agents/grouping.ts";
 import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
 import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkDeps, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
@@ -616,7 +617,7 @@ export function buildCrew(options: CrewOptions): Crew {
     slow: SlowContext,
   ): { findings: Finding[]; triage: TriageSummary } {
     const untriaged = (status: TriageSummary["status"], reason: string): { findings: Finding[]; triage: TriageSummary } => ({
-      findings: diagnose(verified.findings, locator, deploys, slow),
+      findings: groupRoots(diagnose(verified.findings, locator, deploys, slow)),
       triage: { status, reason, severityChanges: 0, causes: 0 },
     });
     if (!verified.askModel) {
@@ -641,7 +642,7 @@ export function buildCrew(options: CrewOptions): Crew {
     const partial = outcome.covered < total;
     log.info("triage.applied", { tickId, severityChanges: outcome.severityChanges, causes: outcome.causes, covered: outcome.covered, of: total });
     return {
-      findings: diagnose(mergeTriaged(verified.findings, outcome.findings), locator, deploys, slow),
+      findings: groupRoots(diagnose(mergeTriaged(verified.findings, outcome.findings), locator, deploys, slow)),
       triage: {
         status: partial ? "partial" : "applied",
         ...(partial ? { reason: `the answer covered ${String(outcome.covered)} of ${String(total)} findings` } : {}),

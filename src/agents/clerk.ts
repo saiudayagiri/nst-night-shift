@@ -7,6 +7,7 @@ import { REPO_SCOPE } from "../checks/repo.ts";
 import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
+import { groupedNodeCount, isGroupRoot } from "./grouping.ts";
 import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
 import { countsOnly, DEFAULT_PERSONAL_NAMESPACE_PATTERNS, scrubbedIssues, scrubContextOf, type PersonalScope } from "../scrub.ts";
 import { safePath } from "../paths.ts";
@@ -763,7 +764,9 @@ export function handCheck(finding: Finding, urls: readonly string[] = []): strin
         `${kubectl} -n longhorn-system get volumes.longhorn.io`,
       ];
     case "cluster":
-      return [`${kubectl} get nodes`];
+      return finding.kind === "volume-mount-failed"
+        ? [`${kubectl} get pods -A -o wide`, `${kubectl} -n longhorn-system get volumes.longhorn.io`]
+        : [`${kubectl} get nodes`];
     case "namespaced": {
       const namespaced = `${kubectl} -n ${sh(target.namespace)}`;
       if (target.resource === "tls") {
@@ -841,6 +844,8 @@ export interface RenderOptions {
   readonly cause?: RelatedIssue | undefined;
   /** Titles of the findings of this tick that this finding is the root of. They get no issue of their own. */
   readonly affected?: readonly string[] | undefined;
+  /** Issue numbers of the open issues this grouped root replaces: the body says "Replaces #1, #2". */
+  readonly replaces?: readonly number[] | undefined;
   readonly urls?: readonly string[];
   /** How to get a shell with kubectl, by cluster name. */
   readonly access?: Readonly<Record<string, string>> | undefined;
@@ -861,7 +866,7 @@ export interface RenderedIssue {
  * detail is one line. Each line is made safe to publish on its own.
  */
 function shownDetail(finding: Finding): string {
-  if (finding.kind !== PR_REVIEW_DIGEST && finding.kind !== "slow-request") {
+  if (finding.kind !== PR_REVIEW_DIGEST && finding.kind !== "slow-request" && !isGroupRoot(finding)) {
     return plain(finding.detail);
   }
   const lines = finding.detail
@@ -879,6 +884,10 @@ export function kindTitle(kind: string): string {
 
 /** An issue's title. It never changes while the issue is open, so it holds nothing that moves. */
 function issueTitle(finding: Finding): string {
+  const nodes = finding.kind === "volume-mount-failed" && isGroupRoot(finding) ? groupedNodeCount(finding) : undefined;
+  if (nodes !== undefined) {
+    return oneLine(`${TITLES.get(finding.kind) ?? finding.kind} on ${String(nodes)} nodes (${finding.cluster})`);
+  }
   const title = oneLine(`${TITLES.get(finding.kind) ?? finding.kind}: ${finding.subject} (${finding.cluster})`);
   return title.length > MAX_TITLE_CHARS ? `${title.slice(0, MAX_TITLE_CHARS)}…` : title;
 }
@@ -973,6 +982,9 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     `**Where:** ${whereOf(finding, target, options.issuesRepo)}`,
     "",
     `**Since:** ${when(options.since)}. That is when Night Shift first saw it.`,
+    ...(options.replaces === undefined || options.replaces.length === 0
+      ? []
+      : ["", `Replaces ${options.replaces.toSorted((a, b) => a - b).map((number) => `#${String(number)}`).join(", ")}`]),
     "",
     `**Severity:** ${finding.severity}`,
     "",
@@ -1330,6 +1342,23 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const relatedOf = (finding: Finding): RelatedIssue[] =>
     relatedIssues(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
+  /** The open issues a grouped root replaces: those of its symptoms, and what its own issue already says. */
+  const replacedBy = new Map<string, Issue[]>();
+  for (const [symptom, root] of linkedTo) {
+    const old = tracked.get(symptom)?.[0]?.issue;
+    if (old !== undefined && isGroupRoot(root)) {
+      replacedBy.set(root.fingerprint, [...(replacedBy.get(root.fingerprint) ?? []), old]);
+    }
+  }
+  const replacesOf = (finding: Finding): number[] => {
+    if (!isGroupRoot(finding)) {
+      return [];
+    }
+    const said = /^Replaces (#\d+(?:, #\d+)*)$/m.exec(tracked.get(finding.fingerprint)?.[0]?.issue.body ?? "")?.[1];
+    const before = said === undefined ? [] : [...said.matchAll(/\d+/g)].map((match) => Number(match[0]));
+    return [...new Set([...before, ...(replacedBy.get(finding.fingerprint) ?? []).map((issue) => issue.number)])];
+  };
+
   const causeOf = (finding: Finding): RelatedIssue | undefined =>
     causeIssue(finding, present, (fingerprint) => tracked.get(fingerprint)?.[0]?.issue.number);
 
@@ -1386,7 +1415,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         // The root has no issue yet (a warning waits a tick): keep this one open until there is a number to point at.
         tally.unchanged += 1;
       } else {
-        plan.push({ type: "close", rank: 4, fingerprint, issue, reason: "linked", why: `> **Closed by Night Shift:** Now tracked in #${String(rootNumber)}` });
+        plan.push({ type: "close", rank: 4, fingerprint, issue, reason: "linked", why: `> **Closed by Night Shift:** ${isGroupRoot(linkedRoot) ? "Grouped into" : "Now tracked in"} #${String(rootNumber)}` });
       }
       continue;
     }
@@ -1434,6 +1463,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         related: relatedOf(finding),
         cause: causeOf(finding),
         affected: affected.get(fingerprint),
+        replaces: replacesOf(finding),
       });
       const labels = wantedLabels(issue.labels, finding.severity);
       const rewrite =
@@ -1574,7 +1604,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         tally.unchanged += 1;
         return;
       }
-      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding), affected: affected.get(fingerprint) });
+      const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding), affected: affected.get(fingerprint), replaces: replacesOf(work.finding) });
       const revived = await closedByOthers(fingerprint);
       if (revived !== undefined) {
         // Someone else closed it (a person, or another copy of Night Shift) and it is still there: the same issue is opened again.
@@ -1603,6 +1633,18 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
       record(key);
       tally.created.push(ref);
       log.info("clerk.issue_created", { ...base, ...ref, key, severity: work.finding.severity, title: rendered.title });
+      // A grouped root closes the issues it replaces at once, with a one-line note.
+      for (const old of replacedBy.get(fingerprint) ?? []) {
+        const closeKey = `${tick.id}/close/${String(old.number)}`;
+        if (applied(closeKey)) {
+          continue;
+        }
+        spend();
+        await github.updateIssue(old.number, { state: "closed", body: `> **Closed by Night Shift:** Grouped into #${String(issue.number)}\n\n${old.body}` });
+        record(closeKey);
+        tally.closed.push({ fingerprint: readMarkers(old.body)?.fingerprint ?? "", number: old.number, url: old.url });
+        log.info("clerk.issue_closed", { ...base, number: old.number, key: closeKey, reason: "grouped" });
+      }
       return;
     }
 
