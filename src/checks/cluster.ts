@@ -98,6 +98,8 @@ export interface ClusterCheckContext {
   readonly userNamespacePrefix?: string;
   /** Namespaces whose workloads are all personal (for example `apps`), like a student namespace but not named by a prefix. */
   readonly userNamespaces?: readonly string[];
+  /** Namespace globs (`s-*`, `proj-*`) that are personal, in addition to `userNamespacePrefix`. */
+  readonly personalNamespacePatterns?: readonly string[];
   /** How far back a stopped user run counts: one tick interval. Default: 30 minutes. */
   readonly userRunWindowMs?: number;
   /** Gets the user runs, with their namespaces. It is for `$DATA_DIR/private` and the webhook, never for a Finding. */
@@ -989,6 +991,8 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
 
   const watchesCronJobs = (context.cronJobs ?? []).length > 0;
   const prefix = context.userNamespacePrefix === "" ? undefined : context.userNamespacePrefix;
+  const personalPatterns = context.personalNamespacePatterns ?? [];
+  const watchesStudents = prefix !== undefined || personalPatterns.length > 0;
   const patterns = context.logSignals?.patterns ?? [];
   const selectors = patterns.length > 0 ? (context.logSignals?.selectors ?? []) : [];
 
@@ -1000,7 +1004,7 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     read("ingress TLS", () => reader.listIngressTLS()),
     read("deployments", () => reader.listDeployments()),
     readIf(watchesCronJobs, "cronjobs", () => reader.listCronJobs()),
-    readIf(watchesCronJobs || prefix !== undefined || (context.userNamespaces ?? []).length > 0, "jobs", () => reader.listJobs()),
+    readIf(watchesCronJobs || watchesStudents || (context.userNamespaces ?? []).length > 0, "jobs", () => reader.listJobs()),
     Promise.all(
       selectors.map(async ({ namespace, labelSelector }): Promise<LogSignalReading | undefined> => {
         const result = await read(`logs of ${namespace}/${labelSelector}`, () => reader.readLogSignals({ namespace, labelSelector, patterns }));
@@ -1026,9 +1030,9 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
 
   const snapshot = { nodes, pods, events, pvcs, ingressTLS, deployments, cronJobs, jobs, logSignals };
   // Personal workloads never reach the generic rules: they become counts here and detail in the private sink.
-  const { rest, personal } = splitPersonal(snapshot, { prefix, namespaces: context.userNamespaces });
+  const { rest, personal } = splitPersonal(snapshot, { prefix, patterns: personalPatterns, namespaces: context.userNamespaces });
   const runs = [
-    ...(prefix === undefined ? [] : userRunsOf(snapshot, { cluster: context.cluster, prefix, now: context.now, windowMs: context.userRunWindowMs ?? 30 * MINUTE_MS })),
+    ...(!watchesStudents ? [] : userRunsOf(snapshot, { cluster: context.cluster, prefix: prefix ?? "", patterns: personalPatterns, now: context.now, windowMs: context.userRunWindowMs ?? 30 * MINUTE_MS })),
     ...personalRuns(personal, context),
   ];
   context.onUserRuns?.(runs);

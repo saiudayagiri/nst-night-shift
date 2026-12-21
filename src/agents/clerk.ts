@@ -8,6 +8,7 @@ import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
 import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
+import { countsOnly, DEFAULT_PERSONAL_NAMESPACE_PATTERNS, scrubbedIssues, scrubContextOf, type PersonalScope } from "../scrub.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
   GitHubError,
@@ -134,6 +135,14 @@ export interface ClerkDeps {
   readonly openAfterPresentTicks?: number;
   /** Ticks in a row a new severity must hold before the issue gets a comment. Default: 2. */
   readonly commentAfterSeverityTicks?: number;
+  /**
+   * The scopes this deployment checks (cluster names and the check scopes it runs). An open issue
+   * whose marker has another scope belongs to another copy of Night Shift and is left alone.
+   * Undefined: every scope is ours.
+   */
+  readonly scopes?: readonly string[] | undefined;
+  /** What is personal (config `personalNamespacePatterns`, `userNamespaces`). Default: `s-*`, `proj-*`. */
+  readonly personal?: PersonalScope | undefined;
 }
 
 export interface IssueRef {
@@ -1241,8 +1250,10 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   }
   const log = deps.log ?? createRunLog();
   // Info findings never become issues: they are in the morning report's notes only.
-  const findings = distinct(tick.findings, log, tick.id).filter((finding) => finding.severity !== "info");
-  const { github } = deps;
+  const personal: PersonalScope = deps.personal ?? { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS };
+  // PRIVACY: personal findings leave as counts, and every text sent to GitHub is scrubbed on the way out.
+  const findings = countsOnly(distinct(tick.findings, log, tick.id), personal).filter((finding) => finding.severity !== "info");
+  const github = deps.github === undefined ? undefined : scrubbedIssues(deps.github, scrubContextOf(tick.findings, personal));
   if (github === undefined) {
     return dryRun(tick, deps, findings, log);
   }
@@ -1280,11 +1291,23 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
 
   /** The open issues of each fingerprint, oldest first. More than one means a duplicate got through. */
   const tracked = new Map<string, { issue: Issue; marker: IssueMarker | undefined }[]>();
+  // The scopes this deployment checks. Another copy's issues (same repo, same token) are not ours to touch.
+  const ownScopes = deps.scopes === undefined ? undefined : new Set([...deps.scopes, ...findings.map((finding) => finding.cluster)]);
+  const isForeign = (marker: IssueMarker | undefined): boolean => ownScopes !== undefined && marker !== undefined && !ownScopes.has(marker.scope);
+  let foreign = 0;
   for (const issue of listed.toSorted((a, b) => a.number - b.number)) {
     const markers = readMarkers(issue.body);
+    if (markers !== undefined && isForeign(markers.marker)) {
+      foreign += 1;
+      continue;
+    }
     if (markers !== undefined) {
       tracked.set(markers.fingerprint, [...(tracked.get(markers.fingerprint) ?? []), { issue, marker: markers.marker }]);
     }
+  }
+
+  if (foreign > 0) {
+    log.info("clerk.foreign_scope_skipped", { ...base, count: foreign });
   }
 
   // --- plan ---
@@ -1494,6 +1517,30 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
     }
   };
 
+  // The closed issues, read once and only when a new issue is about to be opened.
+  let closedList: Issue[] | undefined;
+  const closedByOthers = async (fingerprint: string): Promise<Issue | undefined> => {
+    if (closedList === undefined) {
+      try {
+        closedList = await github.listIssues({ label: NIGHT_SHIFT_LABEL, state: "closed" });
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error instanceof GitHubRateLimitError) {
+          throw error;
+        }
+        log.warn("clerk.closed_list_failed", { ...base, error: error.reason });
+        closedList = [];
+      }
+    }
+    const ours = (number: number): boolean => Object.keys(state.applied).some((key) => key.endsWith(`/close/${String(number)}`));
+    return closedList
+      .filter((issue) => issue.state === "closed" && !ours(issue.number))
+      .filter((issue) => {
+        const markers = readMarkers(issue.body);
+        return markers?.fingerprint === fingerprint && !isForeign(markers.marker);
+      })
+      .toSorted((a, b) => b.number - a.number)[0];
+  };
+
   const migrated = new Set<number>();
   const perform = async (work: Work): Promise<void> => {
     const { fingerprint } = work;
@@ -1527,6 +1574,26 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
         return;
       }
       const rendered = renderIssue(work.finding, { ...rendering, since: work.finding.firstSeen, related: relatedOf(work.finding), cause: causeOf(work.finding), affected: affected.get(fingerprint) });
+      const revived = await closedByOthers(fingerprint);
+      if (revived !== undefined) {
+        // Someone else closed it (a person, or another copy of Night Shift) and it is still there: the same issue is opened again.
+        const reopenKey = `${tick.id}/reopen/${fingerprint}`;
+        const ref = { fingerprint, number: revived.number, url: revived.url };
+        await ensureLabels(rendered.labels);
+        if (!applied(`${reopenKey}/comment`)) {
+          spend();
+          await github.createComment(revived.number, `Reopened: still seen at ${when(at)}`);
+          record(`${reopenKey}/comment`);
+          tally.commented.push(ref);
+        }
+        spend();
+        await github.updateIssue(revived.number, { state: "open", body: rendered.body, labels: rendered.labels });
+        state.issues[fingerprint] = openIssue(revived, work.finding.severity, work.finding.firstSeen, work.finding.rootCause);
+        record(key);
+        tally.updated.push(ref);
+        log.info("clerk.issue_reopened", { ...base, ...ref, key, severity: work.finding.severity });
+        return;
+      }
       await ensureLabels(rendered.labels);
       spend();
       const issue = await github.createIssue({ title: rendered.title, body: rendered.body, labels: rendered.labels });

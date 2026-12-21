@@ -430,6 +430,16 @@ export function buildCrew(options: CrewOptions): Crew {
     webhookUrl: options.userRunWebhook,
     ...(options.userRunFetch === undefined ? {} : { fetch: options.userRunFetch }),
   });
+  /** The scopes this deployment checks: the clerk leaves the issues of any other scope alone (another copy owns them). */
+  const checkedScopes = [
+    ...config.clusters.map((cluster) => cluster.name),
+    SITES_SCOPE,
+    REPO_SCOPE,
+    TRACKER_SCOPE,
+    ...(config.deployTargets.length > 0 ? [DEPLOYS_SCOPE] : []),
+    ...(config.sonarProjects.length > 0 ? [SONAR_SCOPE] : []),
+  ];
+  const personalScope = { patterns: config.personalNamespacePatterns, namespaces: unique(config.clusters.flatMap((cluster) => cluster.userNamespaces)) };
   const checks = createChecks(options, history, options.deployStore ?? fileDeployStore(dataDir), { dataDir, userRuns });
 
   /** A check never fails its step: whatever goes wrong, the scope is unread and the tick goes on. */
@@ -574,7 +584,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
-        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, ...options.clerkRules },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, scopes: checkedScopes, personal: personalScope, ...options.clerkRules },
       );
       const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
       return json(outcome);
@@ -941,6 +951,9 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
       ...diagnosticsOf(config.diagnostics, target.name),
       ...(target.userNamespacePrefix === null ? {} : { userNamespacePrefix: target.userNamespacePrefix }),
       userNamespaces: target.userNamespaces,
+      // `null` switches the student rules off for this cluster; a prefix other than the default adds its glob.
+      personalNamespacePatterns:
+        target.userNamespacePrefix === null ? [] : unique([...config.personalNamespacePatterns, ...(target.userNamespacePrefix === "s-" ? [] : [`${target.userNamespacePrefix}*`])]),
       userRunWindowMs: config.schedule.tickMinutes * 60_000,
       onUserRuns: (found: readonly UserRun[]) => void runs.push(...found),
     }).then((all) => all.filter((found) => !inOwnStartup(found, now)));

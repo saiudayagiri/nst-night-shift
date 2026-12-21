@@ -20,6 +20,10 @@ clusters:
     # A workload with the label nst.io/owner or owner is personal in any namespace.
     userNamespaces: []
 
+# Top-level, optional. Namespace globs whose workloads are personal (counts only in public; every text sent to
+# GitHub is scrubbed of them). Default: ["s-*", "proj-*"].
+# personalNamespacePatterns: ["s-*", "proj-*"]
+
 # Sites to probe. An entry is a URL, or { url, cluster } to say which cluster serves it. A cluster problem
 # (node not ready, tunnel down, ...) is only blamed for the sites of that cluster; a site with no cluster is never blamed on one.
 # `label` (optional) is the name the morning report uses; without it the report shows the host.

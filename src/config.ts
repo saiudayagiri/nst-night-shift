@@ -291,6 +291,13 @@ const configShape = z.strictObject({
    * report lists them in a "Fixer" section, read from GitHub alone. `[]`: no section.
    */
   fixerRepos: z.array(z.string().regex(REPO, "expected owner/name")).default([]),
+  /**
+   * Namespace globs (`*` = any name characters) whose workloads are personal: counts only in public,
+   * and `scrubPublic` removes them from every text sent to GitHub. Added to the per-cluster `userNamespaces`.
+   */
+  personalNamespacePatterns: z
+    .array(z.string().regex(/^[a-z0-9*][a-z0-9*-]*$/, "use lowercase letters, digits, dashes and *"))
+    .default(["s-*", "proj-*"]),
   /** SonarCloud projects the SonarQube Watcher reads (GET only). `[]`: off. */
   sonarProjects: z.array(sonarProjectSchema).default([]),
   tracker: trackerSchema.prefault({}),

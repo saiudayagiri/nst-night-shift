@@ -1,4 +1,5 @@
 import { makeFinding, type Finding, type Severity } from "../findings.ts";
+import { globToRegExp } from "../scrub.ts";
 import type { RawCondition, RawDeployment, RawEvent, RawJob, RawPod } from "../tools/k8s.ts";
 
 /**
@@ -68,6 +69,8 @@ export interface UserRun {
 /** Which workloads are personal: namespaces `<prefix>…`, the listed namespaces, and anything with an owner label. */
 export interface UserScope {
   readonly prefix?: string | undefined;
+  /** Namespace globs (`s-*`, `proj-*`). */
+  readonly patterns?: readonly string[] | undefined;
   readonly namespaces?: readonly string[] | undefined;
 }
 
@@ -86,13 +89,14 @@ export interface UserRunSnapshot {
 export interface UserRunContext {
   readonly cluster: string;
   readonly prefix: string;
+  readonly patterns?: readonly string[] | undefined;
   readonly now: Date;
   /** Stopped runs count when they stopped after `now - windowMs`: one tick interval. */
   readonly windowMs: number;
 }
 
-export function isUserNamespace(namespace: string | undefined, prefix: string): boolean {
-  return prefix !== "" && namespace?.startsWith(prefix) === true;
+export function isUserNamespace(namespace: string | undefined, prefix: string, patterns: readonly string[] = []): boolean {
+  return (prefix !== "" && namespace?.startsWith(prefix) === true) || (namespace !== undefined && patterns.some((pattern) => globToRegExp(pattern).test(namespace)));
 }
 
 interface Meta {
@@ -116,11 +120,12 @@ type Lists = Partial<Record<"pods" | "events" | "pvcs" | "deployments" | "jobs" 
  */
 export function splitPersonal<T extends Lists>(snapshot: T, scope: UserScope): { rest: T; personal: T } {
   const prefix = scope.prefix ?? "";
+  const patterns = scope.patterns ?? [];
   const listed = new Set(scope.namespaces ?? []);
   const labeled = new Set((snapshot.deployments ?? []).map(metaOf).filter(hasOwnerLabel).map((meta) => `${meta.namespace ?? ""}/${meta.name ?? ""}`));
   const classify = (item: unknown): "student" | "personal" | "rest" => {
     const meta = metaOf(item);
-    if (isUserNamespace(meta.namespace, prefix)) {
+    if (isUserNamespace(meta.namespace, prefix, patterns)) {
       return "student";
     }
     const owner = meta.ownerReferences?.[0];
@@ -132,7 +137,7 @@ export function splitPersonal<T extends Lists>(snapshot: T, scope: UserScope): {
       : "rest";
   };
   const byNamespace = (namespace: string | undefined): "student" | "personal" | "rest" =>
-    isUserNamespace(namespace, prefix) ? "student" : namespace !== undefined && listed.has(namespace) ? "personal" : "rest";
+    isUserNamespace(namespace, prefix, patterns) ? "student" : namespace !== undefined && listed.has(namespace) ? "personal" : "rest";
   const pick = <I>(items: readonly I[] | undefined, which: "personal" | "rest", sort: (item: I) => "student" | "personal" | "rest") =>
     items?.filter((item) => sort(item) === which);
   const side = (which: "personal" | "rest"): T => ({
@@ -220,7 +225,7 @@ function waitingReason(pod: RawPod, events: readonly RawEvent[]): WaitingReason 
 
 /** Every user run that stopped in the window, and every one that has been waiting for too long. */
 export function userRunsOf(snapshot: UserRunSnapshot, context: UserRunContext): UserRun[] {
-  const mine = (namespace: string | undefined): namespace is string => isUserNamespace(namespace, context.prefix);
+  const mine = (namespace: string | undefined): namespace is string => isUserNamespace(namespace, context.prefix, context.patterns);
   const found = new Map<string, UserRun>();
   const add = (item: UserRun): void => {
     found.set(item.key, item);

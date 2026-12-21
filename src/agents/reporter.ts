@@ -10,6 +10,7 @@ import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readSonarStatuses } from "../sonar-state.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { FIX_LABEL, readGateMarker, readPrMarker } from "../fixer/marker.ts";
+import { scrubbedIssues, scrubContextOf, scrubPublic, type ScrubContext } from "../scrub.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
 import type { FixerPull, FixerPullReader } from "../tools/github-read.ts";
 import { ClerkStateError, fileClerkStore, kindTitle, knownKinds, NIGHT_SHIFT_LABEL, NIGHT_SHIFT_LABEL_SPEC, runbookOf, type ClerkState, type ClerkStore } from "./clerk.ts";
@@ -1958,6 +1959,23 @@ async function morningReportIssue(request: ReportRequest, github: GitHubIssues, 
   return issue;
 }
 
+/** What is personal for this report: the config's patterns and every namespace the window's findings were filed under. */
+function reportScrubContext(request: ReportRequest, deps: ReporterDeps): ScrubContext {
+  const scope = { patterns: deps.config.personalNamespacePatterns, namespaces: deps.config.clusters.flatMap((cluster) => cluster.userNamespaces) };
+  const subjects: { subject: string }[] = [];
+  for (const line of readRunLog(deps.dataDir, new Date(request.from), new Date(request.to))) {
+    if (line.event === "tick.finished" && Array.isArray(line.findings)) {
+      for (const finding of line.findings as unknown[]) {
+        const subject = (finding as { subject?: unknown } | null)?.subject;
+        if (typeof subject === "string") {
+          subjects.push({ subject });
+        }
+      }
+    }
+  }
+  return scrubContextOf(subjects, scope);
+}
+
 /**
  * Writes the report of `request` and posts it. Safe to run again at any point: the file is written
  * once and then kept, the issue is found by its marker, and the comment by the marker of its date.
@@ -1966,8 +1984,11 @@ async function morningReportIssue(request: ReportRequest, github: GitHubIssues, 
  * due, and the caller runs it again after the next tick.
  */
 export async function runReporter(request: ReportRequest, deps: ReporterDeps, options: ReportOptions = {}): Promise<ReportResult> {
-  const { dataDir, log, github } = deps;
+  const { dataDir, log } = deps;
   const { date } = request;
+  // PRIVACY: the findings of the window say which namespaces and workloads are personal; no text leaves without `scrubPublic`.
+  const scrub = reportScrubContext(request, deps);
+  const github = deps.github === undefined ? undefined : scrubbedIssues(deps.github, scrub);
   const preview = options.preview === true;
   const store = deps.store ?? fileReporterStore(dataDir, log);
   const file = reportFile(dataDir, date);
@@ -1978,7 +1999,7 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
     const facts = gatherFacts(request, deps);
     const summary = await writeSummary(facts, deps);
     const fixer = await readFixer(request, deps);
-    text = renderReport(fixer === undefined ? facts : { ...facts, fixer }, summary.text);
+    text = scrubPublic(renderReport(fixer === undefined ? facts : { ...facts, fixer }, summary.text), scrub);
     written = { summary: summary.source, ...(summary.reason === undefined ? {} : { summaryReason: summary.reason }) };
     if (!preview) {
       // The summary for the next report to compare with goes first: the .md is what says the report is whole.
@@ -1990,6 +2011,7 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
     written = { summary: "kept" };
     log.info("reporter.kept", { date, file, message: "the report was written by an earlier run and is posted as it is" });
   }
+  text = scrubPublic(text, scrub);
   const base = { date, text, ...(preview ? {} : { file }), ...written };
 
   const finish = (outcome: "posted" | "already-posted" | "dry-run", issue?: IssueLink, comment?: string): ReportResult => {
