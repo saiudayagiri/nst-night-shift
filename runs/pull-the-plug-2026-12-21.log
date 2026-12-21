@@ -1,0 +1,13 @@
+# pull-the-plug test on the Pune cluster, started 2026-12-21T11:29:03Z
+open night-shift issues before: 16
+waiting for a tick in progress (ticks/current.json without ticks/last.json for it)...
+tick in progress: {"id":"tick-2026-12-21T11-30-00Z","now":"2026-12-21T11:30:00.000Z"}
+deleting pod/night-shift-854994c584-65xjx mid-tick
+pod "night-shift-854994c584-65xjx" deleted from night-shift namespace
+waiting for the new pod...
+Waiting for deployment "night-shift" rollout to finish: 0 of 1 updated replicas are available...
+deployment "night-shift" successfully rolled out
+looking for the resume line:
+resumed from checkpoint workflow_checkpoint_cd8661c1-8a81-46ec-8c28-266e75665d7c at step verifier
+open night-shift issues after: 17
+# finished 2026-12-21T11:32:28Z
