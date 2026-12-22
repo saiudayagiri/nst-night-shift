@@ -4,6 +4,30 @@ Real logs from Night Shift's runs. Each line is one event written by the crew's 
 that the names of three people's personal workloads were replaced with `(personal workload)` before the file was
 committed.
 
+## 2026-12-21 → 2026-12-22: second unattended night on Pune (the cleaner one)
+
+File: [`2026-12-21-pune-unattended.jsonl`](2026-12-21-pune-unattended.jsonl) (1,631 events)
+
+| | |
+|---|---|
+| Code | commit `6301496` (grouping of one-cause issues, privacy guard, scope-owned issues), deployed 2026-12-21 12:08 UTC |
+| First tick | 2026-12-21 12:30 UTC (18:00 IST) |
+| Last event in this file | 2026-12-22 02:32 UTC (08:02 IST); the pod kept running after the export |
+| Unattended | **14 h+**, nobody touched the pod or its config |
+| Ticks | **29 of 29 succeeded**, none resumed (no crash); median 96 s, longest 218 s |
+| Issues | **0 new issues opened** by this copy all night. 124 updates, 30 closed, 30 reopened (see below) |
+| Triage model | applied on 28 ticks, unavailable on 1; 50 model guesses about causes were dropped because no check backed them (the guard added in `d367034`) |
+| Morning report | posted 2026-12-22 01:32 UTC (07:02 IST) on issue #20 |
+
+Root causes it kept open all night: Longhorn volumes failing on 5 Pune nodes (one issue, #191), overleaf crash loop, students'
+runs stopped/waiting (counts only), Team Memory with no backend, tracker PRs waiting for review, new bugs on the tracker's
+SonarQube project, and the tracker's refresh schedule falling behind.
+
+**What went wrong:** the old copy on Rishihood was still running with the old token. From Rishihood, Cloudflare resets
+connections to our sites, so it filed false "tracker down" and "slow request" issues (#192–#227) and closed this copy's
+real issues. This copy reopened its 30 real issues (the same numbers, no duplicates) and closed the 30 false ones once its
+own checks showed the sites were fine. Deleting the old token ends this; it does not need a code change.
+
 ## 2026-12-20 → 2026-12-21: unattended run on the Pune cluster
 
 File: [`2026-12-20-pune-unattended.jsonl`](2026-12-20-pune-unattended.jsonl) (2,217 events)
