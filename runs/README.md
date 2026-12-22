@@ -81,3 +81,15 @@ File: [`pull-the-plug-2026-12-21.log`](pull-the-plug-2026-12-21.log), 2026-12-21
 - Open issues went from 16 to 17, and no fingerprint appears twice among the open issues. The one extra is not a
   duplicate: in that tick the Clerk **reopened** #182 and #183, which the old Rishihood copy had closed while the
   problems were still there (the behaviour added in `85bcc3f`), and one other issue had closed meanwhile.
+
+## 22 Dec: the outage (Night Shift was down for 8 hours)
+
+- **What happened:** node `nst-n7` on Pune reached disk pressure (828 of 980 GB used). At 05:30 UTC the kubelet evicted Night Shift and its Ollama pod, and refused new pods on that node. Their volumes were pinned to the node, so nothing could restart elsewhere.
+- **How long:** 05:30 to about 13:30 UTC. No tick ran, no issue was filed, and nothing told anyone. A person noticed during a deploy.
+- **What we did:** moved Night Shift to `nst-n4` and Ollama to `nst-n2` with new volumes. The old volumes are kept on `nst-n7`; nothing was deleted there. History before the move is in the two log files above.
+- **What changed in the code (commit `1ec88f8`):**
+  - a `node-pressure` check: it filed [#252](https://github.com/saiudayagiri/nst-night-shift/issues/252) for `nst-n7` on its first tick
+  - a heartbeat issue ([#255](https://github.com/saiudayagiri/nst-night-shift/issues/255)), rewritten at the end of every tick
+  - a watchdog workflow that opens "Night Shift is silent" when the heartbeat is older than 75 minutes
+- **Also fixed that day (commit `27bff53`):** the slow-request issue for the tracker was closed as "Now tracked in" an unrelated crash loop. A workload now explains a site only when it runs in that site's namespace.
+

@@ -13,8 +13,9 @@ Built for the WeMakeDevs Night Shift hackathon (17–23 Dec 2026). The plan and 
 | SonarQube (gate passing on main) | <https://sonarcloud.io/project/overview?id=saiudayagiri_nst-night-shift> |
 | Unattended run log | [runs/2026-12-20-pune-unattended.jsonl](runs/2026-12-20-pune-unattended.jsonl): 20 h 48 min, 42/42 ticks. Read [runs/README.md](runs/README.md) first |
 | Pull the plug on the real cluster | [runs/pull-the-plug-2026-12-21.log](runs/pull-the-plug-2026-12-21.log) |
-| Fixer PRs, merged only after SonarQube passed | [PR 1](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pull/1) and [PR 2](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pull/2). SonarQube then marked 3 issues CLOSED FIXED (bugs 66 → 63) |
+| Fixer PRs, merged only after SonarQube passed | [7 merged PRs](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pulls?q=is%3Apr+is%3Amerged), for example [PR 1](https://github.com/saiudayagiri/Open-Source-Tracker-NST/pull/1). SonarQube then closed the issues (bugs 66 → 57) |
 | Night Shift catching its own gate failing | Issue #185. Tirion fixed all 30 new SonarQube issues (commit `83da776`) and the gate is green again |
+| Heartbeat and watchdog | Issue [#255](https://github.com/saiudayagiri/nst-night-shift/issues/255) is rewritten after every tick. [watchdog.yml](.github/workflows/watchdog.yml) opens "Night Shift is silent" when it is older than 75 minutes |
 
 ## The crew
 
@@ -135,7 +136,14 @@ Checks: `npm run lint`, `npm run typecheck`, `npm test`.
 
 ## What went wrong and what we fixed
 
-An old copy of Night Shift fought the new one over issues. A personal namespace name reached a public issue. The CPU model was slow. Read the honest list in [runs/README.md](runs/README.md#what-went-wrong-honestly). The build, session by session, is in [docs/BUILD_LOG.md](docs/BUILD_LOG.md).
+- **Two copies fought.** An old copy on the Rishihood cluster kept closing and reopening the new copy's issues. Each copy now owns only the issues of the clusters it checks.
+- **Names leaked.** A personal namespace name reached a public issue. Every public write now passes one privacy filter, and the old text was redacted.
+- **Night Shift went down for 8 hours and nobody noticed** (22 Dec). Its node ran out of disk and Kubernetes evicted it. It now checks node pressure, writes a heartbeat issue every tick, and a GitHub Actions watchdog raises an alarm when the heartbeat stops.
+- **A wrong link.** A slow tracker was filed under an unrelated crash loop in the same cluster. A workload now explains a site only when it runs in that site's namespace.
+- **The morning report contradicted itself** ("nothing needs a person" above a critical problem). Code now checks the model's summary against the facts.
+- **The CPU model was slow.** Triage has a time budget and the tick goes on without it.
+
+The longer account is in [runs/README.md](runs/README.md#what-went-wrong-honestly). The build, session by session, is in [docs/BUILD_LOG.md](docs/BUILD_LOG.md).
 
 ## AI tools used
 
