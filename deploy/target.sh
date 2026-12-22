@@ -16,7 +16,7 @@ case "$TARGET" in
   pune)
     T_HOST=nst-cluster
     T_KUBECTL="kubectl"
-    NODE=nst-n7
+    NODE=nst-n4
     CONFIG=deploy/config.pune.yaml
     CLUSTER=pune
     ;;
