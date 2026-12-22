@@ -75,6 +75,11 @@ export function isImmediate(finding: Pick<Finding, "kind" | "severity">): boolea
   return finding.severity === "critical" || IMMEDIATE_KINDS.has(finding.kind) || finding.kind.startsWith("deploy-");
 }
 
+/** The one issue the Clerk keeps up to date at the end of every tick, and never closes. The watchdog workflow reads it. */
+export const HEARTBEAT_TITLE = "Night Shift heartbeat";
+/** `<!-- night-shift:heartbeat {"ts":"<ISO time the tick finished>"} -->` */
+export const HEARTBEAT_MARKER = /<!-- night-shift:heartbeat (\{[^}]*\}) -->/;
+
 const SEVERITY_LABEL_PREFIX = "severity:";
 /** The label every issue of Night Shift carries, the Reporter's "Morning report" issue included. */
 export const NIGHT_SHIFT_LABEL_SPEC: LabelSpec = {
@@ -158,8 +163,22 @@ export interface ClerkDeps {
   readonly scopes?: readonly string[] | undefined;
   /** What is personal (config `personalNamespacePatterns`, `userNamespaces`). Default: `s-*`, `proj-*`. */
   readonly personal?: PersonalScope | undefined;
+  /** What the heartbeat issue shows besides the tick. */
+  readonly heartbeat?: HeartbeatInfo | undefined;
+  /** The wall clock at the end of the tick (for the heartbeat). Default: `new Date()`. */
+  readonly clock?: (() => Date) | undefined;
   /** Where the personal names of earlier ticks are kept (`scrub/personal-names.json`). Undefined: not kept. */
   readonly dataDir?: string | undefined;
+}
+
+/** What the heartbeat issue says about this deployment. */
+export interface HeartbeatInfo {
+  /** The deployment's name, for example the cluster it runs for. */
+  readonly deployment?: string | undefined;
+  /** The commit it runs (env `NIGHT_SHIFT_REF`). */
+  readonly ref?: string | undefined;
+  /** Minutes between ticks, for "next expected". Default 30. */
+  readonly tickMinutes?: number | undefined;
 }
 
 export interface IssueRef {
@@ -391,6 +410,8 @@ export function detailSignature(detail: string): string {
 const WHAT_IS_WRONG = new Map<string, string>([
   ["node-not-ready", "A node is not Ready. Its pods may be stopped, and new pods cannot be scheduled on it."],
   ["node-long-down", "A node has been not Ready for more than 7 days. It is not coming back by itself: its pods were moved or are stuck, and it still shows up as a problem."],
+  ["node-pressure", "A node reports disk, memory or PID pressure. The kubelet evicts pods from it and refuses new ones until the pressure is gone, so workloads pinned to it (local-path volumes) stay down."],
+  ["pod-evicted", "A pod was evicted from a node under pressure. It clears with the node's problem."],
   ["volume-mount-failed", "Pods on one node cannot mount (or attach) their volumes, so they sit in ContainerCreating or Init and do not start. The pods are listed as affected below."],
   ["pod-crashloop", "A container keeps crashing. Kubernetes waits longer before each restart (CrashLoopBackOff)."],
   ["pod-restarts", "A pod restarts more often than it should."],
@@ -468,6 +489,8 @@ const WHAT_IS_WRONG = new Map<string, string>([
 const TITLES = new Map<string, string>([
   ["node-not-ready", "Node not Ready"],
   ["node-long-down", "Node down for days"],
+  ["node-pressure", "Node under pressure"],
+  ["pod-evicted", "Pod evicted"],
   ["volume-mount-failed", "Volumes cannot be mounted"],
   ["pod-crashloop", "Crash loop"],
   ["pod-restarts", "Too many restarts"],
@@ -603,6 +626,23 @@ function stamp(ms: number): string {
   const date = new Date(ms);
   const day = `${String(date.getUTCDate())} ${MONTHS[date.getUTCMonth()] ?? ""} ${String(date.getUTCFullYear())}`;
   return `${day}, ${two(date.getUTCHours())}:${two(date.getUTCMinutes())}`;
+}
+
+/** The body of the heartbeat issue: what the last tick was, and when the next one is due. */
+export function heartbeatBody(tickId: string, finished: Date, status: string, info: HeartbeatInfo = {}): string {
+  const next = new Date(finished.getTime() + (info.tickMinutes ?? 30) * 60_000);
+  const deployment = [info.deployment, info.ref === undefined || info.ref === "" ? undefined : info.ref.slice(0, 12)].filter((part) => part !== undefined && part !== "");
+  return [
+    "Night Shift rewrites this issue at the end of every tick. If it goes quiet, the watchdog workflow opens \"Night Shift is silent\". Do not close it.",
+    "",
+    `- **Last tick:** \`${tickId}\``,
+    `- **Finished:** ${when(finished.toISOString())}`,
+    `- **Status:** ${status}`,
+    `- **Deployment:** ${deployment.length === 0 ? "unknown" : deployment.join(" @ ")}`,
+    `- **Next expected tick:** ${when(next.toISOString())}`,
+    "",
+    `<!-- night-shift:heartbeat ${JSON.stringify({ ts: finished.toISOString() })} -->`,
+  ].join("\n");
 }
 
 /** `19 Dec 2026, 20:00 UTC (20 Dec 2026, 01:30 IST)`. The team reads IST, the logs are in UTC. */
@@ -1806,6 +1846,47 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const open = Object.entries(state.issues)
     .map(([fingerprint, issue]) => ({ fingerprint, number: issue.number, url: issue.url }))
     .sort((a, b) => a.number - b.number);
+  /**
+   * One write per tick: the heartbeat issue is edited (or created the first time). It counts in the
+   * tick's writes but is never refused by the budget, and a failure is only logged: the tick is done.
+   */
+  const writeHeartbeat = async (): Promise<void> => {
+    if (deps.heartbeat === undefined) {
+      return;
+    }
+    const key = `${tick.id}/heartbeat`;
+    if (Object.hasOwn(state.applied, key)) {
+      return;
+    }
+    const status =
+      tally.errors.length > 0
+        ? `degraded (${String(tally.errors.length)} failed write${tally.errors.length === 1 ? "" : "s"})`
+        : tally.stopped === undefined
+          ? "ok"
+          : `degraded (stopped: ${tally.stopped})`;
+    const body = heartbeatBody(tick.id, (deps.clock ?? (() => new Date()))(), status, deps.heartbeat);
+    try {
+      state.tick.writes += 1;
+      store.save(state);
+      const existing = listed.filter((issue) => issue.title === HEARTBEAT_TITLE).toSorted((a, b) => a.number - b.number)[0];
+      if (existing === undefined) {
+        await github.ensureLabel(NIGHT_SHIFT_LABEL_SPEC);
+        await github.createIssue({ title: HEARTBEAT_TITLE, body, labels: [NIGHT_SHIFT_LABEL] });
+      } else {
+        await github.updateIssue(existing.number, { body });
+      }
+      state.applied[key] = at;
+      store.save(state);
+    } catch (error) {
+      if (!(error instanceof GitHubError)) {
+        throw error;
+      }
+      log.warn("clerk.heartbeat_failed", { ...base, error: error.reason });
+      tally.errors.push(`heartbeat: ${error.reason}`);
+    }
+  };
+
+  await writeHeartbeat();
   const result = resultOf(tick.id, "live", true, tally, state.tick.writes, open);
   log.info("clerk.finished", { ...base, ...result });
   return result;

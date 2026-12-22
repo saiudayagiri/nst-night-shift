@@ -1,0 +1,34 @@
+name: Watchdog
+
+# Dead-man's switch: Night Shift edits the issue "Night Shift heartbeat" at the end of every tick.
+# When that stops for more than 75 minutes this opens "Night Shift is silent"; it closes it again
+# when the heartbeat is fresh. Only the built-in GITHUB_TOKEN and `gh` are used.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read # checkout of scripts/ only
+  issues: write
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Is Night Shift ticking?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v4.2.2, pinned by commit. The token is not persisted and only scripts/ is fetched.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Read the heartbeat and decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/watchdog.mjs

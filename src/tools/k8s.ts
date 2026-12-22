@@ -54,6 +54,12 @@ export interface RawNode {
   status?: { conditions?: RawCondition[] };
 }
 
+/** A node's root filesystem from the kubelet summary API (`stats/summary`). */
+export interface RawNodeFs {
+  usedBytes: number;
+  capacityBytes: number;
+}
+
 export interface RawTermination {
   reason?: string;
   exitCode?: number;
@@ -247,6 +253,12 @@ export interface ClusterReader {
    */
   listPodMetrics?(): Promise<RawPodUsage[]>;
   /**
+   * The node's filesystem use from `GET /api/v1/nodes/<name>/proxy/stats/summary`. Undefined when it
+   * cannot be read (the read-only role has no `nodes/proxy`: 403): the caller then goes without it.
+   * A reader without this method has none either.
+   */
+  readNodeFs?(name: string): Promise<RawNodeFs | undefined>;
+  /**
    * Reads the newest log lines of the pods a selector matches and counts the lines that hold a
    * pattern. The lines are counted inside the reader and dropped: they can name people.
    */
@@ -294,6 +306,8 @@ export interface KubeReadApis {
     | "listPersistentVolumeClaimForAllNamespaces"
     | "listNamespacedPod"
     | "readNamespacedPodLog"
+    // A GET of the node proxy, only for `stats/summary` (see `readNodeFs`).
+    | "connectGetNodeProxyWithPath"
   >;
   readonly apps: Pick<AppsV1Api, "listDeploymentForAllNamespaces">;
   readonly batch: Pick<BatchV1Api, "listCronJobForAllNamespaces" | "listJobForAllNamespaces">;
@@ -375,6 +389,22 @@ function pickPodMetrics(list: unknown): RawPodUsage[] {
     });
     return [{ namespace, name, containers }];
   });
+}
+
+function pickNodeFs(body: unknown): RawNodeFs | undefined {
+  let parsed: unknown = body;
+  if (typeof body === "string") {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return undefined;
+    }
+  }
+  const node = isRecord(parsed) && isRecord(parsed.node) ? parsed.node : undefined;
+  const fs = node !== undefined && isRecord(node.fs) ? node.fs : undefined;
+  const used = fs?.usedBytes;
+  const capacity = fs?.capacityBytes;
+  return typeof used === "number" && typeof capacity === "number" && capacity > 0 ? { usedBytes: used, capacityBytes: capacity } : undefined;
 }
 
 /** The log window: the last 30 minutes, which is one tick. */
@@ -875,6 +905,15 @@ export function clusterReaderOver(
     },
     async listPodMetrics() {
       return pickPodMetrics(await podMetrics());
+    },
+    async readNodeFs(name) {
+      try {
+        const body = await call("read node summary", (loaded) => loaded.core.connectGetNodeProxyWithPath({ name, path: "stats/summary" }));
+        return pickNodeFs(body);
+      } catch {
+        // Forbidden (no nodes/proxy), not found or no answer: the finding goes without a usage line.
+        return undefined;
+      }
     },
     async readLogSignals(request) {
       const { namespace, labelSelector, patterns } = request;

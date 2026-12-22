@@ -3,13 +3,13 @@
 `deploy.sh`, `secrets.sh`, `logs.sh`, `pull-the-plug.sh` and `chaos/chaos.sh` take `TARGET=rishihood|pune` (default
 `rishihood`, so nothing changes for existing use). The table lives in `deploy/target.sh`:
 
-| TARGET | ssh host | kubectl | node (nodeSelector) | config |
-| --- | --- | --- | --- | --- |
-| `rishihood` | `nst-rn1` | `sudo -n k3s kubectl` | `node3` | `deploy/config.yaml` |
-| `pune` | `nst-cluster` | `kubectl` (no sudo) | `nst-n7` | `deploy/config.pune.yaml` |
+| TARGET | ssh host | kubectl | node (nodeSelector) | Ollama node | config |
+| --- | --- | --- | --- | --- | --- |
+| `rishihood` | `nst-rn1` | `sudo -n k3s kubectl` | `node3` | `node3` | `deploy/config.yaml` |
+| `pune` | `nst-cluster` | `kubectl` (no sudo) | `nst-n4` | `nst-n2` | `deploy/config.pune.yaml` |
 
 The manifests say `node3`; the scripts replace the `kubernetes.io/hostname` value for the target when applying
-(`deployment.yaml`, `ollama.yaml`, `ollama-pull.yaml`). `nst-n8`..`nst-n11` cannot reach Docker Hub: `target.sh` refuses them.
+(`deployment.yaml` uses `NODE`; `ollama.yaml` and `ollama-pull.yaml` use `OLLAMA_NODE`). `nst-n8`..`nst-n11` cannot reach Docker Hub: `target.sh` refuses them.
 The commands below are written for rishihood; for Pune put `TARGET=pune` in front and use the host and kubectl of the table.
 
 ## Deploying to Pune

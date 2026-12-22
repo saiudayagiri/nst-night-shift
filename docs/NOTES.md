@@ -70,6 +70,12 @@ Facts a task must know to avoid breaking things. Details and history: `docs/note
 - Each round is a simulated tick: time is real time + 30 min per earlier round (`clock` in `run.ts`), so back-to-back rounds have different tick ids and the pulse window of the next round holds none of the last one's samples. The simulated pulse (`simulatePulse`) writes the docs journey samples before each new tick. Clerk rules: warnings open after 1 round. 3 clean rounds close, so `--fix-after n` raises `--rounds` to n+3.
 - `npm run demo:plug` (`plug.ts`): runs an uninterrupted reference in `demo-data/plug/reference` and the victim in `demo-data/plug/killed` (SIGKILL when the line `step <step> ...` appears, default verifier; `-- --step clerk`), restarts it; PASS = "resumed from checkpoint" printed, exit 0, same issue titles as the reference, none twice.
 
+## Node pressure, heartbeat, watchdog (Task 33)
+- `node-pressure` (`checkNodePressure`, subject `node/<n>/pressure`, critical): from node conditions; fs usage from `ClusterReader.readNodeFs` (GET `nodes/<n>/proxy/stats/summary`; the read-only role has no `nodes/proxy`, so it is skipped quietly on any failure; do not add the permission). Evicted pods (`status.reason=Evicted`, <24 h) on a pressured node: personal/student ones only as a count in the detail, others as `pod-evicted` warnings rooted at the node (Also affected).
+- Heartbeat: `ClerkDeps.heartbeat` (set by `crewFromEnv`, so tests without it are unaffected) edits the issue "Night Shift heartbeat" at the end of each tick (key `<tick>/heartbeat`, +1 write, ignores the budget, failure only logged). Marker `<!-- night-shift:heartbeat {"ts":...} -->`. Two copies on one repo would share the one issue.
+- `.github/workflows/watchdog.yml` runs `scripts/watchdog.mjs` (`decide` is pure) every 30 min; the checkout action SHA was typed from memory (no network): check it.
+- Deploy: `OLLAMA_NODE` (pune `nst-n2`) pins ollama.yaml/ollama-pull.yaml (`for_ollama`); Night Shift keeps `NODE`.
+
 ## State (`$DATA_DIR`)
 - `history/{sites,tracker,restarts}/<day>.jsonl` (7 d), `sonar/latest.json`, `clerk/`, `reporter/`, `reports/`, `checkpoints/`, `ticks/`, `pulse/`, `private/`.
 

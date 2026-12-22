@@ -1066,7 +1066,8 @@ describe("read-only guard on src/tools/k8s.ts", () => {
   const clientCall = /\bloaded\.(\w+)\.(\w+)/g;
 
   it("never mentions a create, patch, replace, delete, exec or connect method", () => {
-    expect(source.match(writeVerb) ?? []).toEqual([]);
+    // The one exception: the GET of a node's kubelet summary (`stats/summary`), a read that fails quietly without `nodes/proxy`.
+    expect((source.match(writeVerb) ?? []).filter((word) => word !== "connectGetNodeProxyWithPath")).toEqual([]);
   });
 
   it("never reads a Secret", () => {
@@ -1090,11 +1091,13 @@ describe("read-only guard on src/tools/k8s.ts", () => {
       "apps.listDeploymentForAllNamespaces",
       "batch.listCronJobForAllNamespaces",
       "batch.listJobForAllNamespaces",
+      // The kubelet summary of a pressured node (GET /api/v1/nodes/<n>/proxy/stats/summary), only its filesystem use.
+      "core.connectGetNodeProxyWithPath",
       "core.listNamespacedPod",
       "core.readNamespacedPodLog",
     ]);
-    // Exactly one call is not a list: the GET of a pod's log, which the `view` role allows.
-    expect(calls.filter((call) => !/^\w+\.list[A-Z]/.test(call))).toEqual(["core.readNamespacedPodLog"]);
+    // Two calls are not lists: the GET of a pod's log, which the `view` role allows, and the GET of a node's summary.
+    expect(calls.filter((call) => !/^\w+\.list[A-Z]/.test(call))).toEqual(["core.connectGetNodeProxyWithPath", "core.readNamespacedPodLog"]);
     // The client is reached through `loaded` and nothing else, so the list above is all of it.
     expect(source.match(/\b(?:core|apps|batch|networking|customObjects)\.\w+\(/g)).toHaveLength(calls.length);
   });

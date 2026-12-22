@@ -259,18 +259,18 @@ describe("deploy scripts", () => {
 function targetVars(target: string, extra: Record<string, string> = {}): Record<string, string> {
   const out = execFileSync(
     "bash",
-    ["-c", '. deploy/target.sh; printf "%s\\n" "$HOST" "$KUBECTL_REMOTE" "$NODE" "$CONFIG" "$CLUSTER"'],
+    ["-c", '. deploy/target.sh; printf "%s\\n" "$HOST" "$KUBECTL_REMOTE" "$NODE" "$CONFIG" "$CLUSTER" "$OLLAMA_NODE"'],
     { cwd: new URL("../", import.meta.url).pathname, env: { PATH: process.env.PATH ?? "", TARGET: target, ...extra }, encoding: "utf8" },
   ).split("\n");
-  return { host: out[0] ?? "", kubectl: out[1] ?? "", node: out[2] ?? "", config: out[3] ?? "", cluster: out[4] ?? "" };
+  return { host: out[0] ?? "", kubectl: out[1] ?? "", node: out[2] ?? "", config: out[3] ?? "", cluster: out[4] ?? "", ollamaNode: out[5] ?? "" };
 }
 
 describe("deploy targets", () => {
-  it("has a table: rishihood is the default, pune uses nst-cluster, plain kubectl and nst-n7", () => {
-    const rishihood = { host: "nst-rn1", kubectl: "sudo -n k3s kubectl", node: "node3", config: "deploy/config.yaml", cluster: "rishihood" };
+  it("has a table: rishihood is the default, pune uses nst-cluster, plain kubectl and nst-n4", () => {
+    const rishihood = { host: "nst-rn1", kubectl: "sudo -n k3s kubectl", node: "node3", config: "deploy/config.yaml", cluster: "rishihood", ollamaNode: "node3" };
     expect(targetVars("rishihood")).toEqual(rishihood);
     expect(targetVars("")).toEqual(rishihood);
-    expect(targetVars("pune")).toEqual({ host: "nst-cluster", kubectl: "kubectl", node: "nst-n7", config: "deploy/config.pune.yaml", cluster: "pune" });
+    expect(targetVars("pune")).toEqual({ host: "nst-cluster", kubectl: "kubectl", node: "nst-n4", config: "deploy/config.pune.yaml", cluster: "pune", ollamaNode: "nst-n2" });
     expect(() => targetVars("mars")).toThrow();
   });
 
@@ -278,19 +278,21 @@ describe("deploy targets", () => {
     const text = readFileSync(new URL("target.sh", dir), "utf8");
     for (const target of ["rishihood", "pune"]) {
       expect(targetVars(target).node).not.toMatch(/^nst-n(8|9|10|11)$/);
+      expect(targetVars(target).ollamaNode).not.toMatch(/^nst-n(8|9|10|11)$/);
     }
     expect(text).toMatch(/nst-n8 \| nst-n9 \| nst-n10 \| nst-n11\)/);
-    expect(text.match(/NODE=/g)).toHaveLength(2);
+    expect(text.match(/\bNODE=/g)).toHaveLength(2);
+    expect(text.match(/OLLAMA_NODE=/g)).toHaveLength(2);
   });
 
-  it("replaces the nodeSelector in every manifest that pins node3", () => {
-    for (const name of ["deployment.yaml", "ollama.yaml", "ollama-pull.yaml"]) {
-      const out = execFileSync("bash", ["-c", `. deploy/target.sh; for_target deploy/${name}`], {
+  it("pins Night Shift to NODE and Ollama (and its pull) to OLLAMA_NODE", () => {
+    for (const [name, fn, node] of [["deployment.yaml", "for_target", "nst-n4"], ["ollama.yaml", "for_ollama", "nst-n2"], ["ollama-pull.yaml", "for_ollama", "nst-n2"]] as const) {
+      const out = execFileSync("bash", ["-c", `. deploy/target.sh; ${fn} deploy/${name}`], {
         cwd: new URL("../", import.meta.url).pathname,
         env: { PATH: process.env.PATH ?? "", TARGET: "pune" },
         encoding: "utf8",
       });
-      expect(out, name).toContain("kubernetes.io/hostname: nst-n7");
+      expect(out, name).toContain(`kubernetes.io/hostname: ${node}`);
       expect(out, name).not.toMatch(/hostname: node3/);
     }
   });
@@ -308,7 +310,7 @@ describe("deploy targets", () => {
     expect(config.journeys.length).toBeGreaterThan(0);
   });
 
-  it("deploy.sh TARGET=pune in dry mode talks to nst-cluster with plain kubectl and pins nst-n7", () => {
+  it("deploy.sh TARGET=pune in dry mode talks to nst-cluster with plain kubectl and pins nst-n4", () => {
     const bin = mkdtempSync(join(tmpdir(), "nst-deploy-"));
     const log = join(bin, "ssh.log");
     const fake = (name: string, body: string): void => {
@@ -323,14 +325,15 @@ describe("deploy targets", () => {
       encoding: "utf8",
     });
     const calls = readFileSync(log, "utf8");
-    expect(out).toContain("deploying abc123 to pune (node nst-n7)");
+    expect(out).toContain("deploying abc123 to pune (node nst-n4, ollama on nst-n2)");
     expect(calls).toContain("ARGS nst-cluster kubectl apply --dry-run=server -f -");
     const argLines = calls.split("\n").filter((line) => line.startsWith("ARGS "));
     expect(argLines.length).toBeGreaterThan(3);
     for (const line of argLines) {
       expect(line).toMatch(/^ARGS nst-cluster kubectl apply --dry-run=server -f -$/);
     }
-    expect(calls).toContain("kubernetes.io/hostname: nst-n7");
+    expect(calls).toContain("kubernetes.io/hostname: nst-n4");
+    expect(calls).toContain("kubernetes.io/hostname: nst-n2");
     expect(calls).not.toContain("hostname: node3");
     expect(calls).toContain("name: pune");
     expect(calls).toContain("abc123");

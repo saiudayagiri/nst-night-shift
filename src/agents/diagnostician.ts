@@ -26,10 +26,12 @@ const RANK = new Map<string, number>([
   ["tunnel-down", 2],
   ["node-not-ready", 3],
   ["node-long-down", 3],
+  ["node-pressure", 3],
   ["volume-mount-failed", 3.5],
   // Just below the pod findings of the same workload: it is their visible effect.
   ["deployment-degraded", 4.5],
   ["pod-pending", 4],
+  ["pod-evicted", 4],
   ["pod-crashloop", 4],
   ["oom-killed", 4],
   ["image-pull", 4],
@@ -57,19 +59,21 @@ const RANK = new Map<string, number>([
 const DEPLOY_ROLLOUT = ["deploy-not-rolled-out", "deploy-stuck", "deploy-regressed"];
 const APP_SIDE = ["deployment-degraded", "pod-crashloop", "oom-killed", ...DEPLOY_ROLLOUT];
 /** Findings about the pods of one workload: a degraded Deployment of the same workload is their effect. */
-const POD_LEVEL = ["pod-crashloop", "oom-killed", "image-pull", "pod-pending"];
+const POD_LEVEL = ["pod-crashloop", "oom-killed", "image-pull", "pod-pending", "pod-evicted"];
 /**
  * A node that is not Ready never explains a site, a journey or a deploy: nothing links them to that
  * node. It explains a pod finding only when that pod runs on it (see `nodeExplains`).
  */
 const SITE_CAUSES = ["cluster-unreachable", "tunnel-down", ...APP_SIDE, "image-pull"];
-const NODE_KINDS: readonly string[] = ["node-not-ready", "node-long-down"];
+const NODE_KINDS: readonly string[] = ["node-not-ready", "node-long-down", "node-pressure"];
 
 /** For each kind: the kinds that may be its cause. An effect is only ever blamed on a lower rank. */
 const CAUSES = new Map<string, readonly string[]>([
   ["tunnel-down", ["cluster-unreachable"]],
   ["node-not-ready", ["cluster-unreachable"]],
   ["node-long-down", ["cluster-unreachable"]],
+  ["node-pressure", ["cluster-unreachable"]],
+  ["pod-evicted", ["cluster-unreachable", "node-pressure"]],
   ["volume-mount-failed", ["cluster-unreachable"]],
   ["deployment-degraded", ["cluster-unreachable", "volume-mount-failed", ...POD_LEVEL]],
   ["pod-pending", ["cluster-unreachable", ...NODE_KINDS, "volume-mount-failed"]],
@@ -114,6 +118,8 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
   "tunnel-down",
   "node-not-ready",
   "node-long-down",
+  "node-pressure",
+  "pod-evicted",
   "volume-mount-failed",
   "deployment-degraded",
   "oom-killed",
@@ -136,6 +142,8 @@ const PHRASE = new Map<string, string>([
   ["tunnel-down", "the Cloudflare tunnel is down"],
   ["node-not-ready", "a node is not Ready"],
   ["node-long-down", "a node has been down for more than a week"],
+  ["node-pressure", "a node is under disk, memory or PID pressure and is evicting pods"],
+  ["pod-evicted", "a pod was evicted from a node under pressure"],
   ["volume-mount-failed", "pods on a node cannot mount their volumes"],
   ["deployment-degraded", "a Deployment has too few pods available"],
   ["pod-crashloop", "a container keeps crashing"],
@@ -220,7 +228,7 @@ function sameScope(cause: Finding, effect: Finding, clusterOf: ClusterLocator): 
 
 /** Whether the pod finding `effect` is about a pod on the node of `node` (its `spec.nodeName`, or the scheduler's message names it). */
 function nodeExplains(node: Finding, effect: Finding): boolean {
-  const name = node.subject.replace(/^node\//, "");
+  const name = node.subject.replace(/^node\//, "").replace(/\/pressure$/, "");
   if (name === "" || name === "unknown") {
     return false;
   }

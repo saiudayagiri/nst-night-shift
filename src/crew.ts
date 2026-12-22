@@ -24,7 +24,7 @@ import { z } from "zod";
 import { diagnose, locatorFromConfig, type SlowContext } from "./agents/diagnostician.ts";
 import { groupRoots } from "./agents/grouping.ts";
 import { fileDeployStore, deployKey, recentDeployRefs, type DeployRef, type DeployStore } from "./deploy-state.ts";
-import { BLIND_KINDS, fileClerkStore, runClerk, type ClerkDeps, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
+import { BLIND_KINDS, fileClerkStore, runClerk, type HeartbeatInfo, type ClerkDeps, type ClerkResult, type ClerkStore } from "./agents/clerk.ts";
 import { runReporter, type ReportOptions, type ReportRequest, type ReportResult } from "./agents/reporter.ts";
 import { applyTriage, groupPullReviews, mergeTriaged, triageCandidates, triagePrompt } from "./agents/triage.ts";
 import { verifyFindings, type Recheck, type SecondLook } from "./agents/verifier.ts";
@@ -339,6 +339,8 @@ export interface CrewOptions {
   readonly clerkStore?: ClerkStore;
   /** The Clerk's waiting rules (a warning waits for a second tick, a severity change for two). Default: the Clerk's own. */
   readonly clerkRules?: Pick<ClerkDeps, "openAfterPresentTicks" | "commentAfterSeverityTicks">;
+  /** Set: the Clerk keeps the "Night Shift heartbeat" issue up to date at the end of every tick. `crewFromEnv` sets it. */
+  readonly heartbeat?: HeartbeatInfo | undefined;
   /** What the deploy check remembers. Default: `fileDeployStore(dataDir)`. */
   readonly deployStore?: DeployStore;
   /**
@@ -405,6 +407,11 @@ export function crewFromEnv(
     sonarToken: setting(env.SONAR_TOKEN),
     // A dry run has no client for the issues, whatever the environment holds.
     github: options.dryRun === true ? undefined : githubIssuesFromEnv(config.issuesRepo, { env }),
+    heartbeat: {
+      deployment: config.clusters.map((target) => target.name).join(", ") || undefined,
+      ref: setting(env.NIGHT_SHIFT_REF),
+      tickMinutes: config.schedule.tickMinutes,
+    },
     ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
     ...(options.log === undefined ? {} : { log: options.log }),
   });
@@ -590,7 +597,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
-        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, place: (finding) => placeOf(config, finding.cluster, finding.subject), scopes: checkedScopes, personal: personalScope, dataDir, ...options.clerkRules },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, place: (finding) => placeOf(config, finding.cluster, finding.subject), scopes: checkedScopes, personal: personalScope, dataDir, heartbeat: options.heartbeat, ...options.clerkRules },
       );
       const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
       return json(outcome);
@@ -945,6 +952,7 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
       listCronJobs: () => reader.listCronJobs(),
       listJobs: () => reader.listJobs(),
       listFleet: () => reader.listFleet?.() ?? Promise.resolve([]),
+      ...(reader.readNodeFs === undefined ? {} : { readNodeFs: (name: string) => reader.readNodeFs?.(name) ?? Promise.resolve(undefined) }),
       readLogSignals: (request) => reader.readLogSignals(request),
     };
     const anHourAgo = history.restartsAnHourAgo(now, target.name);

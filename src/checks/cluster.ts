@@ -9,6 +9,7 @@ import {
   type LogPattern,
   type LogSignals,
   type RawCondition,
+  type RawNodeFs,
   type RawContainerStatus,
   type RawCronJob,
   type RawDeployment,
@@ -29,6 +30,8 @@ import { personalRun, splitPersonal, userRunFindings, userRunsOf, type UserRun, 
 export type ClusterFindingKind =
   | "node-not-ready"
   | "node-long-down"
+  | "node-pressure"
+  | "pod-evicted"
   | "volume-mount-failed"
   | "pod-crashloop"
   | "pod-restarts"
@@ -118,6 +121,10 @@ export interface ClusterSnapshot {
   readonly cronJobs?: readonly RawCronJob[] | undefined;
   readonly jobs?: readonly RawJob[] | undefined;
   readonly logSignals?: readonly LogSignalReading[] | undefined;
+  /** Filesystem use of the pressured nodes, by node name, where the summary API could be read. */
+  readonly nodeFs?: Readonly<Record<string, RawNodeFs>> | undefined;
+  /** Pods evicted in the last 24 h in personal namespaces, by node name. Counts only: these pods are not in `pods`. */
+  readonly personalEvictions?: Readonly<Record<string, number>> | undefined;
 }
 
 const MINUTE_MS = 60_000;
@@ -206,6 +213,111 @@ export function checkNodes(nodes: readonly RawNode[], context: ClusterCheckConte
     findings.push(finding(context, "node-not-ready", "critical", subject, why));
   }
   return findings;
+}
+
+// --- node pressure ---
+
+const PRESSURE_CONDITIONS = ["DiskPressure", "MemoryPressure", "PIDPressure"] as const;
+const EVICTION_WINDOW_MS = DAY_MS;
+
+/** When an Evicted pod was evicted: its newest condition change, else its creation. */
+function evictedAt(pod: RawPod): number | undefined {
+  const times = (pod.status?.conditions ?? []).map((item) => parseTime(item.lastTransitionTime)).filter((time) => time !== undefined);
+  return times.length > 0 ? Math.max(...times) : parseTime(pod.metadata?.creationTimestamp);
+}
+
+/** Pods evicted on `node` in the last 24 h (`status.reason` Evicted). */
+function evictedOn(pods: readonly RawPod[], node: string, context: ClusterCheckContext): RawPod[] {
+  return pods.filter((pod) => {
+    const at = evictedAt(pod);
+    return pod.status?.reason === "Evicted" && pod.spec?.nodeName === node && at !== undefined && context.now.getTime() - at <= EVICTION_WINDOW_MS;
+  });
+}
+
+function utc(time: number): string {
+  return `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+function gb(bytes: number): string {
+  return String(Math.round(bytes / 1e9));
+}
+
+/**
+ * One critical `node-pressure` per node whose DiskPressure, MemoryPressure or PIDPressure is True: the
+ * kubelet evicts pods and refuses new ones. The detail names the conditions and since when, the node's
+ * filesystem use when the summary API was readable, and how many pods were evicted there in 24 h
+ * (personal namespaces counted only). The other evicted pods become `pod-evicted` findings, its symptoms.
+ */
+export function checkNodePressure(
+  nodes: readonly RawNode[],
+  pods: readonly RawPod[],
+  context: ClusterCheckContext,
+  extra: { readonly nodeFs?: ClusterSnapshot["nodeFs"]; readonly personalEvictions?: ClusterSnapshot["personalEvictions"] } = {},
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const node of nodes) {
+    const name = node.metadata?.name ?? "unknown";
+    const pressed = PRESSURE_CONDITIONS.flatMap((type) => {
+      const found = condition(node.status?.conditions, type);
+      return found?.status === "True" ? [found] : [];
+    });
+    if (pressed.length === 0) {
+      continue;
+    }
+    const since = pressed
+      .map((item) => {
+        const time = parseTime(item.lastTransitionTime);
+        return `${item.type ?? "pressure"} since ${time === undefined ? "an unknown time" : utc(time)}`;
+      })
+      .join(", ");
+    const fs = extra.nodeFs?.[name];
+    const usage = fs === undefined ? "" : `; filesystem ${gb(fs.usedBytes)} of ${gb(fs.capacityBytes)} GB used (${String(Math.round((fs.usedBytes / fs.capacityBytes) * 100))}%)`;
+    const evicted = evictedOn(pods, name, context);
+    const personal = extra.personalEvictions?.[name] ?? 0;
+    const total = evicted.length + personal;
+    const count = `${plural(total, "pod")} evicted on this node in the last 24 h${personal > 0 ? ` (${String(personal)} personal)` : ""}`;
+    const workloads = [...new Set(evicted.map((pod) => workloadSubject(pod)))].toSorted((a, b) => a.localeCompare(b));
+    findings.push({
+      ...finding(context, "node-pressure", "critical", `node/${name}/pressure`, `${since}${usage}; ${count}`),
+      affects: workloads,
+    });
+  }
+  return findings;
+}
+
+/** Evicted pods of the last 24 h that the split took out of `rest` (personal and student namespaces), counted by node. */
+function personalEvictionCounts(all: readonly RawPod[], rest: readonly RawPod[], context: ClusterCheckContext): Record<string, number> {
+  const kept = new Set(rest);
+  const counts: Record<string, number> = {};
+  for (const pod of all.filter((item) => !kept.has(item))) {
+    const node = pod.spec?.nodeName;
+    if (node !== undefined && evictedOn([pod], node, context).length > 0) {
+      counts[node] = (counts[node] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+/** The evicted pods of pressured nodes: symptoms of `node-pressure`, one per workload. */
+function evictedFindings(nodes: readonly RawNode[], pods: readonly RawPod[], context: ClusterCheckContext): Finding[] {
+  const pressured = new Set(
+    nodes.filter((node) => PRESSURE_CONDITIONS.some((type) => condition(node.status?.conditions, type)?.status === "True")).map((node) => node.metadata?.name ?? "unknown"),
+  );
+  const groups = new Map<string, { node: string; count: number }>();
+  for (const node of pressured) {
+    for (const pod of evictedOn(pods, node, context)) {
+      const subject = workloadSubject(pod);
+      const group = groups.get(subject) ?? { node, count: 0 };
+      group.count += 1;
+      groups.set(subject, group);
+    }
+  }
+  return [...groups]
+    .toSorted((a, b) => a[0].localeCompare(b[0]))
+    .map(([subject, { node, count }]) => ({
+      ...finding(context, "pod-evicted", "warning", subject, `${plural(count, "pod")} evicted from ${node} in the last 24 h (node pressure)`),
+      node,
+    }));
 }
 
 // --- pods ---
@@ -939,6 +1051,8 @@ export function clusterFindings(snapshot: ClusterSnapshot, context: ClusterCheck
   const seen = new Set(podFindings.map((found) => found.fingerprint));
   return [
     ...checkNodes(snapshot.nodes ?? [], context),
+    ...checkNodePressure(snapshot.nodes ?? [], pods, context, { nodeFs: snapshot.nodeFs, personalEvictions: snapshot.personalEvictions }),
+    ...evictedFindings(snapshot.nodes ?? [], pods, context),
     ...podFindings,
     ...checkVolumeMounts(pods, events, context),
     ...checkOomKills(pods, context).filter((found) => !seen.has(found.fingerprint)),
@@ -1036,7 +1150,18 @@ export async function scoutCluster(reader: ClusterReader, context: ClusterCheckC
     ...personalRuns(personal, context),
   ];
   context.onUserRuns?.(runs);
-  const findings = [...clusterFindings(rest, context), ...userRunFindings(runs, context)];
+  const pressured = (nodes ?? []).filter((node) => PRESSURE_CONDITIONS.some((type) => condition(node.status?.conditions, type)?.status === "True"));
+  const nodeFs: Record<string, RawNodeFs> = {};
+  for (const node of pressured) {
+    const name = node.metadata?.name;
+    // Not readable (the read-only role has no nodes/proxy) is not a failure: the finding just has no usage line.
+    const fs = name === undefined ? undefined : await reader.readNodeFs?.(name).catch(() => undefined);
+    if (name !== undefined && fs !== undefined) {
+      nodeFs[name] = fs;
+    }
+  }
+  const personalEvictions = personalEvictionCounts(pods ?? [], rest.pods ?? [], context);
+  const findings = [...clusterFindings({ ...rest, nodeFs, personalEvictions }, context), ...userRunFindings(runs, context)];
   if (failures.length > 0) {
     findings.unshift(
       finding(

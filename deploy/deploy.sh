@@ -34,13 +34,13 @@ if [ "${DRY:-}" = "1" ]; then
   echo "dry run (server side): nothing will change"
 fi
 
-echo "deploying $REF to $TARGET (node $NODE)"
+echo "deploying $REF to $TARGET (node $NODE, ollama on $OLLAMA_NODE)"
 # Order matters: namespace first, then what lives in it. The Deployment gets the commit to fetch.
 kubectl_apply < deploy/namespace.yaml
 kubectl_apply < deploy/rbac.yaml
 kubectl_apply < "$CONFIG"
 kubectl_apply < deploy/pvc.yaml
-for_target deploy/ollama.yaml | kubectl_apply
+for_ollama deploy/ollama.yaml | kubectl_apply
 for_target deploy/deployment.yaml | sed "s/NIGHT_SHIFT_REF_PLACEHOLDER/$REF/" | kubectl_apply
 
 if [ "${DRY:-}" = "1" ]; then
@@ -50,5 +50,5 @@ kubectl_remote -n night-shift rollout status deployment/night-shift --timeout=60
 echo
 echo "The model is pulled once, by hand (it is the only download; skip it if qwen2.5:3b is already on the PVC):"
 echo "  ssh $HOST '$KUBECTL_REMOTE -n night-shift delete job ollama-pull --ignore-not-found'"
-echo "  TARGET=$TARGET; sed 's|hostname: node3|hostname: $NODE|' deploy/ollama-pull.yaml | ssh $HOST '$KUBECTL_REMOTE apply -f -'"
+echo "  TARGET=$TARGET; sed 's|hostname: node3|hostname: $OLLAMA_NODE|' deploy/ollama-pull.yaml | ssh $HOST '$KUBECTL_REMOTE apply -f -'"
 echo "  ssh $HOST '$KUBECTL_REMOTE -n night-shift logs -f job/ollama-pull'"
