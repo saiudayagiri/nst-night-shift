@@ -33,7 +33,7 @@ const MOUNT_MESSAGE =
 export function demoConfig(): Config {
   return parseConfig({
     clusters: [{ name: "demo", kubeconfig: "/dev/null" }],
-    urls: DEMO_SITES.map((url) => ({ url, cluster: "demo" })),
+    urls: DEMO_SITES.map((url) => ({ url, cluster: "demo", namespace: "shop" })),
     repo: DEMO_TRACKER_REPO,
     issuesRepo: DEMO_ISSUES_REPO,
     pulseUrls: [],

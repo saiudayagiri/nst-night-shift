@@ -294,3 +294,43 @@ describe("diagnose: a degraded Deployment and its pods", () => {
     expect(diagnose([degraded, other, elsewhere], pune)[0]?.rootCause).toBe(degraded.fingerprint);
   });
 });
+
+describe("diagnose: a workload explains a site only in the site's namespace (22 Dec)", () => {
+  const SITE = "https://os.nstsdc.org";
+  const place = (urlNamespaces?: Record<string, string>) =>
+    locatorFromConfig({
+      urls: [SITE],
+      urlClusters: { [SITE]: "pune" },
+      ...(urlNamespaces === undefined ? {} : { urlNamespaces }),
+      tracker: { cluster: "pune" },
+      diagnostics: {},
+      journeys: [{ name: "home", url: `${SITE}/`, cluster: "pune" }],
+    });
+  const slowHost = f("sites", "slow-request", "host/os.nstsdc.org", "p95 high", "warning");
+  const overleaf = f("pune", "pod-crashloop", "deployment/overleaf/overleaf");
+  const sameNs = f("pune", "pod-crashloop", "deployment/opensource-tracker/api");
+
+  it("keeps the slow request its own root when an unrelated namespace crash-loops", () => {
+    const [out] = diagnose([slowHost, overleaf], place({ [SITE]: "opensource-tracker" }));
+    expect(out?.rootCause).toBe(slowHost.fingerprint);
+    expect(out?.why).not.toMatch(/crash|overleaf/i);
+  });
+
+  it("still explains the slow site by a crash loop in its own namespace", () => {
+    const [out] = diagnose([slowHost, sameNs], place({ [SITE]: "opensource-tracker" }));
+    expect(out?.rootCause).toBe(sameNs.fingerprint);
+  });
+
+  it("never explains a site with no namespace by a workload", () => {
+    const [out] = diagnose([slowHost, sameNs], place());
+    expect(out?.rootCause).toBe(slowHost.fingerprint);
+    const err = f("sites", "site-error", "site/os.nstsdc.org", "HTTP 500");
+    expect(diagnose([err, sameNs], place())[0]?.rootCause).toBe(err.fingerprint);
+  });
+
+  it("still explains a site by a cluster-wide root", () => {
+    const node = f("pune", "tunnel-down", "tunnel/cf");
+    const err = f("sites", "site-error", "site/os.nstsdc.org", "HTTP 500");
+    expect(diagnose([err, node], place({ [SITE]: "opensource-tracker" }))[0]?.rootCause).toBe(node.fingerprint);
+  });
+});

@@ -6,6 +6,7 @@ import { TRACKER_SCOPE } from "../checks/tracker.ts";
 import type { DeployRef } from "../deploy-state.ts";
 import type { PodPressure } from "../checks/pod-pressure.ts";
 import type { Finding } from "../findings.ts";
+import { subjectHost, subjectNamespace } from "../runbook-place.ts";
 
 /**
  * The Diagnostician: plain code, no model. It links the findings of one tick into cause chains and
@@ -131,7 +132,15 @@ const CLUSTER_ROOTS: ReadonlySet<string> = new Set([
 ]);
 
 /** Which cluster a finding belongs to, when it is known. */
-export type ClusterLocator = (finding: Finding) => string | undefined;
+export type ClusterLocator = ((finding: Finding) => string | undefined) & {
+  /** The namespace config gives a site finding's URL or host, when it does. */
+  readonly namespaceOf?: (finding: Finding) => string | undefined;
+};
+
+/** Kinds about one namespaced workload. */
+const WORKLOAD_KINDS: ReadonlySet<string> = new Set([...POD_LEVEL, "deployment-degraded", "pod-restarts"]);
+/** Kinds about a URL or host. */
+const SITE_KINDS: ReadonlySet<string> = new Set(["tracker-down", "tracker-count-drop", "site-down", "site-error", "no-backend", "slow", "site-flapping", "slow-request"]);
 
 const GLOBAL_SCOPES: ReadonlySet<string> = new Set([SITES_SCOPE, TRACKER_SCOPE, REPO_SCOPE, DEPLOYS_SCOPE, SONAR_SCOPE]);
 
@@ -218,6 +227,13 @@ function allowedCauses(effect: Finding): readonly string[] {
 }
 
 function sameScope(cause: Finding, effect: Finding, clusterOf: ClusterLocator): boolean {
+  if (WORKLOAD_KINDS.has(cause.kind) && SITE_KINDS.has(effect.kind)) {
+    // A workload explains a site only when it runs in the namespace config gives that site.
+    const site = clusterOf.namespaceOf?.(effect);
+    if (site === undefined || subjectNamespace(cause.subject) !== site) {
+      return false;
+    }
+  }
   if (CLUSTER_ROOTS.has(cause.kind)) {
     // A finding whose cluster is unknown is not blamed on any cluster.
     const where = clusterOf(cause);
@@ -418,6 +434,8 @@ function defaultLocator(finding: Finding): string | undefined {
 export interface Placement {
   readonly urls: readonly string[];
   readonly urlClusters: Readonly<Record<string, string>>;
+  /** The namespace of the workloads that serve a URL, when config says. */
+  readonly urlNamespaces?: Readonly<Record<string, string>> | undefined;
   readonly tracker: { readonly cluster?: string | undefined };
   readonly diagnostics: { readonly cluster?: string | undefined };
   /** The deploy targets: a deploy finding's subject starts with `deploy/<repo>/`. */
@@ -435,7 +453,14 @@ export function locatorFromConfig(config: Placement): ClusterLocator {
       byHost.set(new URL(url).host, cluster);
     }
   }
-  return (finding) => {
+  const namespaceByHost = new Map<string, string>();
+  for (const url of config.urls) {
+    const namespace = config.urlNamespaces?.[url];
+    if (namespace !== undefined && URL.canParse(url)) {
+      namespaceByHost.set(new URL(url).host, namespace);
+    }
+  }
+  const locate: ClusterLocator = (finding) => {
     switch (finding.cluster) {
       case SITES_SCOPE: {
         if (finding.subject.startsWith("host/")) {
@@ -456,4 +481,10 @@ export function locatorFromConfig(config: Placement): ClusterLocator {
         return finding.cluster;
     }
   };
+  return Object.assign(locate, {
+    namespaceOf: (finding: Finding) => {
+      const host = subjectHost(finding.subject);
+      return host === undefined ? undefined : namespaceByHost.get(host);
+    },
+  });
 }

@@ -329,8 +329,9 @@ describe("podPressure", () => {
 describe("diagnose: slow-request", () => {
   const slow = makeFinding({ cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail: "p95 4000 ms", firstSeen: NOW.toISOString() });
   const locate = locatorFromConfig({
-    urls: [],
-    urlClusters: {},
+    urls: ["https://os.nstsdc.org"],
+    urlClusters: { "https://os.nstsdc.org": "pune" },
+    urlNamespaces: { "https://os.nstsdc.org": "opensource-tracker" },
     tracker: { cluster: "pune" },
     diagnostics: {},
     journeys: [{ name: "tracker-home", url: "https://os.nstsdc.org/", cluster: "pune" }],

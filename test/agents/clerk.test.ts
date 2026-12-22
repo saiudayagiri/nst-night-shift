@@ -19,6 +19,7 @@ import {
   type ClerkStore,
   type ClerkTick,
 } from "../../src/agents/clerk.ts";
+import { diagnose, locatorFromConfig } from "../../src/agents/diagnostician.ts";
 import { groupRoots } from "../../src/agents/grouping.ts";
 import { makeFinding, type Finding, type FindingParts } from "../../src/findings.ts";
 import { createRunLog } from "../../src/log.ts";
@@ -1917,3 +1918,29 @@ describe("runClerk: old issues under a site-health root (21 Dec, 12:00 tick)", (
   });
 });
 
+
+describe("runClerk: a slow site and an unrelated crash loop (22 Dec)", () => {
+  it("does not close the slow-request issue as 'Now tracked in' another namespace's crash loop", async () => {
+    const SITE = "https://os.nstsdc.org";
+    const locator = locatorFromConfig({
+      urls: [SITE],
+      urlClusters: { [SITE]: "pune" },
+      urlNamespaces: { [SITE]: "opensource-tracker" },
+      tracker: { cluster: "pune" },
+      diagnostics: {},
+      journeys: [{ name: "home", url: `${SITE}/`, cluster: "pune" }],
+    });
+    const slowHost = (n: number): Finding =>
+      finding(n, { cluster: "sites", kind: "slow-request", severity: "warning", subject: "host/os.nstsdc.org", detail: "p95 6000 ms" });
+    const overleaf = (n: number): Finding => crashLoop(n, { subject: "deployment/overleaf/overleaf" });
+
+    await run(1, [slowHost(1), overleaf(1)]);
+    const slowNumber = api.issues.find((found) => found.title.includes("os.nstsdc.org"))?.number ?? 0;
+    expect(slowNumber).toBeGreaterThan(0);
+
+    const second = await run(2, diagnose([slowHost(2), overleaf(2)], locator));
+    expect(second.closed.map((ref) => ref.number)).not.toContain(slowNumber);
+    expect(issue(slowNumber).state).toBe("open");
+    expect(issue(slowNumber).body).not.toContain("Now tracked in");
+  });
+});
