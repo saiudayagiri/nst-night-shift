@@ -62,6 +62,7 @@ describe("parseConfig", () => {
       clusters: [{ ...valid.clusters[0], ...userPrefix }],
       ...defaultPulse,
       urlClusters: {},
+      urlNamespaces: {},
       issuesRepo,
       fixerRepos: [],
       sonarProjects: [],
@@ -306,6 +307,13 @@ describe("loadConfig", () => {
     return path;
   }
 
+  it("takes an optional namespace for a site, and rejects one that is not a namespace name", () => {
+    const config = parseConfig({ ...valid, urls: [{ url: "https://memory.airis.org.in", cluster: "pune", namespace: "team-memory" }, "https://cluster.nstsdc.org"] });
+    expect(config.urlNamespaces).toEqual({ "https://memory.airis.org.in": "team-memory" });
+    expect(parseConfig({ ...valid, urls: ["https://cluster.nstsdc.org"] }).urlNamespaces).toEqual({});
+    expect(() => parseConfig({ ...valid, urls: [{ url: "https://memory.airis.org.in", namespace: "Not A Name" }] })).toThrow();
+  });
+
   it("takes a cluster for a URL, the tracker and the refresh, and rejects one that is not in clusters", () => {
     const config = parseConfig({
       ...valid,
@@ -338,6 +346,7 @@ describe("loadConfig", () => {
         "https://cluster.nstsdc.org": "pune",
         "https://memory.airis.org.in": "rishihood",
       },
+      urlNamespaces: {},
       siteLabels: { "https://os.nstsdc.org": "Tracker", "https://cluster.nstsdc.org": "Pune dashboard", "https://memory.airis.org.in": "Team Memory" },
       issuesRepo,
       fixerRepos: ["saiudayagiri/Open-Source-Tracker-NST"],
@@ -367,6 +376,7 @@ describe("loadConfig", () => {
       clusters: [{ ...valid.clusters[0], ...userPrefix }],
       ...defaultPulse,
       urlClusters: {},
+      urlNamespaces: {},
       issuesRepo,
       fixerRepos: [],
       sonarProjects: [],
@@ -394,6 +404,7 @@ describe("loadConfig", () => {
       clusters: [{ ...valid.clusters[0], ...userPrefix }],
       ...defaultPulse,
       urlClusters: {},
+      urlNamespaces: {},
       issuesRepo,
       fixerRepos: [],
       sonarProjects: [],

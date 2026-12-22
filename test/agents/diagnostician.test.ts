@@ -35,7 +35,8 @@ describe("diagnose", () => {
 
     expect([...roots.values()]).toEqual(["tunnel-down", "tunnel-down", "tunnel-down", "tunnel-down"]);
     const out = diagnose([stale, site530, trigger, tunnel], pune);
-    expect(out[3]?.why).toContain("Root cause");
+    expect(out[3]?.why).toMatch(/^No cause known beyond what the check saw: /);
+    expect(out[3]?.why).not.toContain("No other finding");
     expect(out[0]?.why).toBe("The Cloudflare tunnel is down, so the tracker's cache is old.");
   });
 
@@ -66,7 +67,7 @@ describe("diagnose", () => {
     const pr = f("repo", "pr-unreviewed", "pr/1", "x", "warning");
     const [out] = diagnose([pr]);
     expect(out?.rootCause).toBe(pr.fingerprint);
-    expect(out?.why).toContain("No other finding");
+    expect(out?.why).toBe("No cause known beyond what the check saw: x");
   });
 });
 

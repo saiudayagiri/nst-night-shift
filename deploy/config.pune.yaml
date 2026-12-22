@@ -23,10 +23,10 @@ data:
       rishihood: "ssh nst-rn1, then sudo -n k3s kubectl"
     urls:
       # `label` is the name the morning report uses.
-      - { url: https://os.nstsdc.org, cluster: pune, label: Tracker }
-      - { url: https://cluster.nstsdc.org, cluster: pune, label: Pune dashboard }
+      - { url: https://os.nstsdc.org, cluster: pune, namespace: opensource-tracker, label: Tracker }
+      - { url: https://cluster.nstsdc.org, cluster: pune, namespace: cluster-watch, label: Pune dashboard }
       - { url: https://cluster.airis.org.in, cluster: rishihood, label: Rishihood dashboard }
-      - { url: https://memory.airis.org.in, cluster: rishihood, label: Team Memory }
+      - { url: https://memory.airis.org.in, cluster: rishihood, namespace: team-memory, label: Team Memory }
     pulseSeconds: 30
     # Light on the fragile tracker (os.nstsdc.org): only its health route is pulsed, and its journeys run every 5 minutes.
     pulseUrls:

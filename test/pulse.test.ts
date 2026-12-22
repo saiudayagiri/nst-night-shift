@@ -161,7 +161,7 @@ describe("the Diagnostician and a flapping site", () => {
   });
 
   it("says nothing of the sort for another pod, another cluster, or no restarts", () => {
-    expect(diagnose([flapping, other], locate)[0]?.why).toMatch(/^Root cause: a site keeps dropping/);
+    expect(diagnose([flapping, other], locate)[0]?.why).toMatch(/^No cause known beyond what the check saw: 2 outages/);
     expect(diagnose([flapping, { ...cloudflared, cluster: "pune" }], locate)[0]?.rootCause).toBe(flapping.fingerprint);
     expect(diagnose([flapping], locate)[0]?.rootCause).toBe(flapping.fingerprint);
   });

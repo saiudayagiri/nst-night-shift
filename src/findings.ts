@@ -105,3 +105,11 @@ export function makeFinding(parts: FindingParts): Finding {
     firstSeen: typeof firstSeen === "string" ? firstSeen : firstSeen.toISOString(),
   };
 }
+
+/** What older ticks wrote when nothing explained a finding: it only restated the title. Undefined for such a line. */
+export function usefulWhy(why: string | undefined): string | undefined {
+  if (why === undefined || /\bNo other finding of this tick explains it\.?\s*$/.test(why)) {
+    return undefined;
+  }
+  return why;
+}

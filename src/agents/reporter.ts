@@ -6,6 +6,8 @@ import type { SonarProjectStatus } from "../checks/sonar.ts";
 import type { Config, JourneyConfig } from "../config.ts";
 import { deploysBetween, type DeployLine } from "../deploy-state.ts";
 import { journeyHost, journeyLines, percentile, readJourneys, slowestHour, type JourneyLine, type JourneySample, type SlowestHour } from "../journeys.ts";
+import { usefulWhy } from "../findings.ts";
+import { placeOf, subjectHost, withNamespace, type Place } from "../runbook-place.ts";
 import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readSonarStatuses } from "../sonar-state.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
@@ -103,7 +105,9 @@ export interface OpenProblem {
   readonly issue?: IssueLink;
   /** ISO time the problem was first seen. Null when nothing kept it. */
   readonly since: string | null;
-  /** First seen inside the window. */
+  /** ISO time of the last tick that saw the problem, from Night Shift's own ticks. Undefined when no stored tick did. */
+  readonly lastSeen?: string;
+  /** First seen, by Night Shift's own ticks, inside the window (and not by the first tick it ever stored). */
   readonly newTonight: boolean;
   /**
    * Ticks in a row that did not see the problem any more. The Clerk closes the issue at three, so
@@ -118,6 +122,7 @@ export interface FixedProblem {
   readonly system: string;
   readonly what: string;
   readonly issue: IssueLink;
+  readonly scope?: string;
   /** ISO times of the ticks that opened and closed the issue. */
   readonly opened: string;
   readonly closed: string;
@@ -318,6 +323,8 @@ export interface NightFacts {
   readonly slowestHour?: SlowestHour | undefined;
   readonly run: NightRun;
   readonly systems: readonly SystemFacts[];
+  /** Open issues of a scope this deployment does not check: another copy of Night Shift filed them. Not in the lists above. */
+  readonly foreign?: number;
   /** At most 3 open root problems, most urgent first. */
   readonly actions: readonly ActionItem[];
   /** Open and fixed incidents, for the chart, in the order the chart lists them (most urgent first). */
@@ -457,6 +464,47 @@ function readNight(lines: readonly RunLogLine[], fromMs: number, toMs: number): 
   return { ticks: [...ticks.values()].sort((a, b) => a.now - b.now), opened, closed, dryTitles, triageOn, seen };
 }
 
+/**
+ * When Night Shift's own ticks first and last saw each fingerprint, over every stored tick up to the
+ * end of the window (a problem's age comes from here, never from the date of its GitHub issue, which
+ * a person may have closed and reopened).
+ */
+interface TickHistory {
+  readonly spans: ReadonlyMap<string, { readonly first: number; readonly last: number }>;
+  /** The oldest stored finished tick. A problem first seen by it may be older than the log. */
+  readonly oldestTick: number | undefined;
+}
+
+function readTickHistory(lines: readonly RunLogLine[], toMs: number): TickHistory {
+  const spans = new Map<string, { first: number; last: number }>();
+  let oldestTick: number | undefined;
+  for (const line of lines) {
+    const now = typeof line.now === "string" ? Date.parse(line.now) : Number.NaN;
+    if (line.event !== "tick.finished" || Number.isNaN(now) || now > toMs) {
+      continue;
+    }
+    const parsed = finishedSchema.safeParse(line);
+    if (!parsed.success) {
+      continue;
+    }
+    oldestTick = oldestTick === undefined ? now : Math.min(oldestTick, now);
+    for (const finding of parsed.data.findings) {
+      const span = spans.get(finding.fingerprint);
+      spans.set(finding.fingerprint, span === undefined ? { first: now, last: now } : { first: Math.min(span.first, now), last: Math.max(span.last, now) });
+    }
+  }
+  return { spans, oldestTick };
+}
+
+/** `since`, `lastSeen` and `newTonight` of a problem, from the ticks. */
+function ageOf(history: TickHistory, fingerprint: string | undefined, fromMs: number): { since: string | null; lastSeen?: string; newTonight: boolean } {
+  const span = fingerprint === undefined ? undefined : history.spans.get(fingerprint);
+  if (span === undefined) {
+    return { since: null, newTonight: false };
+  }
+  return { since: iso(span.first), lastSeen: iso(span.last), newTonight: span.first > fromMs && span.first !== history.oldestTick };
+}
+
 // --- naming: the systems, and human words for subjects ---
 
 interface SystemRef {
@@ -566,6 +614,19 @@ function namerOf(config: Config): Namer {
   };
 }
 
+const EVIDENCE_PREFIX = "No cause known beyond what the check saw:";
+/** Subjects whose evidence is about machines only. The detail of any other finding may name a person (a pull request's title and author). */
+const MACHINE_SUBJECT = /^(?:site|host|tracker|node|cluster|journey|deployment|replicaset|daemonset|statefulset|job|cronjob|pod|pvc|service|ingress|tls)\//;
+
+/** The Diagnostician's why, for the report: not the old filler, and the evidence line only where it names no person (hard limit 4). */
+function reportableWhy(why: string | undefined, subject: string | undefined): string | undefined {
+  const useful = usefulWhy(why);
+  if (useful?.startsWith(EVIDENCE_PREFIX) === true && (subject === undefined || !MACHINE_SUBJECT.test(subject))) {
+    return undefined;
+  }
+  return useful;
+}
+
 /** How an existing issue's title is quoted: `quoteIssueTitle` with this report's scrub context. */
 type Quote = (title: string) => string;
 
@@ -598,7 +659,7 @@ function describer(night: NightLog, namer: Namer, registry: Map<string, SystemRe
       ...(kind === undefined ? {} : { kind }),
       ...(scope === undefined ? {} : { scope }),
       ...(subject === undefined ? {} : { subject }),
-      ...(line?.why === undefined ? {} : { why: shown(line.why) }),
+      ...(reportableWhy(line?.why, subject) === undefined ? {} : { why: shown(reportableWhy(line?.why, subject) ?? "") }),
       system: system.id,
       what: head === undefined || subject === undefined ? shown(title) : `${head}: ${namer.human(subject)}`,
     };
@@ -642,12 +703,11 @@ function bySeverityThenAge(a: OpenProblem, b: OpenProblem): number {
 }
 
 /** The open issues as the Clerk's state has them. An issue with no known severity is left out: nothing says it is urgent. */
-function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean, describe: Describe, quote: Quote): OpenProblem[] {
+function problemsFromState(state: ClerkState, ticks: TickHistory, fromMs: number, acknowledged: boolean, describe: Describe, quote: Quote): OpenProblem[] {
   return Object.entries(state.issues).flatMap(([fingerprint, issue]) => {
     if (!isUrgent(issue.severity) || (issue.ack === true) !== acknowledged) {
       return [];
     }
-    const since = issue.since !== undefined && !Number.isNaN(Date.parse(issue.since)) ? issue.since : null;
     const absentTicks = state.absent[fingerprint]?.ticks ?? 0;
     const title = shown(quote(issue.title ?? `issue ${String(issue.number)}`));
     return [
@@ -658,8 +718,7 @@ function problemsFromState(state: ClerkState, fromMs: number, acknowledged: bool
         title,
         ...describe(fingerprint, title),
         issue: { number: issue.number, url: issue.url },
-        since,
-        newTonight: since !== null && Date.parse(since) > fromMs,
+        ...ageOf(ticks, fingerprint, fromMs),
         ...(absentTicks > 0 ? { absentTicks } : {}),
       },
     ];
@@ -670,17 +729,14 @@ function problemsFromState(state: ClerkState, fromMs: number, acknowledged: bool
  * The problems of the last finished tick, for a night that has no issues to go by: a dry run, or a
  * Clerk that never kept its state. `since` is then the first tick of the window that saw the problem.
  */
-function problemsFromLog(night: NightLog, describe: Describe, quote: Quote): OpenProblem[] {
+function problemsFromLog(night: NightLog, ticks: TickHistory, fromMs: number, describe: Describe, quote: Quote): OpenProblem[] {
   const done = night.ticks.filter((tick) => tick.finished !== undefined);
   const last = done.at(-1);
   return (last?.finished?.findings ?? []).flatMap((finding) => {
     if (!isUrgent(finding.severity)) {
       return [];
     }
-    const first = done.find((tick) => tick.finished?.findings.some((seen) => seen.fingerprint === finding.fingerprint));
     const title = quote(night.dryTitles.get(dryKey(last?.id ?? "", finding.fingerprint)) ?? `${finding.kind}: ${finding.subject} (${finding.scope})`);
-    // Seen by the window's first tick: it may be older than the window, so it is not called new.
-    const newTonight = first !== undefined && first !== done[0];
     return [
       {
         fingerprint: finding.fingerprint,
@@ -688,8 +744,7 @@ function problemsFromLog(night: NightLog, describe: Describe, quote: Quote): Ope
         severity: finding.severity,
         title: shown(title),
         ...describe(finding.fingerprint, shown(title)),
-        since: first === undefined ? null : iso(first.now),
-        newTonight,
+        ...ageOf(ticks, finding.fingerprint, fromMs),
       },
     ];
   });
@@ -720,12 +775,13 @@ function fixedProblems(night: NightLog, describe: Describe, quote: Quote): Fixed
   return night.opened.flatMap((open) => {
     const close = night.closed.find((candidate) => candidate.number === open.number);
     const title = shown(quote(open.title ?? `issue ${String(open.number)}`));
-    const { system, what } = describe(open.fingerprint, title);
+    const { system, what, scope } = describe(open.fingerprint, title);
     return close === undefined
       ? []
       : [
           {
             fingerprint: open.fingerprint,
+            ...(scope === undefined ? {} : { scope }),
             title,
             system,
             what,
@@ -774,7 +830,9 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const from = new Date(request.from);
   const to = new Date(request.to);
   const history = sources.history ?? fileHistory({ dataDir, ...(log === undefined ? {} : { log }) });
-  const night = readNight(readRunLog(dataDir, from, to), from.getTime(), to.getTime());
+  const stored = readRunLog(dataDir, new Date(from.getTime() - HISTORY_KEEP_DAYS * DAY_MS), to);
+  const night = readNight(stored, from.getTime(), to.getTime());
+  const ticks = readTickHistory(stored, to.getTime());
   const run = runOf(night);
 
   const namer = namerOf(config);
@@ -783,9 +841,15 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const state = run.dryRun ? undefined : loadClerkState(sources.clerkStore ?? fileClerkStore(dataDir), log);
   const scrub = sources.scrub ?? { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS, workloadNamespaces: DEFAULT_PERSONAL_WORKLOAD_NAMESPACES };
   const quote: Quote = (title) => quoteIssueTitle(title, scrub);
-  const needsHuman = (state === undefined ? problemsFromLog(night, describe, quote) : problemsFromState(state, from.getTime(), false, describe, quote)).sort(bySeverityThenAge);
-  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true, describe, quote).sort(bySeverityThenAge);
-  const fixedItself = fixedProblems(night, describe, quote);
+  // Only what this deployment checked: an issue of another scope was filed by another copy of Night Shift.
+  const scopes = deploymentScopes(config);
+  const ours = (problem: { readonly scope?: string | undefined }): boolean => problem.scope === undefined || scopes.has(problem.scope);
+  const everyOpen = state === undefined ? problemsFromLog(night, ticks, from.getTime(), describe, quote) : problemsFromState(state, ticks, from.getTime(), false, describe, quote);
+  const everyAcknowledged = state === undefined ? [] : problemsFromState(state, ticks, from.getTime(), true, describe, quote);
+  const needsHuman = everyOpen.filter(ours).sort(bySeverityThenAge);
+  const acknowledged = everyAcknowledged.filter(ours).sort(bySeverityThenAge);
+  const foreign = everyOpen.length + everyAcknowledged.length - needsHuman.length - acknowledged.length;
+  const fixedItself = fixedProblems(night, describe, quote).filter(ours);
 
   const journeySamples = readJourneys(dataDir, from, to);
   const measured = history.sitesBetween(from, to);
@@ -835,6 +899,7 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     issuesRepo: config.issuesRepo,
     needsHuman,
     acknowledged,
+    ...(foreign > 0 ? { foreign } : {}),
     notes: notesFromLog(night),
     fixedItself,
     sites,
@@ -846,13 +911,25 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
     run,
     systems,
     actions: actionsOf(needsHuman, config),
-    incidents: incidentsOf(needsHuman, fixedItself, from.getTime(), to.getTime()),
+    incidents: incidentsOf(needsHuman, fixedItself, from.getTime(), to.getTime(), run.lastTick === null ? to.getTime() : Date.parse(run.lastTick)),
   };
   const previous = readPreviousSummary(dataDir, request.date);
   return { ...current, comparison: previous === undefined ? undefined : compare(previous, summaryOf(current)) };
 }
 
 // --- systems, actions, incidents and the comparison ---
+
+/** The scopes this deployment checks: its clusters and the checks it runs (the Clerk's own list). */
+export function deploymentScopes(config: Config): Set<string> {
+  return new Set([
+    ...config.clusters.map((cluster) => cluster.name),
+    "sites",
+    "repo",
+    "tracker",
+    ...(config.deployTargets.length > 0 ? ["deploys"] : []),
+    ...(config.sonarProjects.length > 0 ? ["sonar"] : []),
+  ]);
+}
 
 /** A problem that no other open problem explains. */
 function isRoot(problem: OpenProblem, all: readonly OpenProblem[]): boolean {
@@ -1016,22 +1093,27 @@ export function withoutTrailingComment(line: string): string {
   return line;
 }
 
-/** What a runbook says in plain words, and the first command of its Check block. */
-function runbookStart(kind: string, subject: string | undefined): { meaning?: string; command?: string } {
+/**
+ * What a runbook says in plain words, and the first command of its Check block, with the namespace
+ * of the finding itself. A site the config does not place gets the curl command only: a guessed
+ * namespace would send the reader to the wrong workloads.
+ */
+function runbookStart(kind: string, place: Place, host: string | undefined): { meaning?: string; command?: string } {
   const text = runbookOf(kind);
   if (text === undefined) {
     return {};
   }
   const meaning = runbookSection(text, "What it means")?.trim().split(/\n\s*\n/)[0];
-  const block = /```[a-z]*\n([\s\S]*?)```/.exec(runbookSection(text, "Check") ?? "")?.[1];
-  const host = subject === undefined ? undefined : /^(?:site|host)\/([^/]+)/.exec(subject)?.[1];
+  const block = withNamespace(/```[a-z]*\n([\s\S]*?)```/.exec(runbookSection(text, "Check") ?? "")?.[1] ?? "", place.namespace, place.runbookDefault);
   const first = block
-    ?.split("\n")
+    .split("\n")
     .map((line) => line.trim())
     .find((line) => line !== "" && !line.startsWith("#"));
-  const command = first === undefined ? undefined : withoutTrailingComment(first)
+  const fromRunbook = first === undefined ? undefined : withoutTrailingComment(first)
     .replaceAll("<host>", host ?? "<host>")
     .replaceAll("<url>", host === undefined ? "<url>" : `https://${host}`);
+  // Every command of the Check block named a namespace we do not know: the site's own curl is what is left.
+  const command = fromRunbook ?? (host === undefined ? undefined : `curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' https://${host}`);
   return {
     ...(meaning === undefined ? {} : { meaning: shown(meaning) }),
     ...(command === undefined ? {} : { command: shown(command) }),
@@ -1053,17 +1135,22 @@ function actionsOf(needsHuman: readonly OpenProblem[], config: Config): ActionIt
     )
     .slice(0, MAX_ACTIONS)
     .map(({ problem, symptoms }): ActionItem => {
-      const start = problem.kind === undefined ? {} : runbookStart(problem.kind, problem.subject);
-      const access = start.command?.includes("kubectl") === true && problem.scope !== undefined ? config.access?.[problem.scope] : undefined;
+      const place = placeOf(config, problem.scope, problem.subject);
+      const start = problem.kind === undefined ? {} : runbookStart(problem.kind, place, subjectHost(problem.subject));
+      const access = start.command?.includes("kubectl") === true && place.cluster !== undefined ? config.access?.[place.cluster] : undefined;
       return { problem, symptoms, ...start, ...(access === undefined ? {} : { access: shown(access) }) };
     });
 }
 
 /** One row of the chart for each open problem and each one that fixed itself. */
-function incidentsOf(needsHuman: readonly OpenProblem[], fixed: readonly FixedProblem[], fromMs: number, toMs: number): Incident[] {
+function incidentsOf(needsHuman: readonly OpenProblem[], fixed: readonly FixedProblem[], fromMs: number, toMs: number, lastTickMs: number): Incident[] {
   const open = needsHuman.map((problem): Incident => {
     const since = problem.since === null ? fromMs : Date.parse(problem.since);
-    return { system: problem.system, what: problem.what, state: problem.severity, start: iso(Math.min(Math.max(since, fromMs), toMs)), end: iso(toMs) };
+    const start = Math.min(Math.max(since, fromMs), toMs);
+    // Seen by the last tick: still going, the bar runs to the end. Else it ends at the last tick that saw it.
+    const seenUntil = problem.lastSeen === undefined ? undefined : Date.parse(problem.lastSeen);
+    const end = seenUntil !== undefined && seenUntil < lastTickMs ? Math.min(Math.max(seenUntil, start), toMs) : toMs;
+    return { system: problem.system, what: problem.what, state: problem.severity, start: iso(start), end: iso(end) };
   });
   const closed = fixed.map((problem): Incident => ({ system: problem.system, what: problem.what, state: "fixed", start: problem.opened, end: problem.closed }));
   return [...open.toSorted((a, b) => (a.state === b.state ? Date.parse(a.start) - Date.parse(b.start) : a.state === "critical" ? -1 : 1)), ...closed.toSorted((a, b) => Date.parse(a.start) - Date.parse(b.start))];
@@ -1245,6 +1332,22 @@ export function summaryPrompt(facts: NightFacts): string {
   });
 }
 
+/** What went wrong with the run itself, in words: failed and resumed ticks, triage timeouts, GitHub write failures. */
+function runTrouble(run: NightRun): string[] {
+  return [
+    run.failed > 0 ? `${count(run.failed, "tick")} failed` : "",
+    run.unfinished > 0 ? `${count(run.unfinished, "tick")} not finished` : "",
+    run.resumes > 0 ? `${count(run.resumes, "resume")} after a crash` : "",
+    run.triage.unavailable > 0 ? `the model did not answer in ${count(run.triage.unavailable, "tick")}` : "",
+    run.clerkTroubles > 0 ? `GitHub writes failed in ${count(run.clerkTroubles, "tick")}` : "",
+  ].filter((part) => part !== "");
+}
+
+/** Words that say the night was quiet or that nobody is needed. */
+const ALL_CLEAR = /\b(?:nothing|no ?one|nobody)\b[^.]{0,40}\b(?:needs?|requires?|calls? for|to (?:do|act|worry|fix|check))\b|\ball (?:is |was )?(?:fine|well|good|clear|quiet|normal)\b|\ball systems (?:are |look |were )?(?:fine|well|good|normal|ok|okay|healthy|green)\b|\beverything\b[^.]{0,20}\b(?:fine|ok|okay|well|good|normal|smooth|quiet|clear)\b|\bquiet night\b/i;
+/** Words that say the run itself went without a hitch. */
+const SMOOTH = /\bsmooth(?:ly)?\b|\bno hiccups?\b|\bwithout (?:a |any )?(?:hitch|hiccups?|trouble|incident|problems?)\b|\bflawless(?:ly)?\b|\bwithout (?:a )?(?:failure|failures)\b/i;
+
 /** The summary as code writes it: what needs a person, what fixed itself, how the night ran. */
 export function plainSummary(facts: NightFacts): string {
   const { needsHuman, fixedItself, run, sites } = facts;
@@ -1255,8 +1358,10 @@ export function plainSummary(facts: NightFacts): string {
   } else {
     const critical = needsHuman.filter((problem) => problem.severity === "critical").length;
     const parts = [critical > 0 ? `${String(critical)} critical` : "", needsHuman.length > critical ? count(needsHuman.length - critical, "warning") : ""];
+    const first = facts.actions[0]?.problem.what ?? needsHuman[0]?.what;
     const verb = needsHuman.length === 1 ? "needs" : "need";
-    sentences.push(`${count(needsHuman.length, "open problem")} ${verb} a human: ${parts.filter((part) => part !== "").join(" and ")}.`);
+    const more = needsHuman.length > 1 ? ` and ${String(needsHuman.length - 1)} more` : "";
+    sentences.push(`${count(needsHuman.length, "problem")} ${verb} a person this morning (${parts.filter((part) => part !== "").join(" and ")}): ${first ?? "see below"}${more}.`);
   }
 
   if (fixedItself.length > 0) {
@@ -1266,6 +1371,7 @@ export function plainSummary(facts: NightFacts): string {
   if (run.ticks === 0) {
     sentences.push("No tick ran in this window.");
   } else {
+    const trouble = runTrouble(run);
     const all = run.ticks === 1 ? "The only tick ran to the end" : `All ${String(run.ticks)} ticks ran to the end`;
     const ran = run.done === run.ticks ? all : `${String(run.done)} of ${count(run.ticks, "tick")} ran to the end`;
     const probed = sites.filter((site) => site.uptimePercent !== null);
@@ -1276,6 +1382,9 @@ export function plainSummary(facts: NightFacts): string {
       sentences.push(`${ran}, and every site answered every probe.`);
     } else {
       sentences.push(`${ran}, and the lowest site uptime was ${String(worst.uptimePercent)}% (${worst.label}).`);
+    }
+    if (trouble.length > 0) {
+      sentences.push(`The run itself had trouble: ${trouble.join(", ")}.`);
     }
   }
   return sentences.join(" ");
@@ -1327,6 +1436,12 @@ export function checkSummary(answer: string, facts: NightFacts): SummaryCheck {
   }
   if (/@|https?:|www\./i.test(text)) {
     return { ok: false, reason: "the answer names a person, an address or a link" };
+  }
+  if (facts.needsHuman.some((problem) => problem.severity === "critical") && ALL_CLEAR.test(text)) {
+    return { ok: false, reason: "the answer says nothing needs a person, but a critical problem is open" };
+  }
+  if (SMOOTH.test(text) && runTrouble(facts.run).length > 0) {
+    return { ok: false, reason: "the answer says the night ran smoothly, but the run itself had failed or resumed ticks, triage timeouts or write failures" };
   }
   const known = new Set(numbersIn(summaryPrompt(facts)));
   const unknown = numbersIn(text).filter((value) => !known.has(value));
@@ -1443,7 +1558,7 @@ function actionLines(facts: NightFacts): string[] {
     return [
       `${String(index + 1)}. **${problem.what}** (${problem.severity}${problem.newTonight ? ", new tonight" : ""})${since}${gone}${explains}${where}`,
       ...(meaning === undefined ? [] : [`   - What it means: ${meaning}`]),
-      `   - Why: ${problem.why ?? "the cause is not known yet"}`,
+      ...(problem.why === undefined ? [] : [`   - Why: ${problem.why}`]),
       ...(command === undefined ? [] : [`   - Start with: ${code(command.replaceAll("`", "'"))}${access === undefined ? "" : ` (shell: ${access})`}`]),
     ];
   });
@@ -1698,6 +1813,7 @@ export function renderReport(facts: NightFacts, summary: string): string {
     "## Do these first",
     "",
     ...actionLines(facts),
+    ...(facts.foreign === undefined || facts.foreign === 0 ? [] : ["", `Filed by another copy of Night Shift and not checked here: ${count(facts.foreign, "open issue")}.`]),
     "",
     "## The night at a glance",
     "",

@@ -162,8 +162,11 @@ afterEach(() => {
 function busyNight(): void {
   const history = fileHistory({ dataDir });
   const node = { fingerprint: "aaaaaaaaaaaaaaaa", scope: "pune", kind: "node-not-ready", severity: "critical", subject: "node/pune-w-2" };
+  const ci = { fingerprint: "cccccccccccccccc", scope: "repo", kind: "ci-failing", severity: "warning", subject: "ci/nst-sdc/Open-Source-Tracker-NST/main" };
+  // The node was seen before the window and by every tick of it; the CI failure from 23:00.
+  tick("17:30", { findings: [node] });
   for (const [index, clockTime] of ["22:30", "23:00", "23:30", "00:00"].entries()) {
-    const id = tick(clockTime, { findings: [node], dropped: index === 1 ? 2 : 0, triage: index === 0 ? "applied" : "skipped" });
+    const id = tick(clockTime, { findings: index === 0 ? [node] : [node, ci], dropped: index === 1 ? 2 : 0, triage: index === 0 ? "applied" : "skipped" });
     history.saveSites(new Date(ist(clockTime)), [probe(clockTime, OS, 100 + index * 50), probe(clockTime, CLUSTER, index === 2 ? null : 300, index !== 2)]);
     history.saveTracker(new Date(ist(clockTime)), [{ period: "all", timestamp: ist(clockTime), cachedAt: ist("13:00"), count: 3024 }]);
     if (index === 0) {
@@ -340,10 +343,17 @@ describe("gatherFacts: the quiet stats", () => {
 
 describe("gatherFacts: what needs a human and what fixed itself", () => {
   it("takes the open critical and warning issues from the Clerk's state: critical first, then the oldest", () => {
-    tick("22:30");
+    const slow = { fingerprint: "a", scope: "sites", kind: "site-slow", severity: "warning", subject: "site/os.nstsdc.org" };
+    const tunnel = { fingerprint: "b", scope: "pune", kind: "tunnel-down", severity: "critical", subject: "deployment/edge/cloudflared" };
+    const node = { fingerprint: "c", scope: "pune", kind: "node-not-ready", severity: "critical", subject: "node/pune-w-2" };
+    tick("17:30", { findings: [node] });
+    tick("22:30", { findings: [node] });
+    tick("23:00", { findings: [node, slow] });
+    tick("01:00", { findings: [node, slow, tunnel] });
+    // The issues' own dates say 17:30 for everything: Night Shift's ticks are what the report goes by.
     clerkState({
-      a: { number: 5, url: issueUrl(5), title: "Site slow: site/os.nstsdc.org (sites)", severity: "warning", since: ist("23:00") },
-      b: { number: 6, url: issueUrl(6), title: "Tunnel down: deployment/edge/cloudflared (pune)", severity: "critical", since: ist("01:00") },
+      a: { number: 5, url: issueUrl(5), title: "Site slow: site/os.nstsdc.org (sites)", severity: "warning", since: ist("17:30") },
+      b: { number: 6, url: issueUrl(6), title: "Tunnel down: deployment/edge/cloudflared (pune)", severity: "critical", since: ist("17:30") },
       c: { number: 2, url: issueUrl(2), title: "Node not Ready: node/pune-w-2 (pune)", severity: "critical", since: ist("17:30") },
       d: { number: 7, url: issueUrl(7), title: "Dependabot alerts: dependabot/nst-sdc/Open-Source-Tracker-NST (repo)", severity: "info", since: ist("17:30") },
       e: { number: 8, url: issueUrl(8), title: "An issue whose hidden line was edited away", since: ist("17:30") },
@@ -358,7 +368,13 @@ describe("gatherFacts: what needs a human and what fixed itself", () => {
   });
 
   it("says of an open issue that the last ticks did not see its problem any more", () => {
-    tick("22:30");
+    const error = { fingerprint: "a", scope: "sites", kind: "site-error", severity: "critical", subject: "site/cluster.nstsdc.org" };
+    const slow = { fingerprint: "b", scope: "sites", kind: "site-slow", severity: "warning", subject: "site/os.nstsdc.org" };
+    tick("17:30", { findings: [slow] });
+    tick("22:30", { findings: [slow] });
+    tick("23:00", { findings: [error, slow] });
+    tick("23:30", { findings: [slow] });
+    tick("00:00", { findings: [slow] });
     clerkState(
       {
         a: { number: 5, url: issueUrl(5), title: "Site error: site/cluster.nstsdc.org (sites)", severity: "critical", since: ist("23:00") },
@@ -403,7 +419,7 @@ describe("gatherFacts: what needs a human and what fixed itself", () => {
     closedIn(third, 4, "duplicate");
 
     expect(facts().fixedItself).toEqual([
-      { fingerprint: "0000000000000002", system: "cluster:pune", what: "Site error: Pune dashboard", title: "Site error: site/cluster.nstsdc.org (sites)", issue: { number: 2, url: issueUrl(2) }, opened: ist("22:30"), closed: ist("03:00") },
+      { fingerprint: "0000000000000002", system: "cluster:pune", what: "Site error: Pune dashboard", title: "Site error: site/cluster.nstsdc.org (sites)", issue: { number: 2, url: issueUrl(2) }, opened: ist("22:30"), closed: ist("03:00"), scope: "sites" },
     ]);
   });
 
@@ -460,7 +476,7 @@ describe("Night Shift v2: Acknowledged and Notes", () => {
     expect(needs).toContain("issues/2");
     expect(needs).not.toContain("issues/3");
     expect(rest.split("</details>")[0]).toBe(`\n\nAcknowledged:\n\n- [#3](${issueUrl(3)}) \`CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main (repo)\` (warning)\n\n`);
-    expect(plainSummary(night)).toContain("1 open problem needs a human: 1 critical.");
+    expect(plainSummary(night)).toContain("1 problem needs a person this morning (1 critical): Node not Ready: node pune-w-2.");
   });
 
   it("has no Acknowledged or Notes section when there is nothing for them", () => {
@@ -530,7 +546,7 @@ describe("the summary on top", () => {
   it("is written by code as two or three plain sentences", () => {
     busyNight();
     expect(plainSummary(facts())).toBe(
-      "2 open problems need a human: 1 critical and 1 warning. 1 problem came and went on its own overnight. All 4 ticks ran to the end, and the lowest site uptime was 75% (Pune dashboard).",
+      "2 problems need a person this morning (1 critical and 1 warning): Node not Ready: node pune-w-2 and 1 more. 1 problem came and went on its own overnight. All 4 ticks ran to the end, and the lowest site uptime was 75% (Pune dashboard).",
     );
   });
 
@@ -543,7 +559,7 @@ describe("the summary on top", () => {
     log.info("tick.starting", { tickId: tickId(ist("23:00")), now: ist("23:00") });
     fileHistory({ dataDir }).saveSites(new Date(ist("22:30")), [probe("22:30", OS, 100)]);
     clerkState({ a: { number: 5, url: issueUrl(5), title: "Site slow: site/os.nstsdc.org (sites)", severity: "warning", since: ist("23:00") } });
-    expect(plainSummary(facts())).toBe("1 open problem needs a human: 1 warning. 1 of 2 ticks ran to the end, and every site answered every probe.");
+    expect(plainSummary(facts())).toBe("1 problem needs a person this morning (1 warning): Site slow: Tracker. 1 of 2 ticks ran to the end, and every site answered every probe. The run itself had trouble: 1 tick not finished.");
   });
 
   it("reads the numbers a text mentions: digits, decimals, thousands, times of day and the words two to twelve", () => {
@@ -599,17 +615,15 @@ describe("renderReport", () => {
 
       ## Headline
 
-      2 open problems need a human: 1 critical and 1 warning. 1 problem came and went on its own overnight. All 4 ticks ran to the end, and the lowest site uptime was 75% (Pune dashboard).
+      2 problems need a person this morning (1 critical and 1 warning): Node not Ready: node pune-w-2 and 1 more. 1 problem came and went on its own overnight. All 4 ticks ran to the end, and the lowest site uptime was 75% (Pune dashboard).
 
       ## Do these first
 
       1. **Node not Ready: node pune-w-2** (critical) · open since 19 Dec, 17:30 IST · [#2](https://github.com/saiudayagiri/nst-night-shift/issues/2)
          - What it means: A node is not Ready. Its pods may be stopped and nothing new is scheduled on it.
-         - Why: the cause is not known yet
          - Start with: \`sudo kubectl get nodes -o wide\`
       2. **CI failing: ci/nst-sdc/Open-Source-Tracker-NST/main** (warning, new tonight) · open since 19 Dec, 23:00 IST · [#3](https://github.com/saiudayagiri/nst-night-shift/issues/3)
          - What it means: The latest run of a workflow on the tracker repo's main branch failed.
-         - Why: the cause is not known yet
          - Start with: \`gh run list --repo nst-sdc/Open-Source-Tracker-NST --branch main --limit 10\`
 
       ## The night at a glance
@@ -733,7 +747,20 @@ describe("renderReport", () => {
   });
 
   it("does the open ones first: at most three actions, roots and not their symptoms, most severe and longest open first", () => {
-    tick("22:30");
+    const seenFrom: [string, string, string, string, string, string][] = [
+      ["0000000000000001", "pune", "node-not-ready", "critical", "node/pune-w-2", "20:00"],
+      ["0000000000000002", "sites", "site-error", "critical", "site/os.nstsdc.org", "20:30"],
+      ["0000000000000003", "sites", "site-error", "critical", "site/cluster.nstsdc.org", "20:45"],
+      ["0000000000000004", "rishihood", "tunnel-down", "critical", "deployment/edge/cloudflared", "18:00"],
+      ["0000000000000005", "repo", "ci-failing", "warning", "ci/nst-sdc/Open-Source-Tracker-NST/main", "17:00"],
+      ["0000000000000006", "repo", "pr-unreviewed", "warning", "pulls/nst-sdc/Open-Source-Tracker-NST", "19:00"],
+      ["0000000000000007", "repo", "dependabot-alerts", "warning", "dependabot/nst-sdc/Open-Source-Tracker-NST", "21:00"],
+    ];
+    // Night Shift's own ticks say since when: one tick for each of the times, each seeing what was first seen by then.
+    for (const at of [...new Set(seenFrom.map((entry) => entry[5]))].sort()) {
+      tick(at, { findings: seenFrom.filter((entry) => entry[5] <= at).map(([fingerprint, scope, kind, severity, subject]) => ({ fingerprint, scope, kind, severity, subject })) });
+    }
+    tick("22:30", { findings: seenFrom.map(([fingerprint, scope, kind, severity, subject]) => ({ fingerprint, scope, kind, severity, subject })) });
     const issue = (number: number, title: string, severity: "critical" | "warning", since: string, root?: string): ClerkState["issues"][string] => ({
       number,
       url: issueUrl(number),
@@ -1253,6 +1280,8 @@ describe("whole nights", () => {
 
   function eventfulNight(): void {
     const history = fileHistory({ dataDir });
+    // The memory site was down before the window began; everything else was first seen by the first tick of it.
+    tick("17:00", { findings: [memory] });
     for (const [index, clockTime] of ["22:30", "00:00", "02:00", "04:00", "06:30"].entries()) {
       tick(clockTime, { findings: [node, memory, tracker, stale] });
       history.saveSites(new Date(ist(clockTime)), [probe(clockTime, OS, 400 + index * 100), probe(clockTime, CLUSTER, 200), probe(clockTime, MEMORY, null, false)]);
@@ -1282,21 +1311,19 @@ describe("whole nights", () => {
 
       ## Headline
 
-      4 open problems need a human: 3 critical and 1 warning. 1 problem came and went on its own overnight. All 5 ticks ran to the end, and the lowest site uptime was 0% (Team Memory).
+      4 problems need a person this morning (3 critical and 1 warning): Site down: Team Memory and 3 more. 1 problem came and went on its own overnight. All 5 ticks ran to the end, and the lowest site uptime was 0% (Team Memory).
 
       ## Do these first
 
       1. **Site down: Team Memory** (critical) · open since 19 Dec, 17:00 IST · [#12](https://github.com/saiudayagiri/nst-night-shift/issues/12)
          - What it means: The site does not answer (connection refused, DNS failure or timeout).
-         - Why: the cause is not known yet
          - Start with: \`curl -sS -o /dev/null -w '%{http_code} in %{time_total} s\\n' https://memory.airis.org.in\`
       2. **Node not Ready: node pune-w-2** (critical, new tonight) · open since 19 Dec, 22:30 IST · explains 1 other problem · [#11](https://github.com/saiudayagiri/nst-night-shift/issues/11)
          - What it means: A node is not Ready. Its pods may be stopped and nothing new is scheduled on it.
          - Why: The node lost its network
          - Start with: \`sudo kubectl get nodes -o wide\`
-      3. **Tracker data stale: tracker data (all)** (warning, new tonight) · open since 19 Dec, 23:00 IST · [#14](https://github.com/saiudayagiri/nst-night-shift/issues/14)
+      3. **Tracker data stale: tracker data (all)** (warning, new tonight) · open since 19 Dec, 22:30 IST · [#14](https://github.com/saiudayagiri/nst-night-shift/issues/14)
          - What it means: The tracker has not rebuilt the leaderboard cache of one period for too long, so that leaderboard shows old data.
-         - Why: the cause is not known yet
          - Start with: \`curl -sS https://os.nstsdc.org/api/refresh?period=all\`
 
       Also open, explained by these or less urgent (1): Site error: Tracker ([#13](https://github.com/saiudayagiri/nst-night-shift/issues/13))
@@ -1309,8 +1336,8 @@ describe("whole nights", () => {
           dateFormat YYYY-MM-DD HH:mm
           axisFormat %H:%M
           section Tracker
-          Site error Tracker :crit, 2026-12-19 23:00, 2026-12-20 07:00
-          Tracker data stale tracker data (all) :active, 2026-12-19 23:00, 2026-12-20 07:00
+          Site error Tracker :crit, 2026-12-19 22:30, 2026-12-20 07:00
+          Tracker data stale tracker data (all) :active, 2026-12-19 22:30, 2026-12-20 07:00
           section Pune cluster
           Node not Ready node pune-w-2 :crit, 2026-12-19 22:30, 2026-12-20 07:00
           Site error Pune dashboard :done, 2026-12-20 00:00, 2026-12-20 02:00

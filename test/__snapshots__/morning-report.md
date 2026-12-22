@@ -12,15 +12,15 @@ Covers 18 Dec, 19:00 to 19 Dec, 07:00 IST.
 
 1. **Node not Ready: node pune-w-2** (critical) · open since 18 Dec, 17:30 IST · [#1](https://github.com/saiudayagiri/nst-night-shift/issues/1)
    - What it means: A node is not Ready. Its pods may be stopped and nothing new is scheduled on it.
-   - Why: Root cause: a node is not Ready. No other finding of this tick explains it.
+   - Why: No cause known beyond what the check saw: Ready is Unknown (NodeStatusUnknown: Kubelet stopped posting node status.)
    - Start with: `sudo kubectl get nodes -o wide`
 2. **Site error: memory.airis.org.in** (critical, new tonight) · open since 19 Dec, 06:00 IST · [#8](https://github.com/saiudayagiri/nst-night-shift/issues/8)
    - What it means: The site answers with a server error (5xx).
-   - Why: Root cause: a site answers with errors. No other finding of this tick explains it.
+   - Why: No cause known beyond what the check saw: HTTP 502; retried once
    - Start with: `curl -sS -i https://memory.airis.org.in | head -n 20`
 3. **Tracker data stale: tracker data (month)** (warning) · open since 18 Dec, 17:30 IST · [#3](https://github.com/saiudayagiri/nst-night-shift/issues/3)
    - What it means: The tracker has not rebuilt the leaderboard cache of one period for too long, so that leaderboard shows old data.
-   - Why: Root cause: the tracker's cache is old. No other finding of this tick explains it.
+   - Why: No cause known beyond what the check saw: the cache for period month was last rebuilt 62 h 30 min ago, at 2026-12-16T11:00:00.000Z (limit 2 h); it holds 1290 entries
    - Start with: `curl -sS https://os.nstsdc.org/api/refresh?period=all`
 
 Also open, explained by these or less urgent (2): Tracker data stale: tracker data (all) ([#4](https://github.com/saiudayagiri/nst-night-shift/issues/4)); PRs waiting for a review: nst-sdc/Open-Source-Tracker-NST ([#5](https://github.com/saiudayagiri/nst-night-shift/issues/5))

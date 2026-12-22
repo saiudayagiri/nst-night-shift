@@ -49,6 +49,7 @@ import type { TickRef } from "./ticks.ts";
 import { githubIssuesFromEnv, type GitHubIssues } from "./tools/github.ts";
 import { githubReaderFromEnv, type FixerPullReader, type RepoReader } from "./tools/github-read.ts";
 import { clusterReaderFromKubeconfig, type ClusterReader, type RawPod } from "./tools/k8s.ts";
+import { placeOf } from "./runbook-place.ts";
 import { pruneCheckpoints, runCrashSafe, type ResumedFrom } from "./workflow/runner.ts";
 
 /**
@@ -589,7 +590,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
-        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, scopes: checkedScopes, personal: personalScope, dataDir, ...options.clerkRules },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, place: (finding) => placeOf(config, finding.cluster, finding.subject), scopes: checkedScopes, personal: personalScope, dataDir, ...options.clerkRules },
       );
       const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
       return json(outcome);

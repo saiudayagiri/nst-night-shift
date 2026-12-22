@@ -263,11 +263,27 @@ function rootOf(finding: Finding, all: readonly Finding[], clusterOf: ClusterLoc
   return current;
 }
 
+/** What the check saw, for a finding that nothing else explains: the first line of its evidence. Undefined when it has none. */
+function evidenceLine(finding: Finding): string | undefined {
+  const first = finding.detail.split("\n").map((line) => line.replaceAll(/\s+/g, " ").trim()).find((line) => line !== "");
+  if (first === undefined) {
+    return undefined;
+  }
+  return `No cause known beyond what the check saw: ${first.length > 200 ? `${first.slice(0, 200)}…` : first}`;
+}
+
+/** Sets `why` only when there is something to say: a cause beyond the finding itself, or what the check saw. */
+function withWhy(finding: Finding, rootCause: string, why: string | undefined): Finding {
+  const base: Finding = { ...finding, rootCause };
+  if (why !== undefined) {
+    return { ...base, why };
+  }
+  delete (base as { why?: string }).why;
+  return base;
+}
+
 function whyLine(finding: Finding, root: Finding): string {
   const own = PHRASE.get(finding.kind) ?? `the ${finding.kind} check fired`;
-  if (root.fingerprint === finding.fingerprint) {
-    return `Root cause: ${own}. No other finding of this tick explains it.`;
-  }
   const cause = PHRASE.get(root.kind) ?? `the ${root.kind} check fired`;
   return `${cause[0]?.toUpperCase() ?? ""}${cause.slice(1)}, so ${own}.`;
 }
@@ -381,7 +397,7 @@ export function diagnose(
         };
       }
     }
-    return { ...finding, rootCause: root.fingerprint, why: whyLine(finding, root) };
+    return root.fingerprint === finding.fingerprint ? withWhy(finding, root.fingerprint, evidenceLine(finding)) : { ...finding, rootCause: root.fingerprint, why: whyLine(finding, root) };
   });
 }
 

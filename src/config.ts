@@ -256,9 +256,13 @@ const configShape = z.strictObject({
     .refine((clusters) => !hasDuplicates(clusters.map((cluster) => cluster.name)), {
       error: "cluster names must be unique",
     }),
-  /** Each entry is a URL, or `{ url, cluster }` to say which cluster serves it. */
+  /**
+   * The sites. Each entry is a URL, or `{ url, cluster, namespace, label }`: the cluster that serves it and the
+   * namespace its workloads run in, both optional. The morning report's first command for a site problem uses them;
+   * when the namespace is not given, it offers the curl command only and never guesses one.
+   */
   urls: z
-    .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional(), label: labelSchema.optional() })]))
+    .array(z.union([httpUrl, z.strictObject({ url: httpUrl, cluster: clusterName.optional(), namespace: namespaceName.optional(), label: labelSchema.optional() })]))
     .min(1, "list at least one URL")
     .refine((urls) => !hasDuplicates(urls.map((entry) => (typeof entry === "string" ? entry : entry.url))), { error: "URLs must be unique" }),
   /** Seconds between two pulse probes (a light GET loop that catches 30-second tunnel drops). */
@@ -272,6 +276,8 @@ const configShape = z.strictObject({
   journeys: z.array(journeySchema).refine((journeys) => !hasDuplicates(journeys.map((journey) => journey.name)), { error: "journey names must be unique" }).optional(),
   /** Filled in from the `urls` entries; accepted so that a parsed config parses again. */
   urlClusters: z.record(z.string(), clusterName).optional(),
+  /** Filled in from the `urls` entries that have a `namespace`; accepted so that a parsed config parses again. */
+  urlNamespaces: z.record(z.string(), namespaceName).optional(),
   /** Filled in from the `urls` entries that have a `label`; accepted so that a parsed config parses again. */
   siteLabels: z.record(z.string(), labelSchema).optional(),
   /**
@@ -383,6 +389,8 @@ const configSchema = configShape.superRefine((config, context) => {
   urls: config.urls.map((entry) => (typeof entry === "string" ? entry : entry.url)),
   /** The cluster that serves a URL, for the URLs that say so. */
   urlClusters: { ...config.urlClusters, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.cluster !== undefined ? [[entry.url, entry.cluster]] : []))) },
+  /** The namespace of the workloads that serve a URL, for the URLs that say so. */
+  urlNamespaces: { ...config.urlNamespaces, ...Object.fromEntries(config.urls.flatMap((entry) => (typeof entry !== "string" && entry.namespace !== undefined ? [[entry.url, entry.namespace]] : []))) },
   ...labelsOf(config),
 }));
 

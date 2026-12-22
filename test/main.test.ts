@@ -442,7 +442,7 @@ describe("main --report-now", () => {
     expect(printed).toHaveLength(1);
     expect(text).toContain("# Night Shift morning report: Fri 18 Dec 2026");
     expect(text).toContain("Covers 18 Dec, 06:05 to 18 Dec, 18:05 IST.");
-    expect(text).toContain(`1. **Node not Ready: node pune-w-2** (critical, new tonight) · open since 18 Dec, 17:30 IST · [#1](https://github.com/${ISSUES_REPO}/issues/1)`);
+    expect(text).toContain(`1. **Node not Ready: node pune-w-2** (critical) · open since 18 Dec, 17:30 IST · [#1](https://github.com/${ISSUES_REPO}/issues/1)`);
     expect(text).toContain("| Uptime, os.nstsdc.org | 100% (");
     expect(text).toContain("| Cluster reads | 2/2 ticks read OK |");
     expect(text).toContain("Night Shift ran 2 ticks unattended from 17:30 to 18:00 IST.");

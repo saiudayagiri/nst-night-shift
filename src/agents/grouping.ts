@@ -99,7 +99,7 @@ function groupVolumes(findings: readonly Finding[]): Finding[] {
       detail: [`${String(nodes.size)} nodes cannot mount their volumes:`, ...sorted.map(volumeLine)].join("\n"),
       firstSeen: earliest(members),
       rootCause: fingerprint,
-      why: `Root cause: pods on ${String(nodes.size)} nodes cannot mount their volumes (storage, not one node). No other finding of this tick explains it.`,
+      why: `Root cause: pods on ${String(nodes.size)} nodes cannot mount their volumes (storage, not one node).`,
       affects: [...new Set(members.flatMap((member) => member.affects ?? []))].toSorted((a, b) => a.localeCompare(b)),
     });
   }
@@ -136,7 +136,7 @@ function groupSites(findings: readonly Finding[]): Finding[] {
       detail: [`${String(members.length)} problems on ${host}:`, ...ranked.map((member) => `${member.kind} ${member.subject}: ${firstLine(member.detail)}`)].join("\n"),
       firstSeen: earliest(members),
       rootCause: fingerprint,
-      why: `Root cause: ${host} has ${String(members.length)} related problems; the worst is ${top.kind}. No other finding of this tick explains it.`,
+      why: `Root cause: ${host} has ${String(members.length)} related problems; the worst is ${top.kind}.`,
     });
   }
   return roots;

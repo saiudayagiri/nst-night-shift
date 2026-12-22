@@ -8,7 +8,7 @@ import { SITES_SCOPE, siteSubject } from "../checks/sites.ts";
 import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
 import { groupedNodeCount, isGroupRoot } from "./grouping.ts";
-import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
+import { SEVERITIES, usefulWhy, type Finding, type Severity } from "../findings.ts";
 import {
   countsOnly,
   DEFAULT_PERSONAL_NAMESPACE_PATTERNS,
@@ -21,6 +21,7 @@ import {
   type ScrubContext,
 } from "../scrub.ts";
 import { safePath } from "../paths.ts";
+import { subjectNamespace, withNamespace, type Place } from "../runbook-place.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
   GitHubError,
@@ -139,6 +140,8 @@ export interface ClerkDeps {
   readonly urls?: readonly string[];
   /** How to get a shell with kubectl, by cluster name (config `access`). */
   readonly access?: Readonly<Record<string, string>> | undefined;
+  /** The cluster and namespace a finding's commands use. Default: the finding's own namespace, else the runbooks' for the tracker only. */
+  readonly place?: ((finding: Finding) => Place) | undefined;
   /** Default and ceiling: 20. */
   readonly maxWritesPerTick?: number;
   /** Default: 3. */
@@ -563,8 +566,8 @@ export function runbookOf(kind: string): string | undefined {
 }
 
 /** The "Check" and "Fix" sections of the runbook, as issue Markdown (headings become bold lines). */
-export function runbookSteps(kind: string, access?: string): string | undefined {
-  const sections = (runbookOf(kind) ?? "").split(/^## /m).slice(1);
+export function runbookSteps(kind: string, access?: string, place?: Pick<Place, "namespace" | "runbookDefault">): string | undefined {
+  const sections = withNamespace(runbookOf(kind) ?? "", place?.namespace, place?.runbookDefault ?? true).split(/^## /m).slice(1);
   const wanted = sections.filter((section) => /^(Check|Fix)\b/.test(section));
   if (wanted.length === 0) {
     return undefined;
@@ -861,6 +864,8 @@ export interface RenderOptions {
   readonly urls?: readonly string[];
   /** How to get a shell with kubectl, by cluster name. */
   readonly access?: Readonly<Record<string, string>> | undefined;
+  /** The cluster and namespace the commands of a finding use. */
+  readonly place?: ((finding: Finding) => Place) | undefined;
   /** The repo the issues go to. A deploy of this same repo names its pull request as `#12`, which GitHub links. */
   readonly issuesRepo?: string | undefined;
   readonly closeAfterAbsentTicks?: number;
@@ -944,14 +949,15 @@ function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[], sc
 
 /** The Diagnostician's chain: why this happens, and which issue is the root when it is not this one. */
 function whyLines(finding: Finding, cause: RelatedIssue | undefined, scrub: ScrubContext): string[] {
-  if (finding.why === undefined) {
+  const why = usefulWhy(finding.why);
+  if (why === undefined) {
     return [];
   }
   const caused =
     cause === undefined
       ? []
       : ["", `**Caused by ${cause.number === undefined ? "" : `#${String(cause.number)} `}**${code(quoteIssueTitle(cause.title, scrub))}`];
-  return ["", `**Why:** ${plain(finding.why)}`, ...caused];
+  return ["", `**Why:** ${plain(why)}`, ...caused];
 }
 
 /** The most lines "Also affected" lists; the rest are counted. */
@@ -969,12 +975,12 @@ function affectedLines(affected: readonly string[] | undefined, scrub: ScrubCont
 }
 
 /** The runbook's Check and Fix. A finding caused by another one points at the root's issue instead of repeating the steps. */
-function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined, scrub: ScrubContext): string[] {
+function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined, place: Place, scrub: ScrubContext): string[] {
   if (cause !== undefined) {
     const where = cause.number === undefined ? `the issue ${code(quoteIssueTitle(cause.title, scrub))}` : `#${String(cause.number)}`;
     return ["", "**What to do:** fix the root cause first. The steps are in " + where + "; this problem should clear with it."];
   }
-  const steps = runbookSteps(finding.kind, access);
+  const steps = runbookSteps(finding.kind, access, place);
   return steps === undefined ? [] : ["", "**What to do:**", "", steps];
 }
 
@@ -984,6 +990,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
   const scrub = options.scrub ?? DEFAULT_SCRUB;
   const closeAfter = options.closeAfterAbsentTicks ?? CLOSE_AFTER_ABSENT_TICKS;
   const target = targetOf(finding, urls);
+  const place = options.place?.(finding) ?? ownPlace(finding);
   const commands = handCheck(finding, urls);
   const usesKubectl = commands.some((command) => command.startsWith("kubectl"));
   const readsCache = target.type === "tracker" && target.period !== undefined;
@@ -1030,7 +1037,7 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "**How to check it by hand:**",
     "",
     ...check,
-    ...whatToDoLines(finding, options.cause, options.access?.[finding.cluster], scrub),
+    ...whatToDoLines(finding, options.cause, options.access?.[place.cluster ?? finding.cluster], place, scrub),
     "",
     "---",
     `Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. ` +
@@ -1287,10 +1294,17 @@ function dryRun(tick: ClerkTick, deps: ClerkDeps, all: readonly Finding[], log: 
   return result;
 }
 
-function renderDefaults(deps: ClerkDeps, scrub: ScrubContext): Pick<RenderOptions, "urls" | "access" | "closeAfterAbsentTicks" | "issuesRepo" | "scrub"> {
+/** Without the config: the finding's own namespace, and the runbooks' for the tracker's scopes. */
+function ownPlace(finding: Finding): Place {
+  const namespace = subjectNamespace(finding.subject);
+  return { ...(namespace === undefined ? {} : { namespace }), runbookDefault: namespace === undefined && (finding.cluster === "tracker" || finding.cluster === "deploys" || finding.subject.startsWith("tracker/")) };
+}
+
+function renderDefaults(deps: ClerkDeps, scrub: ScrubContext): Pick<RenderOptions, "urls" | "access" | "place" | "closeAfterAbsentTicks" | "issuesRepo" | "scrub"> {
   return {
     issuesRepo: deps.repo,
     scrub,
+    ...(deps.place === undefined ? {} : { place: deps.place }),
     ...(deps.access === undefined ? {} : { access: deps.access }),
     ...(deps.urls === undefined ? {} : { urls: deps.urls }),
     ...(deps.closeAfterAbsentTicks === undefined ? {} : { closeAfterAbsentTicks: deps.closeAfterAbsentTicks }),

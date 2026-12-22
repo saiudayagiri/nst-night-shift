@@ -851,7 +851,7 @@ describe("the Reporter, run by the crew", () => {
     const result = await night.runReport(upTo(0));
 
     expect(result).toMatchObject({ summary: "plain", summaryReason: "the answer mentions a number that is not in the facts: 7, 99.99", outcome: "posted" });
-    expect(result.text.split("\n")[8]).toBe("5 open problems need a human: 1 critical and 4 warnings. The only tick ran to the end, and every site answered every probe.");
+    expect(result.text.split("\n")[8]).toBe("5 problems need a person this morning (1 critical and 4 warnings): Node not Ready: node pune-w-2 and 4 more. The only tick ran to the end, and every site answered every probe.");
     expect(logged("reporter.summary_rejected")).toHaveLength(1);
   });
 
