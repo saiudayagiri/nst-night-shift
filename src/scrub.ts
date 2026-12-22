@@ -1,3 +1,5 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { makeFinding, type Finding } from "./findings.ts";
 import type { CommentRef, GitHubIssues, Issue, IssueComment, IssuePatch, NewIssue } from "./tools/github.ts";
 
@@ -12,6 +14,10 @@ import type { CommentRef, GitHubIssues, Issue, IssueComment, IssuePatch, NewIssu
 /** `s-*` are the student namespaces of the dashboard, `proj-*` the projects they start by hand. */
 export const DEFAULT_PERSONAL_NAMESPACE_PATTERNS: readonly string[] = ["s-*", "proj-*"];
 export const PERSONAL_PLACEHOLDER = "(personal workload)";
+/** Shared namespaces in which every workload is personal (config `personalWorkloadNamespaces`). */
+export const DEFAULT_PERSONAL_WORKLOAD_NAMESPACES: readonly string[] = ["ai-platform", "apps"];
+/** Most personal names kept between ticks. */
+export const MAX_REMEMBERED_NAMES = 500;
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -29,13 +35,18 @@ export interface PersonalScope {
   readonly patterns: readonly string[];
   /** Exact names (config `userNamespaces`). */
   readonly namespaces?: readonly string[] | undefined;
+  /**
+   * Shared namespaces (config `personalWorkloadNamespaces`): the namespace is public, every workload
+   * in it is personal. Public text keeps `<kind>/<ns>/` and loses the name.
+   */
+  readonly workloadNamespaces?: readonly string[] | undefined;
 }
 
 export function isPersonalNamespace(namespace: string | undefined, scope: PersonalScope): boolean {
   if (namespace === undefined || namespace === "") {
     return false;
   }
-  return (scope.namespaces ?? []).includes(namespace) || scope.patterns.some((pattern) => globToRegExp(pattern).test(namespace));
+  return (scope.namespaces ?? []).includes(namespace) || (scope.workloadNamespaces ?? []).includes(namespace) || scope.patterns.some((pattern) => globToRegExp(pattern).test(namespace));
 }
 
 /** What `scrubPublic` removes: the scope, and the namespaces and workload names a tick has been seen to use. */
@@ -61,7 +72,9 @@ export function scrubContextOf(findings: readonly Pick<Finding, "subject">[], sc
     const parts = subjectParts(finding.subject);
     const index = parts.findIndex((part, at) => at > 0 && isPersonalNamespace(part, scope));
     if (index > 0) {
-      found.push(parts[index] ?? "");
+      if (!(scope.workloadNamespaces ?? []).includes(parts[index] ?? "")) {
+        found.push(parts[index] ?? "");
+      }
       names.push(...parts.slice(index + 1).filter((part) => part !== ""));
     }
   }
@@ -72,6 +85,13 @@ export function scrubContextOf(findings: readonly Pick<Finding, "subject">[], sc
 export function scrubPublic(text: string, ctx: ScrubContext): string {
   const replace = (input: string, regex: RegExp): string => input.replace(regex, PERSONAL_PLACEHOLDER);
   let out = text;
+  // Shared namespaces: `<kind>/<ns>/<name>` and `<ns>/<name>` keep the namespace and lose the name.
+  for (const namespace of unique([...(ctx.workloadNamespaces ?? [])])) {
+    out = out.replace(
+      new RegExp(`(?<![a-z0-9-])((?:[a-z][a-z0-9-]*/)?${escapeRegExp(namespace)}/)[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?`, "gi"),
+      `$1${PERSONAL_PLACEHOLDER}`,
+    );
+  }
   // Names first: a pod is `<workload>-<hash>-<id>`, so the name takes its suffix with it.
   const names = unique([...(ctx.names ?? [])].filter((name) => name.length >= 2)).toSorted((a, b) => b.length - a.length || a.localeCompare(b));
   for (const name of names) {
@@ -82,7 +102,8 @@ export function scrubPublic(text: string, ctx: ScrubContext): string {
   for (const namespace of found) {
     out = replace(out, new RegExp(escapeRegExp(namespace), "gi"));
   }
-  for (const namespace of unique([...(ctx.namespaces ?? [])])) {
+  const shared = new Set(ctx.workloadNamespaces ?? []);
+  for (const namespace of unique([...(ctx.namespaces ?? [])]).filter((name) => !shared.has(name))) {
     out = replace(out, new RegExp(`(?<![a-z0-9-])${escapeRegExp(namespace)}(?![a-z0-9-])`, "gi"));
   }
   // Any other namespace of the patterns.
@@ -90,6 +111,44 @@ export function scrubPublic(text: string, ctx: ScrubContext): string {
     out = replace(out, new RegExp(`(?<![a-z0-9-])${globBody(pattern.toLowerCase())}(?![a-z0-9-])`, "gi"));
   }
   return out;
+}
+
+/** A title of an existing GitHub issue, quoted in public text: always passed through `scrubPublic`. */
+export function quoteIssueTitle(title: string, ctx: ScrubContext): string {
+  return scrubPublic(title, ctx);
+}
+
+const namesFile = (dataDir: string): string => join(dataDir, "scrub", "personal-names.json");
+
+/** The personal names remembered from earlier ticks, newest first. Unreadable file: none. */
+export function loadPersonalNames(dataDir: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(namesFile(dataDir), "utf8"));
+    return Array.isArray(parsed) ? parsed.filter((name): name is string => typeof name === "string").slice(0, MAX_REMEMBERED_NAMES) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Saves `names` in front of the remembered ones (newest first, no repeats, at most 500). Returns the whole list. */
+export function rememberPersonalNames(dataDir: string, names: readonly string[]): string[] {
+  const all = unique([...names, ...loadPersonalNames(dataDir)]).slice(0, MAX_REMEMBERED_NAMES);
+  const file = namesFile(dataDir);
+  if (names.length > 0) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(all)}\n`);
+    renameSync(`${file}.tmp`, file);
+  }
+  return all;
+}
+
+/** `ctx` plus the names of earlier ticks; the names of this one are saved. Without `dataDir` nothing is kept. */
+export function withRememberedNames(ctx: ScrubContext, dataDir: string | undefined): ScrubContext {
+  if (dataDir === undefined) {
+    return ctx;
+  }
+  const all = rememberPersonalNames(dataDir, ctx.names ?? []);
+  return { ...ctx, names: unique([...(ctx.names ?? []), ...all]) };
 }
 
 /**

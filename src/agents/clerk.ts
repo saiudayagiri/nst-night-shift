@@ -9,7 +9,17 @@ import { TRACKER_ROUTES, TRACKER_SCOPE } from "../checks/tracker.ts";
 import { PR_REVIEW_DIGEST } from "./triage.ts";
 import { groupedNodeCount, isGroupRoot } from "./grouping.ts";
 import { SEVERITIES, type Finding, type Severity } from "../findings.ts";
-import { countsOnly, DEFAULT_PERSONAL_NAMESPACE_PATTERNS, scrubbedIssues, scrubContextOf, type PersonalScope } from "../scrub.ts";
+import {
+  countsOnly,
+  DEFAULT_PERSONAL_NAMESPACE_PATTERNS,
+  DEFAULT_PERSONAL_WORKLOAD_NAMESPACES,
+  quoteIssueTitle,
+  scrubbedIssues,
+  scrubContextOf,
+  withRememberedNames,
+  type PersonalScope,
+  type ScrubContext,
+} from "../scrub.ts";
 import { safePath } from "../paths.ts";
 import { createRunLog, defaultDataDir, type RunLog } from "../log.ts";
 import {
@@ -145,6 +155,8 @@ export interface ClerkDeps {
   readonly scopes?: readonly string[] | undefined;
   /** What is personal (config `personalNamespacePatterns`, `userNamespaces`). Default: `s-*`, `proj-*`. */
   readonly personal?: PersonalScope | undefined;
+  /** Where the personal names of earlier ticks are kept (`scrub/personal-names.json`). Undefined: not kept. */
+  readonly dataDir?: string | undefined;
 }
 
 export interface IssueRef {
@@ -852,7 +864,11 @@ export interface RenderOptions {
   /** The repo the issues go to. A deploy of this same repo names its pull request as `#12`, which GitHub links. */
   readonly issuesRepo?: string | undefined;
   readonly closeAfterAbsentTicks?: number;
+  /** What `quoteIssueTitle` removes from quoted titles. Default: the default personal scope. */
+  readonly scrub?: ScrubContext | undefined;
 }
+
+const DEFAULT_SCRUB: ScrubContext = { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS, workloadNamespaces: DEFAULT_PERSONAL_WORKLOAD_NAMESPACES };
 
 export interface RenderedIssue {
   readonly title: string;
@@ -912,11 +928,11 @@ function issueTitle(finding: Finding): string {
  * code block like a check's: whatever the model wrote, it cannot mention a person or pass for
  * one of the hidden lines.
  */
-function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[]): string[] {
+function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[], scrub: ScrubContext): string[] {
   if (finding.likelyCause === undefined || plain(finding.likelyCause) === "") {
     return [];
   }
-  const links = related.map(({ title, number }) => `${number === undefined ? "" : `#${String(number)} `}${code(title)}`);
+  const links = related.map(({ title, number }) => `${number === undefined ? "" : `#${String(number)} `}${code(quoteIssueTitle(title, scrub))}`);
   return [
     "",
     "**Likely cause** (the triage model's guess, not a check):",
@@ -927,14 +943,14 @@ function likelyCauseLines(finding: Finding, related: readonly RelatedIssue[]): s
 }
 
 /** The Diagnostician's chain: why this happens, and which issue is the root when it is not this one. */
-function whyLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
+function whyLines(finding: Finding, cause: RelatedIssue | undefined, scrub: ScrubContext): string[] {
   if (finding.why === undefined) {
     return [];
   }
   const caused =
     cause === undefined
       ? []
-      : ["", `**Caused by ${cause.number === undefined ? "" : `#${String(cause.number)} `}**${code(cause.title)}`];
+      : ["", `**Caused by ${cause.number === undefined ? "" : `#${String(cause.number)} `}**${code(quoteIssueTitle(cause.title, scrub))}`];
   return ["", `**Why:** ${plain(finding.why)}`, ...caused];
 }
 
@@ -942,20 +958,20 @@ function whyLines(finding: Finding, cause: RelatedIssue | undefined): string[] {
 const MAX_AFFECTED_LINES = 20;
 
 /** The findings linked to this root, by title: at most 20 lines and a count of the rest. */
-function affectedLines(affected: readonly string[] | undefined): string[] {
+function affectedLines(affected: readonly string[] | undefined, scrub: ScrubContext): string[] {
   if (affected === undefined || affected.length === 0) {
     return [];
   }
   const sorted = affected.toSorted(byCodeUnit);
-  const shown = sorted.slice(0, MAX_AFFECTED_LINES).map((title) => `- ${code(title)}`);
+  const shown = sorted.slice(0, MAX_AFFECTED_LINES).map((title) => `- ${code(quoteIssueTitle(title, scrub))}`);
   const rest = sorted.length - shown.length;
   return ["", "**Also affected** (no issue of their own; they clear with this one):", "", ...shown, ...(rest > 0 ? [`- and ${String(rest)} more`] : [])];
 }
 
 /** The runbook's Check and Fix. A finding caused by another one points at the root's issue instead of repeating the steps. */
-function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined): string[] {
+function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access: string | undefined, scrub: ScrubContext): string[] {
   if (cause !== undefined) {
-    const where = cause.number === undefined ? `the issue ${code(cause.title)}` : `#${String(cause.number)}`;
+    const where = cause.number === undefined ? `the issue ${code(quoteIssueTitle(cause.title, scrub))}` : `#${String(cause.number)}`;
     return ["", "**What to do:** fix the root cause first. The steps are in " + where + "; this problem should clear with it."];
   }
   const steps = runbookSteps(finding.kind, access);
@@ -965,6 +981,7 @@ function whatToDoLines(finding: Finding, cause: RelatedIssue | undefined, access
 /** The issue for a Finding: what is wrong, where, since when, how to check it by hand, and the two hidden lines. */
 export function renderIssue(finding: Finding, options: RenderOptions): RenderedIssue {
   const urls = options.urls ?? [];
+  const scrub = options.scrub ?? DEFAULT_SCRUB;
   const closeAfter = options.closeAfterAbsentTicks ?? CLOSE_AFTER_ABSENT_TICKS;
   const target = targetOf(finding, urls);
   const commands = handCheck(finding, urls);
@@ -1006,14 +1023,14 @@ export function renderIssue(finding: Finding, options: RenderOptions): RenderedI
     "**What the check saw:**",
     "",
     fenced("text", shownDetail(finding)),
-    ...whyLines(finding, options.cause),
-    ...affectedLines(options.affected),
-    ...likelyCauseLines(finding, options.related ?? []),
+    ...whyLines(finding, options.cause, scrub),
+    ...affectedLines(options.affected, scrub),
+    ...likelyCauseLines(finding, options.related ?? [], scrub),
     "",
     "**How to check it by hand:**",
     "",
     ...check,
-    ...whatToDoLines(finding, options.cause, options.access?.[finding.cluster]),
+    ...whatToDoLines(finding, options.cause, options.access?.[finding.cluster], scrub),
     "",
     "---",
     `Filed by Night Shift, which rewrites this text when the finding changes: put your notes in comments. ` +
@@ -1247,12 +1264,13 @@ function siteRootOfIssue(issue: Pick<Issue, "title">, marker: IssueMarker | unde
 function dryRun(tick: ClerkTick, deps: ClerkDeps, all: readonly Finding[], log: ClerkLog): ClerkResult {
   // Nothing is read without a token, so every Finding looks new: the log shows the issue it would open.
   const present = new Map(all.map((finding) => [finding.fingerprint, finding]));
+  const dryScrub = withRememberedNames(scrubContextOf(tick.findings, deps.personal ?? { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS }), deps.dataDir);
   const { linkedTo, affected } = linkedFindings(all);
   const findings = all.filter((finding) => !linkedTo.has(finding.fingerprint));
   for (const finding of findings) {
     const related = relatedIssues(finding, present, () => undefined);
     const cause = causeIssue(finding, present, () => undefined);
-    const issue = renderIssue(finding, { ...renderDefaults(deps), since: finding.firstSeen, related, cause, affected: affected.get(finding.fingerprint) });
+    const issue = renderIssue(finding, { ...renderDefaults(deps, dryScrub), since: finding.firstSeen, related, cause, affected: affected.get(finding.fingerprint) });
     log.info("clerk.dry_run", {
       tickId: tick.id,
       would: "create issue",
@@ -1269,9 +1287,10 @@ function dryRun(tick: ClerkTick, deps: ClerkDeps, all: readonly Finding[], log: 
   return result;
 }
 
-function renderDefaults(deps: ClerkDeps): Pick<RenderOptions, "urls" | "access" | "closeAfterAbsentTicks" | "issuesRepo"> {
+function renderDefaults(deps: ClerkDeps, scrub: ScrubContext): Pick<RenderOptions, "urls" | "access" | "closeAfterAbsentTicks" | "issuesRepo" | "scrub"> {
   return {
     issuesRepo: deps.repo,
+    scrub,
     ...(deps.access === undefined ? {} : { access: deps.access }),
     ...(deps.urls === undefined ? {} : { urls: deps.urls }),
     ...(deps.closeAfterAbsentTicks === undefined ? {} : { closeAfterAbsentTicks: deps.closeAfterAbsentTicks }),
@@ -1295,7 +1314,8 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const personal: PersonalScope = deps.personal ?? { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS };
   // PRIVACY: personal findings leave as counts, and every text sent to GitHub is scrubbed on the way out.
   const findings = countsOnly(distinct(tick.findings, log, tick.id), personal).filter((finding) => finding.severity !== "info");
-  const github = deps.github === undefined ? undefined : scrubbedIssues(deps.github, scrubContextOf(tick.findings, personal));
+  const scrub = withRememberedNames(scrubContextOf(tick.findings, personal), deps.dataDir);
+  const github = deps.github === undefined ? undefined : scrubbedIssues(deps.github, scrub);
   if (github === undefined) {
     return dryRun(tick, deps, findings, log);
   }
@@ -1305,7 +1325,7 @@ export async function runClerk(tick: ClerkTick, deps: ClerkDeps = {}): Promise<C
   const openAfter = deps.openAfterPresentTicks ?? OPEN_AFTER_PRESENT_TICKS;
   const commentAfter = deps.commentAfterSeverityTicks ?? COMMENT_AFTER_SEVERITY_TICKS;
   const maxWrites = Math.min(deps.maxWritesPerTick ?? MAX_WRITES_PER_TICK, MAX_WRITES_PER_TICK);
-  const rendering = renderDefaults(deps);
+  const rendering = renderDefaults(deps, scrub);
   const at = tick.now.toISOString();
   const state = loadState(store, tick, log);
   const tally = newTally();

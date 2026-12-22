@@ -10,7 +10,16 @@ import { fileHistory, HISTORY_KEEP_DAYS, type History } from "../history.ts";
 import { readSonarStatuses } from "../sonar-state.ts";
 import { readRunLog, type RunLog, type RunLogLine } from "../log.ts";
 import { FIX_LABEL, readGateMarker, readPrMarker } from "../fixer/marker.ts";
-import { scrubbedIssues, scrubContextOf, scrubPublic, type ScrubContext } from "../scrub.ts";
+import {
+  DEFAULT_PERSONAL_NAMESPACE_PATTERNS,
+  DEFAULT_PERSONAL_WORKLOAD_NAMESPACES,
+  quoteIssueTitle,
+  scrubbedIssues,
+  scrubContextOf,
+  scrubPublic,
+  withRememberedNames,
+  type ScrubContext,
+} from "../scrub.ts";
 import { GitHubError, type GitHubIssues } from "../tools/github.ts";
 import type { FixerPull, FixerPullReader } from "../tools/github-read.ts";
 import { assertInside, safePath } from "../paths.ts";
@@ -557,6 +566,9 @@ function namerOf(config: Config): Namer {
   };
 }
 
+/** How an existing issue's title is quoted: `quoteIssueTitle` with this report's scrub context. */
+type Quote = (title: string) => string;
+
 type Describe = (fingerprint: string | undefined, title: string) => Described;
 
 interface Described {
@@ -596,6 +608,8 @@ function describer(night: NightLog, namer: Namer, registry: Map<string, SystemRe
 // --- gathering ---
 
 export interface FactsSources {
+  /** What `quoteIssueTitle` removes from issue titles the report quotes. Default: the default personal scope. */
+  readonly scrub?: ScrubContext | undefined;
   readonly config: Config;
   readonly dataDir: string;
   /** Default: the history under `dataDir`. */
@@ -628,14 +642,14 @@ function bySeverityThenAge(a: OpenProblem, b: OpenProblem): number {
 }
 
 /** The open issues as the Clerk's state has them. An issue with no known severity is left out: nothing says it is urgent. */
-function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean, describe: Describe): OpenProblem[] {
+function problemsFromState(state: ClerkState, fromMs: number, acknowledged: boolean, describe: Describe, quote: Quote): OpenProblem[] {
   return Object.entries(state.issues).flatMap(([fingerprint, issue]) => {
     if (!isUrgent(issue.severity) || (issue.ack === true) !== acknowledged) {
       return [];
     }
     const since = issue.since !== undefined && !Number.isNaN(Date.parse(issue.since)) ? issue.since : null;
     const absentTicks = state.absent[fingerprint]?.ticks ?? 0;
-    const title = shown(issue.title ?? `issue ${String(issue.number)}`);
+    const title = shown(quote(issue.title ?? `issue ${String(issue.number)}`));
     return [
       {
         fingerprint,
@@ -656,7 +670,7 @@ function problemsFromState(state: ClerkState, fromMs: number, acknowledged: bool
  * The problems of the last finished tick, for a night that has no issues to go by: a dry run, or a
  * Clerk that never kept its state. `since` is then the first tick of the window that saw the problem.
  */
-function problemsFromLog(night: NightLog, describe: Describe): OpenProblem[] {
+function problemsFromLog(night: NightLog, describe: Describe, quote: Quote): OpenProblem[] {
   const done = night.ticks.filter((tick) => tick.finished !== undefined);
   const last = done.at(-1);
   return (last?.finished?.findings ?? []).flatMap((finding) => {
@@ -664,7 +678,7 @@ function problemsFromLog(night: NightLog, describe: Describe): OpenProblem[] {
       return [];
     }
     const first = done.find((tick) => tick.finished?.findings.some((seen) => seen.fingerprint === finding.fingerprint));
-    const title = night.dryTitles.get(dryKey(last?.id ?? "", finding.fingerprint)) ?? `${finding.kind}: ${finding.subject} (${finding.scope})`;
+    const title = quote(night.dryTitles.get(dryKey(last?.id ?? "", finding.fingerprint)) ?? `${finding.kind}: ${finding.subject} (${finding.scope})`);
     // Seen by the window's first tick: it may be older than the window, so it is not called new.
     const newTonight = first !== undefined && first !== done[0];
     return [
@@ -702,10 +716,10 @@ function loadClerkState(store: ClerkStore, log: Pick<RunLog, "warn"> | undefined
 }
 
 /** Issues that were opened in the window and closed in it, because the problem went away. */
-function fixedProblems(night: NightLog, describe: Describe): FixedProblem[] {
+function fixedProblems(night: NightLog, describe: Describe, quote: Quote): FixedProblem[] {
   return night.opened.flatMap((open) => {
     const close = night.closed.find((candidate) => candidate.number === open.number);
-    const title = shown(open.title ?? `issue ${String(open.number)}`);
+    const title = shown(quote(open.title ?? `issue ${String(open.number)}`));
     const { system, what } = describe(open.fingerprint, title);
     return close === undefined
       ? []
@@ -767,9 +781,11 @@ export function gatherFacts(request: ReportRequest, sources: FactsSources): Nigh
   const registry = new Map<string, SystemRef>();
   const describe = describer(night, namer, registry);
   const state = run.dryRun ? undefined : loadClerkState(sources.clerkStore ?? fileClerkStore(dataDir), log);
-  const needsHuman = (state === undefined ? problemsFromLog(night, describe) : problemsFromState(state, from.getTime(), false, describe)).sort(bySeverityThenAge);
-  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true, describe).sort(bySeverityThenAge);
-  const fixedItself = fixedProblems(night, describe);
+  const scrub = sources.scrub ?? { patterns: DEFAULT_PERSONAL_NAMESPACE_PATTERNS, workloadNamespaces: DEFAULT_PERSONAL_WORKLOAD_NAMESPACES };
+  const quote: Quote = (title) => quoteIssueTitle(title, scrub);
+  const needsHuman = (state === undefined ? problemsFromLog(night, describe, quote) : problemsFromState(state, from.getTime(), false, describe, quote)).sort(bySeverityThenAge);
+  const acknowledged = state === undefined ? [] : problemsFromState(state, from.getTime(), true, describe, quote).sort(bySeverityThenAge);
+  const fixedItself = fixedProblems(night, describe, quote);
 
   const journeySamples = readJourneys(dataDir, from, to);
   const measured = history.sitesBetween(from, to);
@@ -1982,7 +1998,11 @@ async function morningReportIssue(request: ReportRequest, github: GitHubIssues, 
 
 /** What is personal for this report: the config's patterns and every namespace the window's findings were filed under. */
 function reportScrubContext(request: ReportRequest, deps: ReporterDeps): ScrubContext {
-  const scope = { patterns: deps.config.personalNamespacePatterns, namespaces: deps.config.clusters.flatMap((cluster) => cluster.userNamespaces) };
+  const scope = {
+    patterns: deps.config.personalNamespacePatterns,
+    namespaces: deps.config.clusters.flatMap((cluster) => cluster.userNamespaces).filter((name) => !deps.config.personalWorkloadNamespaces.includes(name)),
+    workloadNamespaces: deps.config.personalWorkloadNamespaces,
+  };
   const subjects: { subject: string }[] = [];
   for (const line of readRunLog(deps.dataDir, new Date(request.from), new Date(request.to))) {
     if (line.event === "tick.finished" && Array.isArray(line.findings)) {
@@ -1994,7 +2014,7 @@ function reportScrubContext(request: ReportRequest, deps: ReporterDeps): ScrubCo
       }
     }
   }
-  return scrubContextOf(subjects, scope);
+  return withRememberedNames(scrubContextOf(subjects, scope), deps.dataDir);
 }
 
 /**
@@ -2017,7 +2037,7 @@ export async function runReporter(request: ReportRequest, deps: ReporterDeps, op
   let text = preview ? undefined : keptReport(dataDir, file, date);
   let written: Pick<ReportResult, "summary" | "summaryReason">;
   if (text === undefined) {
-    const facts = gatherFacts(request, deps);
+    const facts = gatherFacts(request, { ...deps, scrub });
     const summary = await writeSummary(facts, deps);
     const fixer = await readFixer(request, deps);
     text = scrubPublic(renderReport(fixer === undefined ? facts : { ...facts, fixer }, summary.text), scrub);

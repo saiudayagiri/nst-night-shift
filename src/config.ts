@@ -298,6 +298,11 @@ const configShape = z.strictObject({
   personalNamespacePatterns: z
     .array(z.string().regex(/^[a-z0-9*][a-z0-9*-]*$/, "use lowercase letters, digits, dashes and *"))
     .default(["s-*", "proj-*"]),
+  /**
+   * Shared namespaces in which every workload is personal: findings there are counts only, and public
+   * text shows `<kind>/<ns>/(personal workload)`. Added to the per-cluster `userNamespaces`.
+   */
+  personalWorkloadNamespaces: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase letters, digits and dashes")).default(["ai-platform", "apps"]),
   /** SonarCloud projects the SonarQube Watcher reads (GET only). `[]`: off. */
   sonarProjects: z.array(sonarProjectSchema).default([]),
   tracker: trackerSchema.prefault({}),

@@ -48,6 +48,7 @@ const defaultPulse = {
   pulseSeconds: 30,
   pulseUrls: ["https://cluster.airis.org.in", "https://cluster.nstsdc.org", "https://os.nstsdc.org/api/health"],
   personalNamespacePatterns: ["s-*", "proj-*"],
+  personalWorkloadNamespaces: ["ai-platform", "apps"],
   // The defaults have their own test below.
   journeys: expect.any(Array) as unknown,
 };

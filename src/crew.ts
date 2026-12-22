@@ -440,7 +440,11 @@ export function buildCrew(options: CrewOptions): Crew {
     ...(config.deployTargets.length > 0 ? [DEPLOYS_SCOPE] : []),
     ...(config.sonarProjects.length > 0 ? [SONAR_SCOPE] : []),
   ];
-  const personalScope = { patterns: config.personalNamespacePatterns, namespaces: unique(config.clusters.flatMap((cluster) => cluster.userNamespaces)) };
+  const personalScope = {
+    patterns: config.personalNamespacePatterns,
+    namespaces: unique(config.clusters.flatMap((cluster) => cluster.userNamespaces)).filter((name) => !config.personalWorkloadNamespaces.includes(name)),
+    workloadNamespaces: config.personalWorkloadNamespaces,
+  };
   const checks = createChecks(options, history, options.deployStore ?? fileDeployStore(dataDir), { dataDir, userRuns });
 
   /** A check never fails its step: whatever goes wrong, the scope is unread and the tick goes on. */
@@ -585,7 +589,7 @@ export function buildCrew(options: CrewOptions): Crew {
       const { findings, triage } = settleTriage(tick.id, verified, nodes[STEPS.triage]?.content, checks.recentDeploys(now), slow);
       const clerk = await runClerk(
         { id: tick.id, now: new Date(tick.now), findings, uncheckedScopes: verified.uncheckedScopes },
-        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, scopes: checkedScopes, personal: personalScope, ...options.clerkRules },
+        { github: options.github, repo: config.issuesRepo, store: clerkStore, log, urls: config.urls, access: config.access, scopes: checkedScopes, personal: personalScope, dataDir, ...options.clerkRules },
       );
       const outcome: TickOutcome = { findings, dropped: verified.dropped, uncheckedScopes: verified.uncheckedScopes, triage, clerk };
       return json(outcome);
@@ -951,7 +955,7 @@ function createChecks(options: CrewOptions, history: History, deployStore: Deplo
       ...(anHourAgo === undefined ? {} : { restartsAnHourAgo: anHourAgo.counts }),
       ...diagnosticsOf(config.diagnostics, target.name),
       ...(target.userNamespacePrefix === null ? {} : { userNamespacePrefix: target.userNamespacePrefix }),
-      userNamespaces: target.userNamespaces,
+      userNamespaces: unique([...target.userNamespaces, ...config.personalWorkloadNamespaces]),
       // `null` switches the student rules off for this cluster; a prefix other than the default adds its glob.
       personalNamespacePatterns:
         target.userNamespacePrefix === null ? [] : unique([...config.personalNamespacePatterns, ...(target.userNamespacePrefix === "s-" ? [] : [`${target.userNamespacePrefix}*`])]),
